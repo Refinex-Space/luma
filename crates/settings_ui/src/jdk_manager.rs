@@ -8,8 +8,9 @@ use project::{
     Project,
     java_project::JavaCompilerSettings,
     java_runtime::{
-        JdkCompatibilityIssue, JdkInstallation, JdkInventory, JdkRole, JdkSource,
-        compatibility_issue, inspect_jdk, installer, jdk_settings, resolve_jdk, scan_jdks,
+        JavaHomes, JdkCompatibilityIssue, JdkInstallation, JdkInventory, JdkPreview, JdkRole,
+        JdkSource, compatibility_issue, inspect_jdk, installer, jdk_settings, resolve_jdk,
+        scan_jdks,
     },
 };
 use settings::{JdkSettingsContent, SettingsStore};
@@ -34,7 +35,12 @@ use workspace::{DismissDecision, ModalView, Workspace};
 mod structure;
 #[cfg(test)]
 mod tests;
-pub(super) use structure::open_structure;
+#[cfg(feature = "test-support")]
+pub(crate) use structure::PreviewSize;
+#[cfg(feature = "test-support")]
+pub use structure::ProjectStructurePreview;
+pub(crate) use structure::preview_size;
+pub(super) use structure::{observe_service_failures, open_structure};
 
 actions!(
     jdk,
@@ -80,6 +86,7 @@ struct JdkManager {
     settings: JdkSettingsContent,
     excluded_roots: Vec<PathBuf>,
     inventory: Option<JdkInventory>,
+    preview: Option<JdkPreview>,
     scan: Option<Task<()>>,
     root: Option<PathBuf>,
     module: Entity<InputField>,
@@ -164,15 +171,17 @@ impl JdkManager {
         let run = field(ui::t("Java task"), ui::t("Exact task label"));
         cx.observe_global::<SettingsStore>(|this, cx| {
             let settings = jdk_settings(cx);
+            if this.saving || this.settings_modified() {
+                return;
+            }
             if let Some(structure) = &mut this.structure {
-                if this.settings != structure.saved || this.saving {
-                    return;
-                }
                 structure.saved = settings.clone();
             }
             if settings != this.settings {
                 this.settings = settings;
                 this.refresh(cx);
+            } else {
+                this.refresh_build_tools(cx);
             }
         })
         .detach();
@@ -193,6 +202,7 @@ impl JdkManager {
             settings: jdk_settings(cx),
             excluded_roots: Vec::new(),
             inventory: None,
+            preview: None,
             scan: None,
             root: None,
             module,
@@ -212,11 +222,24 @@ impl JdkManager {
         self.excluded_roots = roots(self.project.read(cx), cx);
         let excluded_roots = self.excluded_roots.clone();
         let settings = self.settings.clone();
-        let scan = cx.background_spawn(async move { scan_jdks(&settings, &excluded_roots) });
+        let preview = self.structure.as_ref().and(self.root.clone()).map(|root| {
+            (
+                JavaHomes::for_settings(cx, &settings, excluded_roots.clone()),
+                root,
+            )
+        });
+        self.preview = None;
+        self.refresh_build_tools(cx);
+        let scan = cx.background_spawn(async move {
+            let inventory = scan_jdks(&settings, &excluded_roots);
+            let preview = preview.map(|(homes, root)| homes.project_preview(&root));
+            (inventory, preview)
+        });
         self.scan = Some(cx.spawn(async move |this, cx| {
-            let inventory = scan.await;
+            let (inventory, preview) = scan.await;
             this.update(cx, |this, cx| {
                 this.inventory = Some(inventory);
+                this.preview = preview;
                 this.scan = None;
                 cx.notify();
             })
@@ -252,30 +275,37 @@ impl JdkManager {
             }
             return;
         }
-        self.write_settings(cx, notice, edit);
+        self.write_settings(cx, notice, move |settings, _| edit(settings));
     }
 
     fn write_settings(
         &mut self,
         cx: &mut Context<Self>,
         notice: Option<&'static str>,
-        edit: impl FnOnce(&mut JdkSettingsContent) -> Result<()> + Send + 'static,
+        edit: impl FnOnce(&mut JdkSettingsContent, &App) -> Result<()> + Send + 'static,
     ) {
         self.saving = true;
         self.status = None;
         cx.notify();
         // Apply the change to the queued writer's copy so another window's edits survive.
         let (sender, receiver) = oneshot::channel();
+        let installations = self.installation_edits();
+        let project = self.project.downgrade();
         let completion = cx
             .global::<SettingsStore>()
             .update_settings_file_with_completion(
                 self.project.read(cx).fs().clone(),
-                move |content, _| {
+                move |content, cx| {
                     let mut settings = content.jdk.clone().unwrap_or_default();
-                    let result = edit(&mut settings).map(|()| {
-                        let changed = content.jdk.as_ref() != Some(&settings);
-                        content.jdk = Some(settings);
-                        changed
+                    let result = edit(&mut settings, cx).and_then(|()| {
+                        let changed = content.jdk.as_ref().is_some_and(|old| old != &settings)
+                            || content.jdk.is_none() && settings != JdkSettingsContent::default();
+                        let builds =
+                            structure::apply_installations(content, &installations, &project, cx)?;
+                        if changed {
+                            content.jdk = Some(settings);
+                        }
+                        Ok(changed || builds)
                     });
                     if sender.send(result).is_err() {
                         log::debug!("JDK settings view closed during update");
@@ -292,15 +322,21 @@ impl JdkManager {
                 this.saving = false;
                 match result {
                     Ok(changed) => {
-                        if let Some(structure) = &mut this.structure {
-                            structure.saved = this.settings.clone();
-                        }
                         if changed && let Some(message) = notice {
                             this.status = Some((message.into(), Color::Muted));
                         }
+                        this.settings_written(cx);
                         cx.notify();
                     }
-                    Err(error) => this.error(ui::t("Could not save JDK settings."), error, cx),
+                    Err(error) => {
+                        this.cancel_deferred_reload();
+                        let message = if this.structure.is_some() {
+                            ui::t("Could not save settings")
+                        } else {
+                            ui::t("Could not save JDK settings.")
+                        };
+                        this.error(message, error, cx);
+                    }
                 }
             })
             .log_err();
@@ -583,7 +619,7 @@ fn menu<T: Clone + 'static>(
 }
 
 fn setting_row(label: &'static str, control: DropdownMenu, window: &Window) -> Div {
-    let narrow = window.viewport_size().width < px(520.);
+    let narrow = window.viewport_size().width < px(670.);
     let row = if narrow { v_flex() } else { h_flex() };
     row.w_full()
         .flex_none()
@@ -609,9 +645,10 @@ fn dropdown(
 ) -> DropdownMenu {
     DropdownMenu::new_with_element(
         id,
-        Label::new(display.clone())
-            .truncate_middle()
+        h_flex()
+            .min_w_0()
             .flex_1()
+            .child(Label::new(display.clone()).truncate_middle())
             .into_any_element(),
         menu,
     )
@@ -643,6 +680,10 @@ impl JdkManager {
                 focus.read(cx).bounds.set(bounds.first().copied());
             })
             .child(row)
+    }
+
+    fn installation(&self, path: &Path) -> Option<&JdkInstallation> {
+        self.inventory.as_ref()?.installation(path)
     }
 
     fn installations(&self) -> &[JdkInstallation] {
@@ -714,10 +755,7 @@ impl JdkManager {
             }
             _ => ui::t("Automatic"),
         };
-        let installation = self
-            .installations()
-            .iter()
-            .find(|jdk| Some(&jdk.home) == selected.as_ref());
+        let installation = selected.as_ref().and_then(|path| self.installation(path));
         let display = match (installation, selected.as_ref()) {
             (Some(jdk), _) => {
                 let prefix = if inherited {
@@ -745,7 +783,7 @@ impl JdkManager {
                         jdk.architecture,
                         jdk.home.display()
                     ),
-                    !inherited && selected.as_ref() == Some(&jdk.home),
+                    !inherited && installation.is_some_and(|selected| selected.home == jdk.home),
                     Some(jdk.home.clone()),
                 )
             }));
@@ -763,13 +801,19 @@ impl JdkManager {
             }
             _ => None,
         };
-        let control = dropdown(id, label, display, menu).disabled(self.saving);
+        let mut control = dropdown(id, label, display, menu).disabled(self.busy());
+        if let Some(message) = &conflict {
+            control = control.aria_description(message.clone());
+        }
         let row = v_flex()
             .debug_selector(move || format!("jdk-binding-{id}"))
             .w_full()
             .gap_1()
             .flex_none()
             .child(setting_row(label, control, window))
+            .when_some(self.binding_detail(binding), |row, (caption, color)| {
+                row.child(detail(caption, color))
+            })
             .when_some(conflict, |row, message| {
                 row.child(detail(message, Color::Warning))
             });
@@ -1065,7 +1109,13 @@ impl JdkManager {
                     .vm_location
                     .as_ref()
                     .zip(selection.home.as_ref())
-                    .is_some_and(|(a, b)| a != b)
+                    .is_some_and(|(actual, selected)| {
+                        actual != selected
+                            && !self
+                                .installation(actual)
+                                .zip(self.installation(selected))
+                                .is_some_and(|(left, right)| left.home == right.home)
+                    })
                     || source
                         .zip(selection.language_level)
                         .is_some_and(|(source, level)| {

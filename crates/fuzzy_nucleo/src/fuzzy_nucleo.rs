@@ -15,7 +15,8 @@ pub use paths::{
     match_path_sets,
 };
 pub use strings::{
-    StringMatch, StringMatchCandidate, StringMatchOptions, match_strings, match_strings_async,
+    StringMatch, StringMatchCandidate, StringMatchOptions, StringMatchRef, StringMatcher,
+    match_strings, match_strings_async,
 };
 
 pub(crate) struct Cancelled;

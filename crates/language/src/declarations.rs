@@ -7,6 +7,7 @@ use std::{cmp::Reverse, ops::Range, path::Path};
 use streaming_iterator::StreamingIterator as _;
 
 mod java;
+pub use java::{java_annotation_names, java_declaration_fingerprint};
 
 /// A source declaration independent of the buffer and syntax tree it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +18,9 @@ pub struct Declaration {
     pub kind: SymbolKind,
     /// UTF-8 byte offsets of the name in the LF-normalized buffer.
     pub range: Range<usize>,
+    /// Complete, independently selectable syntax. An incomplete item may
+    /// still be navigable by name without providing safe surrounding text.
+    pub item_range: Option<Range<usize>>,
 }
 
 pub fn is_type_declaration(kind: SymbolKind) -> bool {
@@ -55,7 +59,7 @@ pub fn buffer_declarations(snapshot: &BufferSnapshot, path: &Path) -> Result<Vec
         && !layer.node().has_changes()
         && layer.node().end_byte() == text.len()
     {
-        return Ok(from_tree(&text, layer.node(), outline, path));
+        return Ok(from_tree(&text, layer.node(), outline, path, 0..text.len()));
     }
     declarations(&text, language, path)
 }
@@ -82,12 +86,48 @@ pub fn declarations(
         });
     };
     let tree = HighlightSource::parse(text, grammar)?;
-    Ok(from_tree(text, tree.root_node(), outline, path))
+    Ok(from_tree(
+        text,
+        tree.root_node(),
+        outline,
+        path,
+        0..text.len(),
+    ))
 }
 
-fn from_tree(text: &str, root: Node<'_>, outline: &OutlineConfig, path: &Path) -> Vec<Declaration> {
+/// Restrict the query cursor to intersecting declarations. The matches still
+/// include enclosing items, which establish the identity of methods and traits.
+pub fn declaration_at(
+    snapshot: &BufferSnapshot,
+    text: &str,
+    path: &Path,
+    range: Range<usize>,
+) -> Option<Declaration> {
+    let layer = snapshot.syntax_layers().next()?;
+    if layer.depth != 0
+        || layer.language.id() != snapshot.language()?.id()
+        || layer.node().has_changes()
+        || layer.node().end_byte() != text.len()
+        || range.is_empty()
+        || text.get(range.clone()).is_none()
+    {
+        return None;
+    }
+    let (_, outline) = declaration_query(layer.language)?;
+    from_tree(text, layer.node(), outline, path, range.clone())
+        .into_iter()
+        .find(|item| item.range == range)
+}
+
+fn from_tree(
+    text: &str,
+    root: Node<'_>,
+    outline: &OutlineConfig,
+    path: &Path,
+    range: Range<usize>,
+) -> Vec<Declaration> {
     let mut captures = with_query_cursor(|cursor| {
-        cursor.set_byte_range(0..text.len());
+        cursor.set_byte_range(range);
         let mut matches = cursor.matches(&outline.query, root, text.as_bytes());
         let mut captures = Vec::new();
         while let Some(matched) = matches.next() {
@@ -170,6 +210,10 @@ fn from_tree(text: &str, root: Node<'_>, outline: &OutlineConfig, path: &Path) -
                 name: name.to_owned(),
                 container: container.clone(),
                 kind,
+                item_range: (!item.has_error()
+                    && item.start_byte() <= range.start
+                    && item.end_byte() >= range.end)
+                    .then(|| item.byte_range()),
                 range,
             });
         }
@@ -321,6 +365,47 @@ mod tests {
                 ))
                 .collect::<Vec<_>>(),
             expected
+        );
+    }
+
+    #[test]
+    fn declaration_extents_exclude_the_parent_and_adjacent_overloads() {
+        let rust = "impl Queue { pub fn first() { let _n=1; } pub fn second() {\n    run();\n} }";
+        let methods = declarations(rust, Some(&rust_lang()), Path::new("queue.rs")).expect("rust");
+        let first = methods
+            .iter()
+            .find(|item| item.name == "first")
+            .expect("first");
+        assert_eq!(
+            first.item_range.clone().and_then(|range| rust.get(range)),
+            Some("pub fn first() { let _n=1; }")
+        );
+        let second = methods
+            .iter()
+            .find(|item| item.name == "second")
+            .expect("second");
+        assert_eq!(
+            second.item_range.clone().and_then(|range| rust.get(range)),
+            Some("pub fn second() {\n    run();\n}")
+        );
+        let java = "class 服务 { void add(int a) { print(\"}\"); } void add(String b) { /* } */ print(b); } }";
+        let declarations = declarations(java, None, Path::new("Queue.java")).expect("java");
+        let methods = declarations
+            .iter()
+            .filter(|item| item.name == "add")
+            .filter_map(|item| java.get(item.item_range.clone()?))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            methods,
+            [
+                "void add(int a) { print(\"}\"); }",
+                "void add(String b) { /* } */ print(b); }"
+            ]
+        );
+        let owner = declarations.first().expect("owner");
+        assert_eq!(
+            owner.item_range.clone().and_then(|range| java.get(range)),
+            Some(java)
         );
     }
 
@@ -477,6 +562,64 @@ mod tests {
         assert!(!is_type_declaration(Method));
         assert!(!is_type_declaration(EnumMember));
         assert!(is_type_declaration(Interface));
+    }
+
+    #[gpui::test]
+    async fn declarations_are_shared_only_in_one_syntax_generation(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+        let path = Path::new("worker.rs");
+        let buffer =
+            cx.new(|cx| Buffer::local("struct Before;", cx).with_language(rust_lang(), cx));
+        cx.executor().run_until_parked();
+        let before = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let names = before.shared_declarations(path).expect("first lookup");
+        let again = buffer
+            .read_with(cx, |buffer, _| buffer.snapshot().shared_declarations(path))
+            .expect("next picker");
+        assert!(Arc::ptr_eq(&names, &again));
+        assert_eq!(names.first().expect("before").name, "Before");
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_sync_parse_timeout(None);
+            buffer.set_text("struct During;", cx);
+            let pending = buffer
+                .snapshot()
+                .shared_declarations(path)
+                .expect("during parse");
+            assert_eq!(pending.first().expect("during").name, "During");
+        });
+        cx.executor().run_until_parked();
+        buffer.update(cx, |buffer, cx| {
+            let current = buffer
+                .snapshot()
+                .shared_declarations(path)
+                .expect("after parse");
+            assert!(!Arc::ptr_eq(&names, &current));
+            assert_eq!(current.first().expect("after").name, "During");
+            buffer.set_language(None, cx);
+            assert!(
+                buffer
+                    .snapshot()
+                    .shared_declarations(path)
+                    .expect("plain text")
+                    .is_empty()
+            );
+            buffer.set_text("class Item {}", cx);
+            let snapshot = buffer.snapshot();
+            assert!(
+                snapshot
+                    .shared_declarations(path)
+                    .expect("no grammar")
+                    .is_empty()
+            );
+            let java = snapshot
+                .shared_declarations(Path::new("Item.java"))
+                .expect("Java fallback");
+            assert_eq!(java.first().expect("class").name, "Item");
+        });
+        assert!(Arc::ptr_eq(
+            &names,
+            &before.shared_declarations(path).expect("old reader")
+        ));
     }
 
     #[gpui::test]

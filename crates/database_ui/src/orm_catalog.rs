@@ -1,9 +1,12 @@
-use super::{CatalogLookup, DatabasePanel, tree::Columns};
-use database_core::{Engine, MappingStatus, MappingTarget, Page};
+use super::{CatalogLookup, Connection, DatabasePanel, tree::Columns};
+use database_core::{Engine, MappingStatus, MappingTarget, Page, ResolvedMapping};
+use editor::{RelatedTables, TableNavigation};
 use futures::FutureExt as _;
-use gpui::{App, Task};
-use project::trusted_worktrees::TrustedWorktrees;
-use std::sync::Arc;
+use gpui::{App, AppContext as _, Entity, Task, WeakEntity, Window};
+use project::{java_orm::Table, trusted_worktrees::TrustedWorktrees};
+use std::{cell::Cell, rc::Rc, sync::Arc};
+use uuid::Uuid;
+use workspace::Workspace;
 
 pub(super) fn ready_catalog(page: Page) -> CatalogLookup {
     // Shared::peek becomes readable only after a first poll. Prime only the
@@ -22,16 +25,8 @@ pub(super) fn check(
     column: Option<&str>,
     cx: &App,
 ) -> MappingStatus {
-    let Some(workspace) = panel.workspace.upgrade() else {
-        return MappingStatus::Disconnected;
-    };
-    let project = workspace.read(cx).project().read(cx);
-    if !project.is_local()
-        || project.is_shared()
-        || TrustedWorktrees::try_get_global(cx).is_none()
-        || TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
-    {
-        return MappingStatus::Unknown;
+    if let Err(status) = workspace(panel, cx) {
+        return status;
     }
     selected(
         panel,
@@ -44,18 +39,54 @@ pub(super) fn check(
     )
 }
 
+fn workspace(panel: &DatabasePanel, cx: &App) -> Result<Entity<Workspace>, MappingStatus> {
+    let workspace = panel
+        .workspace
+        .upgrade()
+        .ok_or(MappingStatus::Disconnected)?;
+    let project = workspace.read(cx).project().read(cx);
+    if !project.is_local()
+        || project.is_shared()
+        || project.is_disconnected(cx)
+        || TrustedWorktrees::try_get_global(cx).is_none()
+        || TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
+    {
+        return Err(MappingStatus::Unknown);
+    }
+    Ok(workspace)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revision {
+    source: Uuid,
+    root: Uuid,
+    session: Uuid,
+    objects: Uuid,
+    branch: Option<Uuid>,
+}
+
+struct Catalog<'a> {
+    revision: Revision,
+    connection: &'a Connection,
+    objects: &'a Page,
+    panel: &'a DatabasePanel,
+}
+
 fn selected(panel: &DatabasePanel, target: MappingTarget<'_>) -> MappingStatus {
+    match active(panel).and_then(|catalog| catalog.resolve(target)) {
+        Ok(_) => MappingStatus::Matched,
+        Err(status) => status,
+    }
+}
+
+fn active(panel: &DatabasePanel) -> Result<Catalog<'_>, MappingStatus> {
     use MappingStatus::{Disconnected, Unknown};
-    let Some(id) = panel.selected else {
-        return Disconnected;
-    };
-    let Some(root) = panel.connections.get(&id) else {
-        return Disconnected;
-    };
+    let id = panel.selected.ok_or(Disconnected)?;
+    let root = panel.connections.get(&id).ok_or(Disconnected)?;
     // SQL tabs can keep independent sessions even for a collapsed database.
     // Use only the active branch and its own metadata, never connection_for.
     let Some(connection) = panel.active_connection(id) else {
-        return Disconnected;
+        return Err(Disconnected);
     };
     let session = &connection.session;
     let source = session.source();
@@ -68,7 +99,7 @@ fn selected(panel: &DatabasePanel, target: MappingTarget<'_>) -> MappingStatus {
             .iter()
             .any(|saved| &saved.source == session.configured_source())
     {
-        return Disconnected;
+        return Err(Disconnected);
     }
     if source.production
         || !source.engine.is_sql()
@@ -78,7 +109,7 @@ fn selected(panel: &DatabasePanel, target: MappingTarget<'_>) -> MappingStatus {
         || panel.refresh.is_some()
         || matches!(panel.status, Some((_, ui::Color::Error)))
     {
-        return Unknown;
+        return Err(Unknown);
     }
 
     let objects = if matches!(source.engine, Engine::Mysql | Engine::Mariadb) {
@@ -86,29 +117,158 @@ fn selected(panel: &DatabasePanel, target: MappingTarget<'_>) -> MappingStatus {
             .database_branch(source)
             .is_some_and(|branch| branch.complete_page())
         {
-            return Unknown;
+            return Err(Unknown);
         }
         &connection.page
     } else {
         let Some((revision, lookup)) = panel.catalogs.get(&id) else {
-            return Unknown;
+            return Err(Unknown);
         };
         if *revision != connection.revision {
-            return Unknown;
+            return Err(Unknown);
         }
         let Some(Ok(page)) = lookup.peek() else {
-            return Unknown;
+            return Err(Unknown);
         };
         page.as_ref()
     };
-    target.check(session, objects, |table| {
-        let key = (id, source.database.clone(), table.to_owned());
-        match panel.expanded.get(&key) {
-            Some(Columns::Ready(columns)) => Some(columns.as_slice()),
-            Some(Columns::Loading(_) | Columns::Failed(_)) => None,
-            None => connection.columns.get(table)?.peek()?.as_deref().ok(),
-        }
+    Ok(Catalog {
+        revision: Revision {
+            source: id,
+            root: root.session.id,
+            session: session.id,
+            objects: connection.revision,
+            branch: panel.active_generation(id),
+        },
+        panel,
+        connection,
+        objects,
     })
+}
+
+impl<'a> Catalog<'a> {
+    fn resolve(&self, target: MappingTarget<'_>) -> Result<ResolvedMapping<'a>, MappingStatus> {
+        let session = &self.connection.session;
+        let source = session.source();
+        let panel = self.panel;
+        let connection = self.connection;
+        target.resolve(session, self.objects, |table| {
+            let key = (source.id, source.database.clone(), table.to_owned());
+            match panel.expanded.get(&key) {
+                Some(Columns::Ready(columns)) => Some(columns.as_slice()),
+                Some(Columns::Loading(_) | Columns::Failed(_)) => None,
+                None => connection.columns.get(table)?.peek()?.as_deref().ok(),
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Navigator {
+    panel: WeakEntity<DatabasePanel>,
+    revision: Revision,
+    expired: Rc<Cell<bool>>,
+}
+
+impl Navigator {
+    pub(super) fn capture(panel: &Entity<DatabasePanel>, cx: &App) -> Option<Self> {
+        let workspace = workspace(panel.read(cx), cx).ok()?;
+        if workspace.read(cx).panel::<DatabasePanel>(cx).as_ref() != Some(panel) {
+            return None;
+        }
+        Some(Self {
+            panel: panel.downgrade(),
+            revision: active(panel.read(cx)).ok()?.revision,
+            expired: Rc::default(),
+        })
+    }
+
+    fn current<'a>(&self, panel: &'a DatabasePanel, cx: &App) -> Option<Catalog<'a>> {
+        if self.expired.get() {
+            return None;
+        }
+        let workspace = workspace(panel, cx).ok()?;
+        let catalog = active(panel).ok()?;
+        (catalog.revision == self.revision
+            && workspace.read(cx).panel::<DatabasePanel>(cx)?.downgrade() == self.panel)
+            .then_some(catalog)
+    }
+
+    fn target<'a>(
+        &self,
+        panel: &'a DatabasePanel,
+        table: &Table,
+        cx: &App,
+    ) -> Option<ResolvedMapping<'a>> {
+        if !table.explicit {
+            return None;
+        }
+        let catalog = self.current(panel, cx)?;
+        let target = catalog
+            .resolve(MappingTarget {
+                catalog: table.catalog.as_deref(),
+                schema: table.schema.as_deref(),
+                table: &table.name,
+                column: table.column.as_deref(),
+            })
+            .ok()?;
+        panel
+            .mapping_visible(catalog.connection.session.source(), target.table, cx)
+            .then_some(target)
+    }
+}
+
+impl TableNavigation for Navigator {
+    fn contains(&self, table: &Table, cx: &App) -> bool {
+        self.panel
+            .upgrade()
+            .is_some_and(|panel| self.target(panel.read(cx), table, cx).is_some())
+    }
+
+    fn reveal(&self, table: &Table, window: &mut Window, cx: &mut App) -> bool {
+        let Some(panel) = self.panel.upgrade() else {
+            return false;
+        };
+        let Some(workspace) = panel.read(cx).workspace.upgrade() else {
+            return false;
+        };
+        if !self.contains(table, cx) {
+            return false;
+        }
+        let focused = workspace.update(cx, |workspace, cx| {
+            workspace.focus_panel::<DatabasePanel>(window, cx)
+        });
+        if focused.as_ref() != Some(&panel) {
+            return false;
+        }
+        panel.update(cx, |panel, cx| {
+            let Some(target) = self.target(panel, table, cx) else {
+                return false;
+            };
+            let table = target.table.to_owned();
+            let column = target.column.map(str::to_owned);
+            panel.select_mapping(&table, column.as_deref(), window, cx)
+        })
+    }
+}
+
+pub(super) fn navigation(workspace: &Entity<Workspace>, cx: &mut App) -> Option<RelatedTables> {
+    let panel = workspace.read(cx).panel::<DatabasePanel>(cx)?;
+    let navigator = Navigator::capture(&panel, cx)?;
+    Some(cx.new(|cx| {
+        cx.observe(&panel, {
+            let navigator = navigator.clone();
+            move |_, panel, cx| {
+                if navigator.current(panel.read(cx), cx).is_none() {
+                    // Returning to a previous connection must not revive an old picker.
+                    navigator.expired.set(true);
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        Box::new(navigator) as Box<dyn TableNavigation>
+    }))
 }
 
 #[cfg(test)]
@@ -480,6 +640,99 @@ mod tests {
                 .lists_databases()
         );
         assert_eq!(panel.query_targets.len(), 1);
+    }
+
+    #[gpui::test]
+    async fn navigating_a_mapping_uses_only_loaded_nodes_in_the_captured_session(
+        cx: &mut TestAppContext,
+    ) {
+        let (owner, cx) = crate::java_orm::tests::workspace(cx).await;
+        cx.update(|_, cx| cx.set_global(db::AppDatabase::test_new()));
+        owner.update_in(cx, crate::add_to_workspace);
+        cx.run_until_parked();
+        let panel = owner
+            .read_with(cx, |workspace, cx| workspace.panel::<DatabasePanel>(cx))
+            .expect("panel");
+        let source = source("first");
+        let fields = Task::ready(Ok(vec![("Title".into(), "TEXT".into())])).shared();
+        panel.update(cx, |state, cx| {
+            install(state, &source, "Books");
+            state.selected = Some(source.id);
+            state
+                .connections
+                .get_mut(&source.id)
+                .expect("active")
+                .columns
+                .insert("Books".into(), fields.clone());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let capture = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let get = cx.global::<editor::TableNavigationProvider>().0;
+                get(&owner, cx).expect("active catalog")
+            })
+        };
+        let link = capture(cx);
+        let mut table = Table {
+            name: "\"Books\"".into(),
+            catalog: None,
+            schema: None,
+            column: Some("\"Title\"".into()),
+            explicit: true,
+        };
+        let reveal = |link: &RelatedTables, table: &Table, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| link.update(cx, |link, cx| link.reveal(table, window, cx)))
+        };
+        assert!(!reveal(&link, &table, cx));
+        assert!(
+            fields.peek().is_none(),
+            "navigation started a metadata task"
+        );
+        assert!(matches!(fields.clone().now_or_never(), Some(Ok(_))));
+        table.explicit = false;
+        assert!(!reveal(&link, &table, cx));
+        table.explicit = true;
+        assert!(reveal(&link, &table, cx));
+        panel.read_with(cx, |state, _| {
+            assert_eq!(state.selected_mapping(), Some(("Books", Some("Title"))));
+            assert!(state.refresh.is_none() && state.query_targets.is_empty());
+            assert_eq!(state.selected, Some(source.id));
+        });
+        table.column = None;
+        assert!(reveal(&link, &table, cx));
+        assert!(panel.read_with(cx, |state, _| state.selected_mapping()
+            == Some(("Books", None))));
+
+        panel.update(cx, |state, cx| {
+            state.disconnect(source.id);
+            install(state, &source, "Books");
+            state.selected = Some(source.id);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            !reveal(&link, &table, cx),
+            "a replacement session revived a stale chooser"
+        );
+        let fresh = capture(cx);
+        panel.update(cx, |state, _| {
+            let connection = state.connections.get_mut(&source.id).expect("active");
+            connection.page = Page::new(&["name", "type"]);
+            connection.filter = "orders".into();
+        });
+        assert!(
+            !reveal(&fresh, &table, cx),
+            "navigation should not request another page"
+        );
+        panel.read_with(cx, |state, _| {
+            assert!(state.refresh.is_none() && state.query_targets.is_empty());
+            assert_eq!(
+                state.active_connection(source.id).expect("active").filter,
+                "orders"
+            );
+            assert!(state.selected_mapping().is_none());
+        });
     }
 
     #[gpui::test]

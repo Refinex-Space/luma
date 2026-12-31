@@ -10,7 +10,7 @@ use gpui::{
 };
 use itertools::Itertools;
 use picker::{Picker, PickerDelegate, highlighted_match_with_paths::HighlightedMatch};
-use project::{TaskSourceKind, task_store::TaskStore};
+use project::{ProjectPath, TaskSourceKind, WorktreeId, task_store::TaskStore};
 use task::{DebugScenario, ResolvedTask, RevealTarget, TaskContext, TaskTemplate};
 use ui::{
     ActiveTheme, Clickable, FluentBuilder as _, IconButtonShape, IconWithIndicator, Indicator,
@@ -19,8 +19,193 @@ use ui::{
 };
 
 use util::{ResultExt, truncate_and_trailoff};
-use workspace::{ModalView, Workspace};
+use workspace::{
+    ModalView, Toast, Workspace,
+    notifications::NotificationId,
+    tasks::{TaskDocument, TaskSourceSnapshot},
+};
 pub use zed_actions::{Rerun, Spawn};
+
+/// Captured before resolving the picker contents, including for the embedded debugger picker.
+#[derive(Clone)]
+pub struct TaskSelection {
+    workspace: WeakEntity<Workspace>,
+    source: TaskSourceSnapshot,
+    active: Option<gpui::EntityId>,
+    path: Option<ProjectPath>,
+    editor: Option<EditorContext>,
+}
+
+#[derive(Clone)]
+struct EditorContext {
+    editor: WeakEntity<Editor>,
+    document: TaskDocument,
+}
+
+impl TaskSelection {
+    pub fn capture(workspace: &Workspace, cx: &App) -> Self {
+        Self {
+            workspace: workspace.weak_handle(),
+            source: TaskSourceSnapshot::capture(workspace.project().read(cx), cx),
+            active: workspace.active_item(cx).map(|item| item.item_id()),
+            path: workspace.active_project_path(cx),
+            editor: workspace.active_item_as::<Editor>(cx).and_then(|editor| {
+                let current = editor.read(cx);
+                let count = current.selections.count();
+                let selection = *current.selections.newest_anchor();
+                let buffer = current.active_buffer(cx)?;
+                let owner = editor.downgrade();
+                Some(EditorContext {
+                    editor: editor.downgrade(),
+                    document: TaskDocument::for_selection(
+                        &buffer,
+                        move |buffer, cx| {
+                            owner.upgrade().is_some_and(|editor| {
+                                let editor = editor.read(cx);
+                                editor.selections.count() == count
+                                    && *editor.selections.newest_anchor() == selection
+                                    && editor.active_buffer(cx).as_ref() == Some(buffer)
+                            })
+                        },
+                        cx,
+                    ),
+                })
+            }),
+        }
+    }
+
+    pub fn current(
+        &self,
+        workspace: &Workspace,
+        project: &project::Project,
+        tree: Option<WorktreeId>,
+        kind: &TaskSourceKind,
+        uses_editor: bool,
+        cx: &App,
+    ) -> bool {
+        if !kind.is_supported()
+            || workspace.persistence_suspended()
+            || workspace.weak_handle() != self.workspace
+            || workspace.multi_workspace().is_some_and(|multi| {
+                multi
+                    .upgrade()
+                    .is_none_or(|multi| multi.read(cx).workspace().downgrade() != self.workspace)
+            })
+            || self.active != workspace.active_item(cx).map(|item| item.item_id())
+            || self.path != workspace.active_project_path(cx)
+            || !self.source.current(project, tree, cx)
+        {
+            return false;
+        }
+        let language_task = matches!(
+            kind,
+            TaskSourceKind::Language { .. } | TaskSourceKind::Lsp { .. }
+        );
+        if !uses_editor && !language_task {
+            return true;
+        }
+        let Some(context) = &self.editor else {
+            return !language_task;
+        };
+        workspace
+            .active_item_as::<Editor>(cx)
+            .is_some_and(|editor| {
+                editor.downgrade() == context.editor && context.document.current(project, kind, cx)
+            })
+    }
+
+    pub fn document(&self) -> Option<TaskDocument> {
+        self.editor.as_ref().map(|context| context.document.clone())
+    }
+
+    pub fn task_uses_editor(task: &ResolvedTask) -> bool {
+        task.substituted_variables()
+            .iter()
+            .any(Self::editor_variable)
+    }
+
+    pub fn editor_variable(variable: &task::VariableName) -> bool {
+        matches!(
+            variable,
+            task::VariableName::File
+                | task::VariableName::RelativeFile
+                | task::VariableName::RelativeDir
+                | task::VariableName::Filename
+                | task::VariableName::Dirname
+                | task::VariableName::Stem
+                | task::VariableName::Symbol
+                | task::VariableName::Row
+                | task::VariableName::Column
+                | task::VariableName::SelectedText
+                | task::VariableName::Language
+                | task::VariableName::RunnableSymbol
+                | task::VariableName::Custom(_)
+        )
+    }
+
+    pub fn schedule(
+        &self,
+        workspace: &mut Workspace,
+        kind: TaskSourceKind,
+        task: ResolvedTask,
+        omit_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        if !kind.is_supported() {
+            Self::unavailable(workspace, cx);
+            return;
+        }
+        if matches!(
+            kind,
+            TaskSourceKind::Language { .. } | TaskSourceKind::Lsp { .. }
+        ) || Self::task_uses_editor(&task)
+        {
+            let Some(document) = self.document() else {
+                Self::unavailable(workspace, cx);
+                return;
+            };
+            workspace.schedule_selected_task(document, kind, task, omit_history, window, cx);
+        } else {
+            workspace.schedule_resolved_task(kind, task, omit_history, window, cx);
+        }
+    }
+
+    pub fn confirm(
+        &self,
+        tree: Option<WorktreeId>,
+        kind: &TaskSourceKind,
+        uses_editor: bool,
+        cx: &mut App,
+    ) -> bool {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                let current = self.current(
+                    workspace,
+                    workspace.project().read(cx),
+                    tree,
+                    kind,
+                    uses_editor,
+                    cx,
+                );
+                if !current {
+                    Self::unavailable(workspace, cx);
+                }
+                current
+            })
+            .unwrap_or(false)
+    }
+
+    fn unavailable(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+        workspace.show_toast(
+            Toast::new(
+                NotificationId::unique::<TaskSelection>(),
+                ui::t("Task configuration or workspace access changed"),
+            ),
+            cx,
+        );
+    }
+}
 
 /// A modal used to spawn new tasks.
 pub struct TasksModalDelegate {
@@ -31,7 +216,7 @@ pub struct TasksModalDelegate {
     divider_index: Option<usize>,
     matches: Vec<StringMatch>,
     selected_index: usize,
-    workspace: WeakEntity<Workspace>,
+    selection: TaskSelection,
     prompt: String,
     task_contexts: Arc<TaskContexts>,
     placeholder_text: Arc<str>,
@@ -49,7 +234,7 @@ impl TasksModalDelegate {
         task_store: Entity<TaskStore>,
         task_contexts: Arc<TaskContexts>,
         task_overrides: Option<TaskOverrides>,
-        workspace: WeakEntity<Workspace>,
+        selection: TaskSelection,
     ) -> Self {
         let placeholder_text = if let Some(TaskOverrides {
             reveal_target: Some(RevealTarget::Center),
@@ -61,7 +246,7 @@ impl TasksModalDelegate {
         };
         Self {
             task_store,
-            workspace,
+            selection,
             candidates: None,
             matches: Vec::new(),
             last_used_candidate_index: None,
@@ -103,6 +288,39 @@ impl TasksModalDelegate {
         ))
     }
 
+    fn schedule(
+        &self,
+        kind: TaskSourceKind,
+        mut task: ResolvedTask,
+        omit_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let tree = match &kind {
+            TaskSourceKind::Worktree { id, .. } => Some(*id),
+            _ => self.task_contexts.worktree(),
+        };
+        if self
+            .selection
+            .confirm(tree, &kind, TaskSelection::task_uses_editor(&task), cx)
+        {
+            if let Some(TaskOverrides {
+                reveal_target: Some(target),
+            }) = self.task_overrides
+            {
+                task.resolved.reveal_target = target;
+            }
+            self.selection
+                .workspace
+                .update(cx, |workspace, cx| {
+                    self.selection
+                        .schedule(workspace, kind, task, omit_history, window, cx);
+                })
+                .log_err();
+        }
+        cx.emit(DismissEvent);
+    }
+
     fn delete_previously_used(&mut self, ix: usize, cx: &mut App) {
         let Some(candidates) = self.candidates.as_mut() else {
             return;
@@ -133,7 +351,7 @@ impl TasksModal {
         task_contexts: Arc<TaskContexts>,
         task_overrides: Option<TaskOverrides>,
         is_modal: bool,
-        workspace: WeakEntity<Workspace>,
+        selection: TaskSelection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -143,7 +361,7 @@ impl TasksModal {
                     task_store.clone(),
                     task_contexts,
                     task_overrides,
-                    workspace.clone(),
+                    selection,
                 ),
                 window,
                 cx,
@@ -273,7 +491,7 @@ impl PickerDelegate for TasksModalDelegate {
                     let task_list = task_inventory.update(cx, |this, cx| {
                         this.used_and_current_resolved_tasks(self.task_contexts.clone(), cx)
                     });
-                    let workspace = self.workspace.clone();
+                    let workspace = self.selection.workspace.clone();
                     let lsp_task_sources = self.task_contexts.lsp_task_sources.clone();
                     let task_position = self.task_contexts.latest_selection;
                     cx.spawn(async move |picker, cx| {
@@ -400,31 +618,12 @@ impl PickerDelegate for TasksModalDelegate {
                 let ix = current_match.candidate_id;
                 self.candidates
                     .as_ref()
-                    .map(|candidates| candidates[ix].clone())
+                    .and_then(|candidates| candidates.get(ix).cloned())
             });
-        let Some((task_source_kind, mut task)) = task else {
+        let Some((task_source_kind, task)) = task else {
             return;
         };
-        if let Some(TaskOverrides {
-            reveal_target: Some(reveal_target),
-        }) = &self.task_overrides
-        {
-            task.resolved.reveal_target = *reveal_target;
-        }
-
-        self.workspace
-            .update(cx, |workspace, cx| {
-                workspace.schedule_resolved_task(
-                    task_source_kind,
-                    task,
-                    omit_history_entry,
-                    window,
-                    cx,
-                );
-            })
-            .ok();
-
-        cx.emit(DismissEvent);
+        self.schedule(task_source_kind, task, omit_history_entry, window, cx);
     }
 
     fn dismissed(&mut self, _window: &mut Window, cx: &mut Context<picker::Picker<Self>>) {
@@ -600,28 +799,10 @@ impl PickerDelegate for TasksModalDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        let Some((task_source_kind, mut task)) = self.spawn_oneshot() else {
+        let Some((task_source_kind, task)) = self.spawn_oneshot() else {
             return;
         };
-
-        if let Some(TaskOverrides {
-            reveal_target: Some(reveal_target),
-        }) = self.task_overrides
-        {
-            task.resolved.reveal_target = reveal_target;
-        }
-        self.workspace
-            .update(cx, |workspace, cx| {
-                workspace.schedule_resolved_task(
-                    task_source_kind,
-                    task,
-                    omit_history_entry,
-                    window,
-                    cx,
-                )
-            })
-            .ok();
-        cx.emit(DismissEvent);
+        self.schedule(task_source_kind, task, omit_history_entry, window, cx);
     }
 
     fn separators_after_indices(&self) -> Vec<usize> {
@@ -1386,6 +1567,26 @@ mod tests {
         workspace: &Entity<Workspace>,
         cx: &mut VisualTestContext,
     ) -> Entity<Picker<TasksModalDelegate>> {
+        use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+        cx.update(|_, cx| {
+            let project = workspace.read(cx).project().read(cx);
+            if project.is_local()
+                && project.fs().is_fake()
+                && TrustedWorktrees::try_get_global(cx).is_none()
+            {
+                let store = project.worktree_store();
+                let roots = project
+                    .visible_worktrees(cx)
+                    .map(|tree| PathTrust::Worktree(tree.read(cx).id()))
+                    .collect();
+                trusted_worktrees::init(Default::default(), cx);
+                TrustedWorktrees::try_get_global(cx)
+                    .expect("fixture trust")
+                    .update(cx, |trust, cx| {
+                        trust.trust(&store, roots, cx);
+                    });
+            }
+        });
         cx.dispatch_action(Spawn::modal());
         workspace.update(cx, |workspace, cx| {
             workspace

@@ -90,6 +90,52 @@ message GetReferencesResponse {
   repeated Location locations = 1;
 }
 
+// Only documents already open and shared in this remote session are eligible.
+// Each revision is independently observed on the host, including the source.
+message SymbolTraceDocument {
+  BufferVersion revision = 1;
+  uint64 worktree_id = 2;
+  string path = 3;
+}
+
+message GetSymbolOrigins {
+  uint64 project_id = 1;
+  uint32 protocol = 2;
+  uint64 server_id = 3;
+  uint64 session = 4;
+  SymbolTraceDocument source = 5;
+  PointUtf16 position = 6;
+  repeated SymbolTraceDocument targets = 7;
+}
+
+message SymbolTraceLocation {
+  enum Kind {
+    UNKNOWN = 0;
+    DEFINITION = 1;
+    TYPE_DEFINITION = 2;
+    IMPLEMENTATION = 3;
+    REFERENCE = 4;
+  }
+  uint64 buffer_id = 1;
+  PointUtf16 start = 2;
+  PointUtf16 end = 3;
+  Kind kind = 4;
+}
+
+message GetSymbolOriginsResponse {
+  uint32 protocol = 1;
+  uint64 server_id = 2;
+  uint64 session = 3;
+  SymbolTraceDocument source = 4;
+  repeated SymbolTraceDocument documents = 5;
+  repeated SymbolTraceLocation locations = 6;
+  bool filtered = 7;
+  bool limit = 8;
+  bool timeout = 9;
+  bool unavailable = 10;
+  bool missing_version = 11;
+}
+
 message GetDocumentHighlights {
   uint64 project_id = 1;
   uint64 buffer_id = 2;

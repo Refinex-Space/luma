@@ -17,6 +17,7 @@ mod search_history;
 mod signature_help;
 mod task_inventory;
 mod trusted_worktrees;
+mod workspace_edit;
 mod yarn;
 
 use anyhow::Result;
@@ -1427,6 +1428,174 @@ async fn test_fifo_settings_file_does_not_block_other_settings_files(
             vec![(rel_path("b").into_arc(), NonZeroU32::new(2))],
             false,
         )
+    );
+}
+
+#[gpui::test]
+async fn native_configuration_only_reads_project_owned_tasks_and_debug_files(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    TaskStore::init(None);
+    let root = Path::new(path!("/dir"));
+    let fs = FakeFs::new(cx.executor());
+    let tasks = r#"{"tasks":[{"type":"shell","label":"run","command":"external"}]}"#;
+    let launch = r#"{"configurations":[{"type":"debugpy","name":"debug","request":"launch"}]}"#;
+    fs.insert_tree(
+        root,
+        json!({
+            ".vscode": {"tasks.json": tasks, "launch.json": launch},
+            "nested": {".vscode": {"tasks.json": "invalid", "launch.json": "invalid"}}
+        }),
+    )
+    .await;
+    let external = [
+        root.join(".vscode/tasks.json"),
+        root.join(".vscode/launch.json"),
+        root.join("nested/.vscode/tasks.json"),
+        root.join("nested/.vscode/launch.json"),
+    ];
+    let writes = external
+        .each_ref()
+        .map(|path| fs.write_count_for_path(path));
+    let project = Project::test(fs.clone(), [root], cx).await;
+    cx.run_until_parked();
+    let (worktree_id, inventory) = project.read_with(cx, |project, cx| {
+        let tree = project.worktrees(cx).next().expect("worktree");
+        assert!(
+            tree.read(cx)
+                .entry_for_path(rel_path(".vscode/tasks.json"))
+                .is_some()
+        );
+        (
+            tree.read(cx).id(),
+            project
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .expect("inventory")
+                .clone(),
+        )
+    });
+    let contexts = TaskContexts {
+        active_worktree_context: Some((worktree_id, TaskContext::default())),
+        ..Default::default()
+    };
+    let assert_candidates = async |cx: &mut TestAppContext, has_native: bool| {
+        let tasks = inventory
+            .read_with(cx, |inventory, cx| {
+                inventory.list_tasks(None, None, Some(worktree_id), cx)
+            })
+            .await;
+        let (_, scenarios) = inventory
+            .update(cx, |inventory, cx| {
+                inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
+            })
+            .await;
+        assert_eq!(tasks.len(), usize::from(has_native));
+        assert_eq!(scenarios.len(), usize::from(has_native));
+        for (source, template) in tasks {
+            assert_eq!(template.command, "native");
+            assert!(
+                matches!(source, TaskSourceKind::Worktree {directory_in_worktree, ..}
+                if directory_in_worktree.as_ref() == rel_path("nested/.zed"))
+            );
+        }
+        for (source, scenario) in scenarios {
+            assert_eq!(scenario.label, "debug");
+            assert!(
+                matches!(source, TaskSourceKind::Worktree {directory_in_worktree, ..}
+                if directory_in_worktree.as_ref() == rel_path("nested/.zed"))
+            );
+        }
+    };
+    assert_eq!(
+        external.each_ref().map(|path| fs.load_count_for_path(path)),
+        [0; 4]
+    );
+    assert_candidates(cx, false).await;
+    let native = root.join("nested/.zed");
+    fs.insert_tree(
+        &native,
+        json!({
+            "tasks.json": r#"[{"label":"run","command":"native"},]"#,
+            "debug.json": r#"[{"label":"debug","adapter":"Debugpy","request":"launch"},]"#,
+        }),
+    )
+    .await;
+    cx.run_until_parked();
+    assert_candidates(cx, true).await;
+    for name in ["tasks.json", "debug.json"] {
+        assert!(fs.load_count_for_path(native.join(name)) > 0);
+    }
+
+    let revision = inventory.read_with(cx, |inventory, _| inventory.configuration_revision());
+    fs.insert_file(
+        root.join("nested/.vscode/tasks.json"),
+        tasks.as_bytes().to_vec(),
+    )
+    .await;
+    fs.insert_file(
+        root.join("nested/.vscode/launch.json"),
+        launch.as_bytes().to_vec(),
+    )
+    .await;
+    cx.run_until_parked();
+    assert_eq!(
+        inventory.read_with(cx, |inventory, _| inventory.configuration_revision()),
+        revision
+    );
+    assert_candidates(cx, true).await;
+    for name in ["tasks.json", "debug.json"] {
+        fs.remove_file(&native.join(name), Default::default())
+            .await
+            .expect("remove fixture");
+    }
+    cx.run_until_parked();
+    assert_candidates(cx, false).await;
+    drop(inventory);
+    drop(project);
+    cx.run_until_parked();
+    let reopened = Project::test(fs.clone(), [root], cx).await;
+    cx.run_until_parked();
+    assert_eq!(
+        external.each_ref().map(|path| fs.load_count_for_path(path)),
+        [0; 4]
+    );
+    for ((path, before), expected) in external
+        .iter()
+        .zip(writes)
+        .zip([tasks, launch, tasks, launch])
+    {
+        let fixture_edits = usize::from(path.starts_with(root.join("nested")));
+        assert_eq!(fs.write_count_for_path(path), before + fixture_edits);
+        assert_eq!(
+            fs.read_file_sync(path).expect("original content"),
+            expected.as_bytes()
+        );
+    }
+    let editor_file = reopened
+        .update(cx, |project, cx| {
+            let worktree_id = project
+                .worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id();
+            project.open_buffer((worktree_id, rel_path(".vscode/tasks.json")), cx)
+        })
+        .await
+        .expect("explicit open");
+    editor_file.update(cx, |buffer, cx| {
+        assert_eq!(buffer.text(), tasks);
+        buffer.edit([(0..0, "// unsaved\n")], None, cx);
+        assert_eq!(buffer.text(), format!("// unsaved\n{tasks}"));
+    });
+    let opened = root.join(".vscode/tasks.json");
+    assert!(fs.load_count_for_path(&opened) > 0);
+    assert_eq!(
+        fs.read_file_sync(opened).expect("on disk"),
+        tasks.as_bytes()
     );
 }
 
@@ -9249,6 +9418,332 @@ async fn test_unregistering_dynamic_completion_preserves_static_capability(
 }
 
 #[gpui::test]
+async fn test_completion_explicit_edit_cannot_retarget_after_receiver_changes(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({"a.ts": "old.fo"}))
+        .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(typescript_lang());
+    let mut servers = languages.register_fake_lsp(
+        "TypeScript",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                completion_provider: Some(lsp::CompletionOptions::default()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (buffer, _registration) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
+        })
+        .await
+        .expect("open document");
+    let server = servers.next().await.expect("connected server");
+    for (edit, expected) in [
+        (vec![(6..6, "r")], Some("for")),
+        (vec![(0..3, "new")], None),
+        (vec![(0..0, "r"), (6..6, "r")], None),
+        (vec![(6..6, ".another")], None),
+    ] {
+        buffer.update(cx, |buffer, cx| buffer.set_text("old.fo", cx));
+        cx.executor().run_until_parked();
+        let (release, pending) = oneshot::channel::<()>();
+        let mut pending = Some(pending);
+        server.set_request_handler::<lsp::request::Completion, _, _>(move |params, _| {
+            let pending = pending.take().expect("one request");
+            async move {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(0, 6)
+                );
+                pending.await?;
+                Ok(Some(lsp::CompletionResponse::Array(vec![
+                    lsp::CompletionItem {
+                        label: "format".into(),
+                        text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit::new(
+                            lsp::Range::new(lsp::Position::new(0, 4), lsp::Position::new(0, 6)),
+                            "format".into(),
+                        ))),
+                        ..Default::default()
+                    },
+                ])))
+            }
+        });
+        let task = project.update(cx, |project, cx| {
+            project.completions(&buffer, 6, DEFAULT_COMPLETION_CONTEXT, cx)
+        });
+        cx.executor().run_until_parked();
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(edit.clone(), None, cx);
+        });
+        release.send(()).expect("release completion");
+        let responses = task.await.expect("completion query");
+        assert_eq!(
+            completion_edit_texts(responses, &buffer, cx),
+            expected
+                .into_iter()
+                .map(|word| (word.to_owned(), None))
+                .collect::<Vec<_>>(),
+            "after {edit:?}",
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_hover_and_signature_help_do_not_attach_to_another_overload(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/dir"), json!({"a.ts": "print(1)"}))
+        .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(typescript_lang());
+    let mut servers = languages.register_fake_lsp(
+        "TypeScript",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+                signature_help_provider: Some(lsp::SignatureHelpOptions::default()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (buffer, _registration) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
+        })
+        .await
+        .expect("open document");
+    let server = servers.next().await.expect("connected server");
+    cx.executor().run_until_parked();
+    let (release, pending) = oneshot::channel::<()>();
+    let pending = pending.shared();
+    server.set_request_handler::<lsp::request::HoverRequest, _, _>({
+        let pending = pending.clone();
+        move |_, _| {
+            let pending = pending.clone();
+            async move {
+                pending.await?;
+                Ok(Some(lsp::Hover {
+                    contents: lsp::HoverContents::Scalar(lsp::MarkedString::String(
+                        "print(number)".into(),
+                    )),
+                    range: Some(lsp::Range::new(
+                        lsp::Position::new(0, 0),
+                        lsp::Position::new(0, 5),
+                    )),
+                }))
+            }
+        }
+    });
+    server.set_request_handler::<lsp::request::SignatureHelpRequest, _, _>(move |_, _| {
+        let pending = pending.clone();
+        async move {
+            pending.await?;
+            Ok(Some(serde_json::from_value(json!({
+                "signatures":[{"label":"print(number)"}],"activeSignature":0
+            }))?))
+        }
+    });
+    let (docs, signatures) = project.update(cx, |project, cx| {
+        (
+            project.hover(&buffer, 2usize, cx),
+            project
+                .lsp_store()
+                .update(cx, |store, cx| store.signature_help(&buffer, 6usize, cx)),
+        )
+    });
+    cx.executor().run_until_parked();
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(6..7, "'s'")], None, cx);
+    });
+    release.send(()).expect("release response");
+    let docs = docs.await.unwrap_or_default();
+    let signatures = signatures.await.unwrap_or_default();
+    assert_eq!((docs.len(), signatures.len()), (0, 0));
+}
+
+#[gpui::test]
+async fn test_hover_jdt_rechecks_a_rangeless_declaration_from_an_older_document(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({"Order.java": "class Order { Receipt data; }"}),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(Arc::new(Language::new(
+        LanguageConfig {
+            name: "Java".into(),
+            matcher: Arc::new(LanguageMatcher {
+                path_suffixes: vec!["java".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        None,
+    )));
+    let mut servers = languages.register_fake_lsp(
+        "Java",
+        FakeLspAdapter {
+            name: "jdtls",
+            capabilities: lsp::ServerCapabilities {
+                hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (buffer, _registration) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/Order.java"), cx)
+        })
+        .await
+        .expect("open document");
+    let server = servers.next().await.expect("connected server");
+    cx.executor().run_until_parked();
+    for (stale, edit, expected_requests, expected) in [
+        (0, false, 1, Some("shop.Receipt")),
+        (1, false, 2, Some("shop.Receipt")),
+        (2, false, 2, None),
+        (1, true, 1, None),
+    ] {
+        let count = Arc::new(atomic::AtomicUsize::new(0));
+        server.set_request_handler::<lsp::request::HoverRequest, _, _>({
+            let count = count.clone();
+            move |params, _| {
+                let index = count.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    assert_eq!(
+                        params.text_document_position_params.position,
+                        lsp::Position::new(0, 20)
+                    );
+                    let name = if index < stale {
+                        "List<BigInteger> totals"
+                    } else {
+                        "shop.Receipt"
+                    };
+                    Ok(Some(serde_json::from_value(json!({"contents":[
+                        {"language":"java", "value":name},
+                        "Source: Order.java"
+                    ]}))?))
+                }
+            }
+        });
+        let response = project.update(cx, |project, cx| project.hover(&buffer, 20usize, cx));
+        cx.executor().run_until_parked();
+        if edit {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(14..21, "Invoice")], None, cx);
+            });
+        }
+        cx.executor().advance_clock(Duration::from_millis(200));
+        let hovers = response.await.unwrap_or_default();
+        assert_eq!(
+            hovers
+                .first()
+                .and_then(|hover| hover.contents.first())
+                .map(|block| block.text.as_str()),
+            expected,
+        );
+        assert_eq!(count.load(atomic::Ordering::SeqCst), expected_requests);
+    }
+
+    if let Some(path) = std::env::var_os("LUMA_JAVA_HOVER_CAPTURE") {
+        let directory = Path::new(&path);
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(directory.join(name)).expect("JDT response"))
+                .expect("valid local JDT capture")
+        };
+        let capture = read("signature.json");
+        let probes = read("hover-probe.json");
+        assert_eq!(capture["fixtureHash"], probes["fixtureHash"]);
+        let mut checked = 0;
+        let mut retried = 0;
+        for record in capture["records"].as_array().expect("Java source records") {
+            for case in std::iter::once(record).chain(record.get("edited")) {
+                let text = case["text"].as_str().expect("source");
+                let binding = case["binding"].as_str().expect("javac binding");
+                let subject = binding.split('(').next().expect("declaration");
+                let position: lsp::Position =
+                    serde_json::from_value(case["hover"]["params"]["position"].clone())
+                        .expect("hover position");
+                let initial = case["hover"]["result"].clone();
+                let needs_retry = !initial["contents"][0]["value"]
+                    .as_str()
+                    .expect("Java header")
+                    .contains(subject);
+                let mut responses = vec![initial];
+                if needs_retry {
+                    let confirmed = probes["records"]
+                        .as_array()
+                        .expect("timed probes")
+                        .iter()
+                        .filter(|probe| probe["target"] == text)
+                        .flat_map(|probe| probe["queries"].as_array().expect("probe queries"))
+                        .find(|query| {
+                            query["requested"] == 50
+                                && query["params"]["position"]
+                                    == case["hover"]["params"]["position"]
+                        })
+                        .expect("same source, cursor and subsequent provider reply");
+                    responses.push(confirmed["result"].clone());
+                    retried += 1;
+                }
+                let mut responses = responses.into_iter();
+                server.set_request_handler::<lsp::request::HoverRequest, _, _>(move |params, _| {
+                    assert_eq!(params.text_document_position_params.position, position);
+                    let response = responses
+                        .next()
+                        .expect("only retry contradictory declarations");
+                    async move { Ok(Some(serde_json::from_value(response)?)) }
+                });
+                buffer.update(cx, |buffer, cx| buffer.set_text(text, cx));
+                cx.executor().run_until_parked();
+                let query = project.update(cx, |project, cx| {
+                    project.hover(&buffer, language::point_from_lsp(position).0, cx)
+                });
+                cx.executor().run_until_parked();
+                cx.executor().advance_clock(Duration::from_millis(200));
+                let results = query.await.expect("hover response");
+                let [response] = results.as_slice() else {
+                    panic!("missing unique documentation for {binding}");
+                };
+                assert!(
+                    response
+                        .contents
+                        .first()
+                        .is_some_and(|part| part.text.contains(subject))
+                );
+                assert!(
+                    response
+                        .contents
+                        .iter()
+                        .skip(1)
+                        .any(|part| !part.text.is_empty())
+                );
+                checked += 1;
+            }
+        }
+        eprintln!("JDT hover checked={checked} retried={retried}");
+        assert!(checked > 0 && retried > 0);
+    }
+}
+
+#[gpui::test]
 async fn test_completions_with_edit_ranges(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
@@ -12207,6 +12702,346 @@ async fn test_lsp_rename_notifications(cx: &mut gpui::TestAppContext) {
         .await
         .unwrap();
     assert_eq!(resolved_workspace_edit.get(), Some(&expected_edit));
+}
+
+fn call_hierarchy_item(path: &str, name: &str) -> lsp::CallHierarchyItem {
+    lsp::CallHierarchyItem {
+        name: name.to_owned(),
+        kind: lsp::SymbolKind::FUNCTION,
+        tags: None,
+        detail: None,
+        uri: Uri::from_file_path(path).expect("valid file URI"),
+        range: call_hierarchy_range(0, 0, 12),
+        selection_range: call_hierarchy_range(0, 3, 3 + name.len() as u32),
+        data: None,
+    }
+}
+
+fn call_hierarchy_range(line: u32, start: u32, end: u32) -> lsp::Range {
+    lsp::Range::new(
+        lsp::Position::new(line, start),
+        lsp::Position::new(line, end),
+    )
+}
+
+const CALL_HIERARCHY_MAIN: &str = "fn main() { /*😀*/ target(); }";
+const CALL_HIERARCHY_CALLER: &str = "fn caller() { /*😀*/ target(); target(); }";
+
+async fn call_hierarchy_fixture(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Project>,
+    Entity<Buffer>,
+    Arc<FakeFs>,
+    lsp::FakeLanguageServer,
+    project::lsp_store::OpenLspBufferHandle,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            "main.rs": CALL_HIERARCHY_MAIN,
+            "caller.rs": CALL_HIERARCHY_CALLER,
+            "target.rs": "fn target() {}",
+        }),
+    )
+    .await;
+    fs.insert_tree(path!("/other"), json!({"target.rs": "fn target() {}"}))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(rust_lang());
+    let mut servers = languages.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                call_hierarchy_provider: Some(lsp::CallHierarchyServerCapability::Simple(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (source, registration) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/main.rs"), cx)
+        })
+        .await
+        .expect("source");
+    let server = servers.next().await.expect("registered server");
+    cx.executor().run_until_parked();
+    (project, source, fs, server, registration)
+}
+
+#[gpui::test]
+async fn test_call_hierarchy_does_not_open_an_unverified_server_path(cx: &mut TestAppContext) {
+    let (project, source, fs, server, _registration) = call_hierarchy_fixture(cx).await;
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let _observed = project.update(cx, |project, cx| {
+        let opened = opened.clone();
+        cx.subscribe(project.buffer_store(), move |_, _, event, _| {
+            if let project::buffer_store::BufferStoreEvent::BufferAdded(buffer) = event {
+                opened.borrow_mut().push(buffer.entity_id());
+            }
+        })
+    });
+    fs.pause_events();
+    fs.insert_symlink(
+        path!("/dir/target.rs"),
+        PathBuf::from(path!("/other/target.rs")),
+    )
+    .await;
+    let reads = Arc::new(atomic::AtomicUsize::new(0));
+    fs.before_load_bytes(path!("/other/target.rs"), {
+        let reads = reads.clone();
+        async move {
+            reads.fetch_add(1, atomic::Ordering::SeqCst);
+        }
+        .boxed()
+    });
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        Ok(Some(vec![
+            call_hierarchy_item(path!("/other/target.rs"), "target"),
+            call_hierarchy_item(path!("/dir/target.rs"), "target"),
+            call_hierarchy_item(path!("/dir/main.rs"), "main"),
+        ]))
+    });
+    let items = project
+        .update(cx, |project, cx| {
+            project.prepare_call_hierarchy(&source, 3, cx)
+        })
+        .await
+        .expect("verified roots")
+        .expect("service");
+    assert_eq!(
+        reads.load(atomic::Ordering::SeqCst),
+        0,
+        "must filter before reading"
+    );
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].buffer, source);
+    assert_eq!(
+        project.read_with(cx, |project, cx| project.worktrees(cx).count()),
+        1
+    );
+    let store = project.read_with(cx, |project, _| project.lsp_store());
+    let status = store
+        .update(cx, |store, cx| {
+            store.prepare_call_hierarchy_with_status(&source, PointUtf16::new(0, 3), cx)
+        })
+        .await
+        .expect("partial result");
+    assert_eq!(status.items.len(), 1);
+    assert_eq!(status.omitted, 2);
+    assert!(opened.borrow().is_empty(), "rejected files must never open");
+}
+
+#[gpui::test]
+async fn test_call_hierarchy_preserves_valid_roots_when_library_provider_rejects_an_item(
+    cx: &mut TestAppContext,
+) {
+    let (project, source, _fs, server, _registration) = call_hierarchy_fixture(cx).await;
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        let mut unowned = call_hierarchy_item(path!("/dir/target.rs"), "target");
+        unowned.uri = "jdt://contents/classes.jar/org.example/Factory.java?=project/classes.jar%3Corg.example%28Factory.class"
+            .parse().expect("class URI");
+        Ok(Some(vec![unowned, call_hierarchy_item(path!("/dir/main.rs"), "main")]))
+    });
+    let store = project.read_with(cx, |project, _| project.lsp_store());
+    let result = store
+        .update(cx, |store, cx| {
+            store.prepare_call_hierarchy_with_status(&source, PointUtf16::new(0, 3), cx)
+        })
+        .await
+        .expect("valid roots remain available");
+    assert_eq!(result.omitted, 1);
+    assert_eq!(result.items.len(), 1);
+    assert_eq!(result.items[0].buffer, source);
+}
+
+#[gpui::test]
+async fn test_call_hierarchy_checks_selection_inside_a_valid_declaration(cx: &mut TestAppContext) {
+    let (project, source, _fs, server, _registration) = call_hierarchy_fixture(cx).await;
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        let good = call_hierarchy_item(path!("/dir/main.rs"), "main");
+        let mut items = vec![good.clone()];
+        for (range, selection_range) in [
+            (call_hierarchy_range(0, 0, 5), good.selection_range),
+            (
+                call_hierarchy_range(0, 3, 12),
+                call_hierarchy_range(0, 0, 3),
+            ),
+            (call_hierarchy_range(0, 0, 99), good.selection_range),
+            (
+                call_hierarchy_range(0, 0, 22),
+                call_hierarchy_range(0, 15, 16),
+            ),
+            (call_hierarchy_range(0, 7, 3), good.selection_range),
+            (good.range, call_hierarchy_range(0, 7, 3)),
+            (call_hierarchy_range(7, 1, 3), call_hierarchy_range(7, 1, 2)),
+        ] {
+            items.push(lsp::CallHierarchyItem {
+                range,
+                selection_range,
+                ..good.clone()
+            });
+        }
+        items.push(lsp::CallHierarchyItem {
+            selection_range: call_hierarchy_range(0, 3, 3),
+            ..good
+        });
+        Ok(Some(items))
+    });
+    let items = project
+        .update(cx, |project, cx| {
+            project.prepare_call_hierarchy(&source, 3, cx)
+        })
+        .await
+        .expect("verified roots")
+        .expect("service");
+    assert_eq!(items.len(), 2, "only the valid name and point selection");
+    assert_eq!(items[1].selection_range.start, items[1].selection_range.end);
+}
+
+#[gpui::test]
+async fn test_call_hierarchy_checks_each_site_in_the_callers_document(cx: &mut TestAppContext) {
+    let (project, source, _fs, server, _registration) = call_hierarchy_fixture(cx).await;
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        Ok(Some(vec![
+            call_hierarchy_item(path!("/dir/main.rs"), "main"),
+            call_hierarchy_item(path!("/dir/target.rs"), "target"),
+        ]))
+    });
+    server.set_request_handler::<lsp::request::CallHierarchyIncomingCalls, _, _>(
+        |_, _| async move {
+            Ok(Some(vec![lsp::CallHierarchyIncomingCall {
+                from: call_hierarchy_item(path!("/dir/caller.rs"), "caller"),
+                from_ranges: vec![
+                    call_hierarchy_range(0, 21, 27),
+                    call_hierarchy_range(0, 17, 18),
+                    call_hierarchy_range(0, 31, 37),
+                    call_hierarchy_range(0, 11, 9),
+                    call_hierarchy_range(8, 1, 7),
+                ],
+            }]))
+        },
+    );
+    server.set_request_handler::<lsp::request::CallHierarchyOutgoingCalls, _, _>(
+        |_, _| async move {
+            let to = call_hierarchy_item(path!("/dir/target.rs"), "target");
+            Ok(Some(vec![
+                lsp::CallHierarchyOutgoingCall {
+                    to: to.clone(),
+                    from_ranges: vec![
+                        call_hierarchy_range(0, 15, 16),
+                        call_hierarchy_range(0, 19, 25),
+                        call_hierarchy_range(0, 2, 90),
+                    ],
+                },
+                lsp::CallHierarchyOutgoingCall {
+                    to,
+                    from_ranges: vec![call_hierarchy_range(7, 0, 1)],
+                },
+            ]))
+        },
+    );
+    let items = project
+        .update(cx, |project, cx| {
+            project.prepare_call_hierarchy(&source, 3, cx)
+        })
+        .await
+        .expect("roots")
+        .expect("service");
+    let root = |name: &str| {
+        items
+            .iter()
+            .find(|item| item.name == name)
+            .expect("root")
+            .clone()
+    };
+    let incoming = project
+        .update(cx, |project, cx| project.incoming_calls(root("target"), cx))
+        .await
+        .expect("incoming")
+        .expect("service");
+    let outgoing = project
+        .update(cx, |project, cx| project.outgoing_calls(root("main"), cx))
+        .await
+        .expect("outgoing")
+        .expect("service");
+    let text = |location: &language::Location| {
+        location.buffer.read_with(cx, |buffer, _| {
+            buffer
+                .text_for_range(location.range.clone())
+                .collect::<String>()
+        })
+    };
+    assert_eq!(incoming.len(), 1);
+    assert_eq!(
+        outgoing.len(),
+        1,
+        "do not turn invalid sites into declarations"
+    );
+    assert_eq!(
+        incoming[0]
+            .from_ranges
+            .iter()
+            .map(&text)
+            .collect::<Vec<_>>(),
+        ["target", "target"]
+    );
+    assert_eq!(
+        outgoing[0]
+            .from_ranges
+            .iter()
+            .map(&text)
+            .collect::<Vec<_>>(),
+        ["target"]
+    );
+    assert_eq!(outgoing[0].from_ranges[0].buffer, source);
+    assert_ne!(outgoing[0].to.buffer, source);
+}
+
+#[gpui::test]
+async fn test_call_hierarchy_prepare_failure_and_missing_route_are_not_empty_results(
+    cx: &mut TestAppContext,
+) {
+    let (project, source, _fs, server, _registration) = call_hierarchy_fixture(cx).await;
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        anyhow::bail!("call hierarchy fixture error")
+    });
+    let failure = project
+        .update(cx, |project, cx| {
+            project.prepare_call_hierarchy(&source, 3, cx)
+        })
+        .await;
+    assert!(
+        failure.is_err(),
+        "a provider failure must stay distinguishable from no symbol"
+    );
+    server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(|_, _| async move {
+        Ok(Some(vec![call_hierarchy_item(
+            path!("/dir/main.rs"),
+            "main",
+        )]))
+    });
+    let mut item = project
+        .update(cx, |project, cx| {
+            project.prepare_call_hierarchy(&source, 3, cx)
+        })
+        .await
+        .expect("root")
+        .expect("service")
+        .into_iter()
+        .next()
+        .expect("main");
+    item.server_id = LanguageServerId(usize::MAX);
+    assert!(
+        project
+            .update(cx, |project, cx| project.incoming_calls(item, cx))
+            .await
+            .is_err()
+    );
 }
 
 #[gpui::test]
@@ -24933,4 +25768,241 @@ fn lsp_edit(start: (u32, u32), end: (u32, u32), new_text: &str) -> lsp::TextEdit
         ),
         new_text: String::from(new_text),
     }
+}
+
+#[gpui::test]
+#[ignore = "requires the offline Spring Guides reactor, classpath capture, local Maven artifacts and JDK 8"]
+async fn test_project_view_imported_spring_reactor(cx: &mut TestAppContext) {
+    check_imported_project_view(Some(0), cx)
+        .await
+        .expect("imported project view");
+}
+
+#[gpui::test]
+#[ignore = "requires the offline Spring Guides reactor, classpath capture, local Maven artifacts and JDK 8"]
+async fn test_project_view_imported_spring_reactor_with_deferred_sources(cx: &mut TestAppContext) {
+    check_imported_project_view(None, cx)
+        .await
+        .expect("deferred project view");
+}
+
+#[gpui::test]
+#[ignore = "requires the offline Spring Guides reactor, classpath capture, local Maven artifacts and JDK 8"]
+async fn test_project_view_imported_spring_reactor_with_deferred_source_roots(
+    cx: &mut TestAppContext,
+) {
+    check_imported_project_view(Some(3), cx)
+        .await
+        .expect("deferred source roots");
+}
+
+#[gpui::test]
+#[ignore = "requires the offline Spring Guides reactor, classpath capture, local Maven artifacts and JDK 8"]
+async fn test_project_view_imported_spring_reactor_with_deferred_module(cx: &mut TestAppContext) {
+    check_imported_project_view(Some(1), cx)
+        .await
+        .expect("deferred module");
+}
+
+async fn check_imported_project_view(depth: Option<u32>, cx: &mut TestAppContext) -> Result<()> {
+    use project::{
+        java_project::JavaImportStatus,
+        project_view::{Key, ModuleKind, PackageScan, ProjectViewInput, View},
+        spring::fixture::{APPLICATION, PROPERTIES, SERVICE, recorded_jdt, selected_path},
+        trusted_worktrees::{PathTrust, TrustedWorktrees},
+    };
+
+    cx.executor().allow_parking();
+    let fixture = selected_path("LUMA_TEST_SPRING_ROOT")?;
+    let sdk = selected_path("JAVA_8_HOME")?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?.join("complete");
+    let fs = RealFs::new(None, cx.executor());
+    fs::copy_recursive(fs.as_ref(), &fixture, &root, Default::default()).await?;
+    cx.update(|cx| {
+        let mut settings = SettingsStore::test(cx);
+        let mut user = json!({"maven":{"auto_import":false,"offline":true}});
+        if let Some(depth) = depth {
+            user["file_scan_depth"] = json!(depth);
+        }
+        settings
+            .set_user_settings(&user.to_string(), cx)
+            .expect("offline");
+        cx.set_global(settings);
+        project::trusted_worktrees::init(Default::default(), cx);
+    });
+    let project = Project::test_with_worktree_trust(fs, [root.as_path()], cx).await;
+    let (tree, store, trust) = project.read_with(cx, |project, cx| {
+        let tree = project.visible_worktrees(cx).next().expect("root");
+        (
+            tree.read(cx).id(),
+            project.worktree_store(),
+            TrustedWorktrees::try_get_global(cx).expect("trust"),
+        )
+    });
+    trust.update(cx, |trust, cx| {
+        trust.trust(
+            &store,
+            [PathTrust::Worktree(tree)].into_iter().collect(),
+            cx,
+        );
+    });
+    let _peer = cx.update(|cx| recorded_jdt(&root, &fixture, &sdk, &project, tree, cx))?;
+    for _ in 0..100 {
+        if project.read_with(cx, |project, _| {
+            project
+                .java_project(tree)
+                .is_some_and(|state| state.status() == &JavaImportStatus::Ready)
+        }) {
+            break;
+        }
+        cx.executor().timer(Duration::from_millis(100)).await;
+    }
+    let mut scan = PackageScan::default();
+    let mut batches = 0;
+    let (input, view) = loop {
+        let input = project.read_with(cx, |project, cx| {
+            assert_eq!(
+                project.java_project(tree).expect("JDT import").status(),
+                &JavaImportStatus::Ready
+            );
+            Arc::new(ProjectViewInput::capture(project, tree, cx).expect("trusted worktree"))
+        });
+        let view = project
+            .read_with(cx, |project, cx| input.load(project, cx))
+            .await
+            .expect("view");
+        let next = project.read_with(cx, |project, cx| {
+            input.expand_package_sources(project, &mut scan, cx)
+        });
+        let Some(next) = next else {
+            assert!(!input.has_deferred_packages());
+            break (input, view);
+        };
+        batches += 1;
+        assert!(batches <= 8, "unexpected repeated discovery");
+        next.await;
+        cx.run_until_parked();
+    };
+    assert_eq!(batches > 0, depth != Some(0));
+    let modules = view.tree(View::Modules);
+    let packages = view.tree(View::Packages);
+    assert_eq!(
+        modules
+            .nodes()
+            .filter(|node| matches!(node.key, Key::Module(_, ModuleKind::Maven)))
+            .count(),
+        2
+    );
+    assert!(modules.nodes().any(|node| matches!(&node.key, Key::Library(_, _, library) if library.name.starts_with("spring-core-"))));
+    for (file, module, test) in [
+        (APPLICATION, "application", false),
+        (SERVICE, "library", false),
+        (
+            "application/src/test/java/com/example/multimodule/application/DemoApplicationTest.java",
+            "application",
+            true,
+        ),
+        (
+            "library/src/test/java/com/example/multimodule/service/MyServiceTest.java",
+            "library",
+            true,
+        ),
+    ] {
+        let path = RelPath::from_unix_str(file)?;
+        let id = project.read_with(cx, |project, cx| {
+            let handle = project.worktree_for_id(tree, cx).expect("root");
+            let entry = handle
+                .read(cx)
+                .entry_for_path(path)
+                .unwrap_or_else(|| panic!("Missing worktree entry {file}"));
+            assert!(
+                input.is_current(project, cx),
+                "Snapshot retired before opening {file}"
+            );
+            assert!(
+                !entry.is_ignored && !entry.is_private && !entry.is_hidden,
+                "Hidden source {file}"
+            );
+            input
+                .current_entry(path, project, cx)
+                .unwrap_or_else(|| panic!("Source unavailable: {file}"))
+                .id
+        });
+        let key = Key::Entry(id);
+        assert!(
+            modules.position(&key).is_some(),
+            "Missing module entry {file}"
+        );
+        let node = packages
+            .position(&key)
+            .and_then(|index| packages.get(index))
+            .unwrap_or_else(|| panic!("Missing package entry {file}"));
+        assert_eq!(
+            node.module.as_deref(),
+            Some(RelPath::from_unix_str(module)?)
+        );
+        let source = node.source.as_deref().expect("owned source");
+        assert_eq!(source.test, test);
+        let package = node
+            .parent
+            .and_then(|index| packages.get(index))
+            .expect("package");
+        let expected = if module == "library" {
+            "com.example.multimodule.service"
+        } else {
+            "com.example.multimodule.application"
+        };
+        assert_eq!(package.title.as_ref(), expected);
+    }
+    // Package discovery must not turn into recursive scanning of sibling
+    // resource folders. Open that folder through the regular module action.
+    let expanded;
+    let (modules, packages) = if depth.is_some_and(|depth| (1..=3).contains(&depth)) {
+        let resources = rel_path("application/src/main/resources");
+        let node = modules
+            .nodes()
+            .find(|node| node.path.as_deref() == Some(resources))
+            .expect("resource root");
+        assert!(node.unloaded, "package view expanded resources");
+        let id = project.read_with(cx, |project, cx| {
+            input
+                .current_entry(resources, project, cx)
+                .expect("resource directory")
+                .id
+        });
+        project
+            .update(cx, |project, cx| project.expand_entry(tree, id, cx))
+            .expect("expand resources")
+            .await?;
+        cx.run_until_parked();
+        let next = project.read_with(cx, |project, cx| {
+            assert!(!input.is_current(project, cx));
+            Arc::new(ProjectViewInput::capture(project, tree, cx).expect("expanded tree"))
+        });
+        expanded = project
+            .read_with(cx, |project, cx| next.load(project, cx))
+            .await
+            .expect("updated view");
+        (expanded.tree(View::Modules), expanded.tree(View::Packages))
+    } else {
+        (modules, packages)
+    };
+    assert!(
+        modules
+            .nodes()
+            .any(|node| node.path.as_deref() == Some(rel_path(PROPERTIES)))
+    );
+    assert!(
+        !packages
+            .nodes()
+            .any(|node| node.path.as_deref() == Some(rel_path(PROPERTIES)))
+    );
+    assert!(!modules.nodes().any(|node| {
+        node.path
+            .as_deref()
+            .is_some_and(|path| path.extension() == Some("class"))
+    }));
+    assert!(project.read_with(cx, |project, cx| project.opened_buffers(cx).is_empty()));
+    Ok(())
 }

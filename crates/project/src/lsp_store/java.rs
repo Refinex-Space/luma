@@ -1,3 +1,5 @@
+mod compiled;
+
 use super::LspStore;
 use crate::{
     java_runtime::JDTLS,
@@ -23,25 +25,43 @@ const MAX_PENDING: usize = 32;
 type ClassKey = (LanguageServerId, Uri);
 type ClassLoad = Shared<Task<Result<Entity<Buffer>, Arc<str>>>>;
 
+struct ClassDocument {
+    buffer: WeakEntity<Buffer>,
+    title: String,
+    compiled: Option<compiled::Compiled>,
+}
+
+struct PendingClass {
+    identity: Arc<()>,
+    task: ClassLoad,
+}
+
 #[derive(Default)]
 pub(super) struct JavaDocuments {
+    pub(super) restarting: HashMap<(WorktreeId, &'static str), std::sync::Weak<()>>,
+    pub(super) pending_restarts:
+        HashMap<LanguageServerId, std::sync::Weak<super::java_services::Reload>>,
     pub(super) debug_tools: collections::HashSet<LanguageServerId>,
     project: Option<WeakEntity<crate::Project>>,
     pub(super) preferences: Arc<OnceLock<tempfile::NamedTempFile>>,
     pub(super) gradle_sources: Arc<OnceLock<tempfile::NamedTempFile>>,
-    generation: u64,
-    open: HashMap<ClassKey, (WeakEntity<Buffer>, String)>,
-    pending: HashMap<ClassKey, ClassLoad>,
+    open: HashMap<ClassKey, ClassDocument>,
+    pending: HashMap<ClassKey, PendingClass>,
     // Existing tabs remain local-only even when an import invalidates their URI.
     local_only: HashMap<EntityId, WeakEntity<Buffer>>,
 }
 
 impl JavaDocuments {
-    pub(super) fn has_classes_for(&self, server: LanguageServerId) -> bool {
+    fn pending_request(&self, key: &ClassKey, identity: &Arc<()>) -> bool {
+        self.pending
+            .get(key)
+            .is_some_and(|task| Arc::ptr_eq(&task.identity, identity))
+    }
+
+    fn document(&self, buffer: &Entity<Buffer>) -> Option<&ClassDocument> {
         self.open
-            .keys()
-            .chain(self.pending.keys())
-            .any(|(id, _)| *id == server)
+            .values()
+            .find(|doc| doc.buffer.entity_id() == buffer.entity_id())
     }
 }
 
@@ -162,6 +182,9 @@ pub(super) fn initialize(options: &mut Option<Value>, workspace: &Value) {
             "overrideMethodsPromptSupport",
             "advancedGenerateAccessorsSupport",
             "generateConstructorsPromptSupport",
+            "generateToStringPromptSupport",
+            "hashCodeEqualsPromptSupport",
+            "generateDelegateMethodsPromptSupport",
             "extractInterfaceSupport",
             "moveRefactoringSupport",
         ] {
@@ -250,6 +273,56 @@ async fn attachment_exists(fs: &dyn fs::Fs, sources: &Path, archive: &Path) -> b
     false
 }
 
+pub(super) fn conflicting_hover(
+    hover: &Option<crate::Hover>,
+    buffer: &Buffer,
+    position: text::PointUtf16,
+) -> bool {
+    let Some(hover) = hover.as_ref().filter(|hover| hover.range.is_none()) else {
+        return false;
+    };
+    let Some(crate::HoverBlock {
+        kind: crate::HoverBlockKind::Code { language },
+        text,
+    }) = hover.contents.first()
+    else {
+        return false;
+    };
+    if language != "java" || text.starts_with('@') || text.contains(['\n', '{', '=']) {
+        return false;
+    }
+    let snapshot = buffer.snapshot();
+    let (word, _) = snapshot.surrounding_word(position, None);
+    let identifier = snapshot.text_for_range(word).collect::<String>();
+    if identifier.is_empty()
+        || matches!(
+            identifier.as_str(),
+            "this" | "super" | "var" | "new" | "class"
+        )
+    {
+        return false;
+    }
+    let segment = |ch: char| ch != '_' && ch != '$' && !ch.is_alphanumeric();
+    if identifier.starts_with(char::is_numeric) || identifier.contains(segment) {
+        return false;
+    }
+    let header = text
+        .split_once('(')
+        .map_or(text.as_str(), |(header, _)| header);
+    if header.split(segment).any(|name| name == identifier) {
+        return false;
+    }
+    // A qualified type or a Java field/method header names its subject.
+    // Free-form descriptions and other hover encodings are not declarations.
+    header.split_whitespace().next_back().is_some_and(|last| {
+        !last.is_empty()
+            && (header.contains('.') || header.contains(' '))
+            && last
+                .split('.')
+                .all(|name| !name.is_empty() && !name.contains(segment))
+    })
+}
+
 impl LspStore {
     pub(super) fn observe_java_trust(cx: &mut Context<Self>) {
         if let Some(trust) = TrustedWorktrees::try_get_global(cx) {
@@ -273,9 +346,15 @@ impl LspStore {
 
     pub(crate) fn invalidate_java_classes(&mut self) {
         if let Some(local) = self.as_local_mut() {
-            local.java.generation += 1;
             local.java.open.clear();
             local.java.pending.clear();
+        }
+    }
+
+    pub(crate) fn invalidate_java_classes_for(&mut self, server: LanguageServerId) {
+        if let Some(local) = self.as_local_mut() {
+            local.java.open.retain(|(id, _), _| *id != server);
+            local.java.pending.retain(|(id, _), _| *id != server);
         }
     }
 
@@ -336,7 +415,7 @@ impl LspStore {
             .java
             .open
             .iter()
-            .find(|(_, (weak, _))| weak.entity_id() == buffer.entity_id())?;
+            .find(|(_, document)| document.buffer.entity_id() == buffer.entity_id())?;
         Some((
             *id,
             uri.clone(),
@@ -352,10 +431,34 @@ impl LspStore {
     pub fn java_class_title(&self, buffer: &Entity<Buffer>) -> Option<String> {
         self.as_local()?
             .java
-            .open
-            .values()
-            .find(|(weak, _)| weak.entity_id() == buffer.entity_id())
-            .map(|(_, title)| title.clone())
+            .document(buffer)
+            .map(|doc| doc.title.clone())
+    }
+
+    pub(crate) fn compiled_java_selection(
+        &self,
+        buffer: &Entity<Buffer>,
+        word: Option<&str>,
+    ) -> Option<std::ops::Range<usize>> {
+        let document = self.as_local()?.java.document(buffer)?;
+        Some(document.compiled.as_ref()?.selection(word))
+    }
+
+    fn check_class_request(
+        &self,
+        key: &ClassKey,
+        identity: &Arc<()>,
+        tree: WorktreeId,
+        server: &Arc<LanguageServer>,
+        cx: &mut App,
+    ) -> Result<()> {
+        ensure!(
+            self.as_local()
+                .is_some_and(|local| local.java.pending_request(key, identity))
+                && Arc::ptr_eq(server, &self.trusted_jdt(key.0, tree, cx)?),
+            "Java class request expired"
+        );
+        Ok(())
     }
 
     pub(super) fn open_java_class(
@@ -399,21 +502,22 @@ impl LspStore {
         let local = self.as_local_mut().context("No local Java server")?;
         let fs = local.fs.clone();
         let java = &mut local.java;
-        if let Some((buffer, _)) = java.open.get(&key)
-            && let Some(buffer) = buffer.upgrade()
+        if let Some(document) = java.open.get(&key)
+            && document.compiled.is_none()
+            && let Some(buffer) = document.buffer.upgrade()
         {
             return Ok(Task::ready(Ok(buffer)).shared());
         }
         if let Some(load) = java.pending.get(&key) {
-            return Ok(load.clone());
+            return Ok(load.task.clone());
         }
-        java.open
-            .retain(|_, (buffer, _)| buffer.upgrade().is_some());
+        java.open.retain(|_, doc| doc.buffer.upgrade().is_some());
         ensure!(
             java.pending.len() < MAX_PENDING,
             "Too many pending Java class requests"
         );
-        let generation = java.generation;
+        let identity = Arc::new(());
+        let request = identity.clone();
         let project = java.project.clone();
         let task_key = key.clone();
         let load = cx
@@ -423,50 +527,66 @@ impl LspStore {
                     // with Maven offline. Let JDT interpret Eclipse logical paths.
                     let attachment =
                         crate::java_project::source_attachment(&server, uri.as_str()).await?;
-                    let path = attachment
+                    let owner = project.as_ref().and_then(WeakEntity::upgrade);
+                    let source = attachment
                         .source_attachment_path
                         .as_deref()
-                        .context("No sources attached to this Java library")?;
-                    let resolved =
-                        project
-                            .and_then(|project| project.upgrade())
-                            .and_then(|project| {
-                                project.read_with(cx, |project, _| {
-                                    project
-                                        .java_projects_for_worktree(tree)
-                                        .find(|(server_id, _)| *server_id == id)?
-                                        .1
-                                        .snapshot()
-                                        .map(|model| {
-                                            model.resolve_source_path(&attachment.jar_path, path)
-                                        })
-                                })
-                            });
-                    let verified_path = resolved.as_deref().unwrap_or(path);
-                    ensure!(
-                        attachment_exists(&*fs, verified_path, &attachment.jar_path).await,
-                        "Missing Java source attachment"
-                    );
-                    store.update(cx, |store, cx| {
-                        ensure!(
-                            store
-                                .as_local()
-                                .is_some_and(|local| local.java.generation == generation)
-                                && Arc::ptr_eq(&server, &store.trusted_jdt(id, tree, cx)?),
-                            "Java class request expired"
-                        );
-                        Ok::<_, anyhow::Error>(())
-                    })??;
-                    let response = server
-                        .request::<ClassFileContents>(
-                            lsp::TextDocumentIdentifier { uri },
-                            Duration::from_secs(30),
+                        .filter(|path| !path.as_os_str().is_empty());
+                    let attached = if let Some(path) = source {
+                        let resolved = owner.as_ref().and_then(|project| {
+                            project.read_with(cx, |project, _| {
+                                project
+                                    .java_projects_for_worktree(tree)
+                                    .find(|(server_id, _)| *server_id == id)?
+                                    .1
+                                    .snapshot()
+                                    .map(|model| {
+                                        model.resolve_source_path(&attachment.jar_path, path)
+                                    })
+                            })
+                        });
+                        attachment_exists(
+                            &*fs,
+                            resolved.as_deref().unwrap_or(path),
+                            &attachment.jar_path,
                         )
                         .await
-                        .into_response()
-                        .map_err(|_| anyhow!("JDT LS could not read this class"))?
-                        .filter(|text| !text.trim().is_empty())
-                        .context("No source or decompiled content available for this Java class")?;
+                    } else {
+                        false
+                    };
+                    store.update(cx, |store, cx| {
+                        store.check_class_request(&task_key, &request, tree, &server, cx)
+                    })??;
+                    let (response, compiled, title) = if attached {
+                        let response = server
+                            .request::<ClassFileContents>(
+                                lsp::TextDocumentIdentifier { uri },
+                                Duration::from_secs(30),
+                            )
+                            .await
+                            .into_response()
+                            .map_err(|_| anyhow!("JDT LS could not read this class"))?
+                            .filter(|text| !text.trim().is_empty())
+                            .context("No source available for this Java class")?;
+                        (response, None, title)
+                    } else {
+                        let library = owner.as_ref().context("Java project closed")?.read_with(
+                            cx,
+                            |project, cx| {
+                                compiled::Library::bind(
+                                    project,
+                                    tree,
+                                    id,
+                                    &uri,
+                                    &attachment.jar_path,
+                                    cx,
+                                )
+                            },
+                        )?;
+                        let (text, compiled) = cx.background_spawn(library.read()).await?;
+                        let title = compiled.title();
+                        (text, Some(compiled), title)
+                    };
                     ensure!(
                         response.len() <= MAX_CLASS_BYTES && !response.contains('\0'),
                         "Invalid or oversized Java class content"
@@ -476,13 +596,26 @@ impl LspStore {
                         .await
                         .context("Java language unavailable")?;
                     store.update(cx, |store, cx| {
-                        ensure!(
-                            store
-                                .as_local()
-                                .is_some_and(|local| local.java.generation == generation)
-                                && Arc::ptr_eq(&server, &store.trusted_jdt(id, tree, cx)?),
-                            "Java class request expired"
-                        );
+                        store.check_class_request(&task_key, &request, tree, &server, cx)?;
+                        if let Some(declaration) = &compiled {
+                            owner
+                                .as_ref()
+                                .context("Java project closed")?
+                                .read_with(cx, |project, cx| declaration.check(project, cx))?;
+                        }
+                        // Compiled declarations are derived locally. Re-read the verified
+                        // entry on each navigation so replacing the JAR cannot revive an
+                        // obsolete view; unchanged text can keep its existing editor.
+                        let java = &mut store.as_local_mut().context("Java project closed")?.java;
+                        if let Some(previous) = java.open.get_mut(&task_key)
+                            && let Some(buffer) = previous.buffer.upgrade()
+                            && previous.title == title
+                            && buffer.read(cx).read_only()
+                            && buffer.read(cx).text() == response
+                        {
+                            previous.compiled = compiled;
+                            return anyhow::Ok(buffer);
+                        }
                         // Registering in BufferStore would let a later collaboration
                         // session request archive text via OpenBufferById.
                         let buffer = cx.new(|cx| {
@@ -491,12 +624,17 @@ impl LspStore {
                             buffer.set_capability(Capability::ReadOnly, cx);
                             buffer
                         });
-                        let java = &mut store.as_local_mut().context("Java project closed")?.java;
                         java.local_only.retain(|_, weak| weak.upgrade().is_some());
                         java.local_only
                             .insert(buffer.entity_id(), buffer.downgrade());
-                        java.open
-                            .insert(task_key.clone(), (buffer.downgrade(), title));
+                        java.open.insert(
+                            task_key.clone(),
+                            ClassDocument {
+                                buffer: buffer.downgrade(),
+                                title,
+                                compiled,
+                            },
+                        );
                         Ok(buffer)
                     })?
                 }
@@ -504,7 +642,7 @@ impl LspStore {
                 if let Some(store) = store.upgrade() {
                     store.update(cx, |store, _| {
                         if let Some(local) = store.as_local_mut()
-                            && local.java.generation == generation
+                            && local.java.pending_request(&task_key, &request)
                         {
                             local.java.pending.remove(&task_key);
                         }
@@ -513,7 +651,13 @@ impl LspStore {
                 result.map_err(|error: anyhow::Error| Arc::<str>::from(error.to_string()))
             })
             .shared();
-        java.pending.insert(key, load.clone());
+        java.pending.insert(
+            key,
+            PendingClass {
+                identity,
+                task: load.clone(),
+            },
+        );
         Ok(load)
     }
 }
@@ -577,10 +721,14 @@ mod tests {
         );
         assert_eq!(settings["java"]["signatureHelp"]["enabled"], true);
         let mut options = Some(
-            json!({"extendedClientCapabilities":{"classFileContentsSupport":false},"settings":{"java":{"signatureHelp":{"enabled":false}}}}),
+            json!({"extendedClientCapabilities":{"classFileContentsSupport":false,"generateToStringPromptSupport":false},"settings":{"java":{"signatureHelp":{"enabled":false}}}}),
         );
         initialize(&mut options, &settings);
         let options = options.expect("initialization");
+        let capabilities = &options["extendedClientCapabilities"];
+        assert_eq!(capabilities["generateToStringPromptSupport"], false);
+        assert_eq!(capabilities["hashCodeEqualsPromptSupport"], true);
+        assert_eq!(capabilities["generateDelegateMethodsPromptSupport"], true);
         assert_eq!(
             options["settings"]["java"]["signatureHelp"]["enabled"],
             false

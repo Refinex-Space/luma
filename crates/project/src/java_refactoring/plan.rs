@@ -29,6 +29,17 @@ pub struct Change {
     pub annotations: Vec<String>,
 }
 
+impl crate::refactoring::disk::DiskChange for Change {
+    fn file_edit(&self) -> crate::refactoring::disk::FileEdit<'_> {
+        crate::refactoring::disk::FileEdit {
+            old_path: self.old_path.as_deref(),
+            new_path: self.new_path.as_deref(),
+            before: &self.before,
+            after: &self.after,
+        }
+    }
+}
+
 pub(super) struct Plan {
     // A moved source remains reserved even after its edits follow the destination.
     paths: BTreeMap<PathBuf, String>,

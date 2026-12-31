@@ -9,6 +9,7 @@ use remote::Interactive;
 use crate::{
     InlayHint, InlayHintLabel, ProjectEnvironment, ResolveState,
     debugger::session::SessionQuirks,
+    java_context::TestRelation,
     project_settings::{DapBinary, ProjectSettings},
     worktree_store::WorktreeStore,
 };
@@ -548,6 +549,7 @@ impl DapStore {
         };
         let session = Session::new(
             self.breakpoint_store.clone(),
+            self.worktree_store.downgrade(),
             session_id,
             parent_session,
             label,
@@ -587,6 +589,45 @@ impl DapStore {
         worktree: Entity<Worktree>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.boot_session_checked(session, definition, worktree, |_| true, cx)
+    }
+
+    pub(super) fn owns_boot_target(
+        &self,
+        session: &Entity<Session>,
+        worktree: &Entity<Worktree>,
+        cx: &App,
+    ) -> bool {
+        // A strong handle survives removal from the project or the session list.
+        self.sessions.get(&session.read(cx).session_id()) == Some(session)
+            && self
+                .worktree_store
+                .read(cx)
+                .worktree_for_id(worktree.read(cx).id(), cx)
+                .as_ref()
+                == Some(worktree)
+    }
+
+    pub fn boot_session_checked(
+        &self,
+        session: Entity<Session>,
+        definition: DebugTaskDefinition,
+        worktree: Entity<Worktree>,
+        current: impl Fn(&App) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.boot_session_with_review(session, definition, worktree, None, current, cx)
+    }
+
+    pub fn boot_session_with_review(
+        &self,
+        session: Entity<Session>,
+        definition: DebugTaskDefinition,
+        worktree: Entity<Worktree>,
+        test_relation: Option<TestRelation>,
+        current: impl Fn(&App) -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         let dap_store = cx.weak_entity();
         let console = session.update(cx, |session, cx| session.console_output(cx));
         let session_id = session.read(cx).session_id();
@@ -594,18 +635,51 @@ impl DapStore {
         cx.spawn({
             let session = session.clone();
             async move |this, cx| {
+                let validate = |store: &Self, cx: &App| {
+                    let target = session.read(cx);
+                    anyhow::ensure!(!target.is_terminated(), "Debug session stopped");
+                    if test_relation.is_some() || target.java_test_relation().is_some() {
+                        anyhow::ensure!(
+                            target.java_session.is_none()
+                                && matches!(target.state, session::SessionState::Booting(_)),
+                            "Java debug session already started"
+                        );
+                    }
+                    if let Some(relation) = &test_relation {
+                        anyhow::ensure!(
+                            definition.adapter.as_ref() == dap::JAVA_JDT
+                                && target.adapter().as_ref() == dap::JAVA_JDT
+                                && relation.version.tree == worktree.read(cx).id()
+                                && store
+                                    .java_project
+                                    .as_ref()
+                                    .and_then(WeakEntity::upgrade)
+                                    .is_some_and(
+                                        |project| relation.is_current(project.read(cx), cx)
+                                    ),
+                            "The related test has changed. Analyze the method again"
+                        );
+                    }
+                    anyhow::ensure!(
+                        store.owns_boot_target(&session, &worktree, cx) && current(cx),
+                        "Task configuration or workspace access changed"
+                    );
+                    anyhow::Ok(())
+                };
                 let mut binary = this
                     .update(cx, |this, cx| {
-                        this.get_debug_adapter_binary(
+                        validate(this, cx)?;
+                        anyhow::Ok(this.get_debug_adapter_binary(
                             definition.clone(),
                             session_id,
                             &worktree,
                             console,
                             cx,
-                        )
-                    })?
+                        ))
+                    })??
                     .await?;
                 let java = if definition.adapter.as_ref() == dap::JAVA_JDT {
+                    this.read_with(cx, validate)??;
                     let project = this
                         .read_with(cx, |store, _| {
                             store.java_project.as_ref().and_then(WeakEntity::upgrade)
@@ -618,6 +692,7 @@ impl DapStore {
                             tree,
                             definition.label.to_string(),
                             &mut binary,
+                            test_relation.clone(),
                             cx,
                         )
                         .await?,
@@ -625,13 +700,14 @@ impl DapStore {
                 } else {
                     None
                 };
+                this.read_with(cx, validate)??;
                 session
                     .update(cx, |session, cx| {
                         if session.is_terminated() {
                             return Task::ready(Err(anyhow!("Debug session stopped")));
                         }
                         session.java_session = java;
-                        session.boot(binary, worktree, dap_store, cx)
+                        session.boot_checked(binary, worktree, dap_store, current, cx)
                     })
                     .await
             }
@@ -857,8 +933,9 @@ impl DapStore {
             let shutdown_id = parent_session.update(cx, |parent_session, _| {
                 parent_session.remove_child_session_id(session_id);
 
-                let keep_parent = reason == SessionEndReason::AdapterTerminated
-                    && parent_session.quirks().keep_session_on_last_child_exit;
+                let keep_parent = reason == SessionEndReason::StartCancelled
+                    || (reason == SessionEndReason::AdapterTerminated
+                        && parent_session.quirks().keep_session_on_last_child_exit);
                 if parent_session.child_session_ids().is_empty() && !keep_parent {
                     Some(parent_session.session_id())
                 } else {

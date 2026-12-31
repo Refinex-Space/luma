@@ -585,13 +585,12 @@ impl Telemetry {
 
     fn report_event(self: &Arc<Self>, mut event: Event) {
         let mut state = self.state.lock();
-        // RUST_LOG=telemetry=trace to debug telemetry events
-        log::trace!(target: "telemetry", "{:?}", event);
-
         if !state.settings.metrics {
             return;
         }
 
+        // Event properties and dynamic names may originate in user input.
+        log::trace!(target: "telemetry", "Accepted event");
         match &mut event {
             Event::Flexible(event) => event
                 .event_properties

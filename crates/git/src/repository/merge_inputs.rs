@@ -69,7 +69,7 @@ fn index_stages(output: &[u8], path: &RepoPath) -> Result<[Option<Oid>; 3]> {
     Ok(stages)
 }
 
-async fn read_blob(git: &GitBinary, oid: Oid) -> Result<Arc<str>> {
+pub(super) async fn read_blob(git: &GitBinary, oid: Oid) -> Result<Arc<str>> {
     let id = oid.to_string();
     let size = git.run(&["cat-file", "-s", &id]).await?;
     anyhow::ensure!(

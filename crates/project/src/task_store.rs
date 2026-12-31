@@ -56,6 +56,15 @@ pub enum TaskSettingsLocation<'a> {
     Worktree(SettingsLocation<'a>),
 }
 
+impl TaskSettingsLocation<'_> {
+    pub(crate) fn is_supported(&self) -> bool {
+        match self {
+            Self::Global(_) => true,
+            Self::Worktree(location) => paths::is_local_settings_directory(location.path),
+        }
+    }
+}
+
 impl TaskStore {
     pub fn init(client: Option<&AnyProtoClient>) {
         if let Some(client) = client {
@@ -274,6 +283,9 @@ impl TaskStore {
         raw_tasks_json: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<(), InvalidSettingsError> {
+        if !location.is_supported() {
+            return Ok(());
+        }
         let task_inventory = match self {
             TaskStore::Functional(state) => &state.task_inventory,
             TaskStore::Noop => return Ok(()),
@@ -282,7 +294,8 @@ impl TaskStore {
             .map(|json| json.trim())
             .filter(|json| !json.is_empty());
 
-        task_inventory.update(cx, |inventory, _| {
+        task_inventory.update(cx, |inventory, cx| {
+            cx.notify();
             inventory.update_file_based_tasks(location, raw_tasks_json)
         })
     }
@@ -293,6 +306,9 @@ impl TaskStore {
         raw_tasks_json: Option<&str>,
         cx: &mut Context<Self>,
     ) -> Result<(), InvalidSettingsError> {
+        if !location.is_supported() {
+            return Ok(());
+        }
         let task_inventory = match self {
             TaskStore::Functional(state) => &state.task_inventory,
             TaskStore::Noop => return Ok(()),
@@ -301,10 +317,51 @@ impl TaskStore {
             .map(|json| json.trim())
             .filter(|json| !json.is_empty());
 
-        task_inventory.update(cx, |inventory, _| {
+        task_inventory.update(cx, |inventory, cx| {
+            cx.notify();
             inventory.update_file_based_scenarios(location, raw_tasks_json)
         })
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+async fn native_configuration_store_ignores_foreign_payloads(cx: &mut gpui::TestAppContext) {
+    use util::rel_path::rel_path;
+    cx.update(|cx| {
+        let settings = settings::SettingsStore::test(cx);
+        cx.set_global(settings);
+    });
+    let project = crate::Project::test(crate::FakeFs::new(cx.executor()), [], cx).await;
+    let store = project.read_with(cx, |project, _| project.task_store().clone());
+    store.update(cx, |store, cx| {
+        let inventory = store.task_inventory().expect("inventory");
+        let revision = inventory.read(cx).configuration_revision();
+        let location = |directory: &'static str| {
+            TaskSettingsLocation::Worktree(SettingsLocation {
+                worktree_id: crate::WorktreeId::from_usize(1),
+                path: rel_path(directory),
+            })
+        };
+        for directory in [".vscode", "nested/.vscode", "other"] {
+            for contents in [Some("invalid"), Some("[]"), None] {
+                store
+                    .update_user_tasks(location(directory), contents, cx)
+                    .expect("ignore foreign task");
+                store
+                    .update_user_debug_scenarios(location(directory), contents, cx)
+                    .expect("ignore foreign scenario");
+            }
+        }
+        assert_eq!(inventory.read(cx).configuration_revision(), revision);
+        store
+            .update_user_tasks(location(".zed"), Some("[]"), cx)
+            .expect("native task");
+        store
+            .update_user_debug_scenarios(location("nested/.zed"), Some("[]"), cx)
+            .expect("native scenario");
+        assert_eq!(inventory.read(cx).configuration_revision(), revision + 2);
+    });
 }
 
 fn local_task_context_for_location(

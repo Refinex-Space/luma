@@ -22,6 +22,7 @@ use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
 use lsp::{Location, Position, Range, TypeHierarchyItem, Uri, request};
 use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
 use serde_json::json;
+use theme::ActiveTheme as _;
 use workspace::{AppState, MultiWorkspace, Workspace, dock::PanelSizeState};
 
 use super::{create_project_with_worktree, open_visual_window, run_visual_tests};
@@ -105,7 +106,11 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
         "Expected isolated Java settings and data directories"
     );
     fs::create_dir_all(output)?;
-    ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+    ui::i18n::init(if output.ends_with("dark") {
+        ui::i18n::Locale::English
+    } else {
+        ui::i18n::Locale::SimplifiedChinese
+    });
     run_visual_tests(root, false)
 }
 
@@ -265,12 +270,48 @@ fn wait_for(
     }
 }
 
+fn settle_sources(cx: &mut VisualTestAppContext) {
+    // A real filesystem can complete a preview after the deterministic GPUI
+    // queue is empty. Pump through the preview debounce and its next frame.
+    for _ in 0..12 {
+        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(6));
+    }
+}
+
 pub(super) fn preview(
     root: &Path,
     output: &Path,
     app_state: Arc<AppState>,
     cx: &mut VisualTestAppContext,
 ) -> Result<()> {
+    let compact = output.ends_with("compact");
+    let theme = if output.ends_with("dark") {
+        "Luma Dark"
+    } else {
+        "Luma Light"
+    };
+    let settings = json!({
+        "theme": theme, "ui_language": if ui::is_chinese() {"zh-CN"} else {"en"},
+        "code_lens": "on",
+        "git": {"auto_fetch":{"enabled":false}},
+        "maven":{"auto_import":false,"offline":true},
+        "title_bar":{"show_sign_in":false}, "code_quality":{"automatic":false}
+    });
+    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+        store.set_user_settings(&settings.to_string(), cx).result()
+    })?;
+    cx.update(|cx| -> Result<()> {
+        let registry = theme::ThemeRegistry::global(cx);
+        theme_settings::load_user_theme(
+            &registry,
+            include_bytes!("../../../../assets/themes/luma/luma.json"),
+        )?;
+        theme::GlobalTheme::update_theme(cx, registry.get(theme)?);
+        app_state.languages.set_theme(cx.theme().clone());
+        Ok(())
+    })?;
     let source = class(root, SOURCE)?;
     let text = fs::read_to_string(root.join(PACKAGE).join(SOURCE))?;
     let counts = [
@@ -282,6 +323,8 @@ pub(super) fn preview(
         ),
         (symbol_range(&text, "public void setName(", "setName")?, 0),
     ];
+    let shifted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let line_shift = shifted.clone();
     let source_uri = source.uri.clone();
     cx.update(call_hierarchy::init);
     app_state.languages.add(Arc::new(Language::new(
@@ -295,6 +338,10 @@ pub(super) fn preview(
         },
         None,
     )));
+    let root_uri = Uri::from_file_path(root)
+        .ok()
+        .context("Invalid Java root")?;
+    let sources = root.join("src/main/java");
     let mut servers = app_state.languages.register_fake_lsp(
         "Java",
         FakeLspAdapter {
@@ -308,14 +355,20 @@ pub(super) fn preview(
             },
             initializer: Some(Box::new(move |server| {
                 let source_uri = source_uri.clone();
+                let line_shift = line_shift.clone();
                 server.set_request_handler::<request::CodeLensRequest, _, _>(move |params, _| {
                     let current = params.text_document.uri == source_uri;
+                    let delta = u32::from(line_shift.load(std::sync::atomic::Ordering::Acquire));
                     async move {
                         Ok(current.then(|| {
                             counts
                                 .into_iter()
-                                .map(|(range, count)| lsp::CodeLens {
-                                    range,
+                                .map(|(mut range, count)| lsp::CodeLens {
+                                    range: {
+                                        range.start.line += delta;
+                                        range.end.line += delta;
+                                        range
+                                    },
                                     command: Some(lsp::Command {
                                         command: "java.show.references".into(),
                                         title: if count == 1 {
@@ -331,8 +384,19 @@ pub(super) fn preview(
                         }))
                     }
                 });
-                server.set_request_handler::<request::ExecuteCommand, _, _>(|_, _| async {
-                    Ok(Some(json!([])))
+                let sources = sources.clone();
+                let root_uri = root_uri.clone();
+                server.set_request_handler::<request::ExecuteCommand, _, _>(move |params, _| {
+                    let response = match params.command.as_str() {
+                        "java.project.getAll" => json!([root_uri.as_str()]),
+                        "java.project.listSourcePaths" => json!({"status":true,"data":[{"projectName":"petclinic","path":sources}]}),
+                        "java.project.getSettings" => json!({
+                            "org.eclipse.jdt.ls.core.natureIds":["org.eclipse.jdt.core.javanature","org.eclipse.m2e.core.maven2Nature"],
+                            "org.eclipse.jdt.ls.core.classpathEntries":[{"kind":3,"path":sources}]
+                        }),
+                        _ => serde_json::Value::Null,
+                    };
+                    async move { Ok(Some(response)) }
                 });
             })),
             ..Default::default()
@@ -359,7 +423,11 @@ pub(super) fn preview(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin: point(px(0.), px(0.)),
-                size: size(px(1230.), px(800.)),
+                size: if compact {
+                    size(px(740.), px(610.))
+                } else {
+                    size(px(1320.), px(850.))
+                },
             })),
             focus: false,
             show: false,
@@ -449,6 +517,16 @@ pub(super) fn preview(
             })
     };
     cx.advance_clock(Duration::from_secs(1));
+    wait_for(cx, "confirmed Java project", |cx| {
+        matches!(
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .java_semantic_state(source_path.0, None),
+            project::java_project::JavaSemanticState::Ready(_)
+        )
+    })?;
     capture("00-inline-usages", cx)?;
     let count_position = cx.update_window(handle.into(), |_, window, cx| {
         let editor = workspace
@@ -519,7 +597,7 @@ pub(super) fn preview(
             dock.set_panel_size_state(
                 panel.as_ref(),
                 PanelSizeState {
-                    size: Some(px(355.)),
+                    size: Some(px(if compact { 245. } else { 355. })),
                     flex: None,
                 },
                 cx,
@@ -527,11 +605,18 @@ pub(super) fn preview(
         });
         Ok(())
     })?;
+    settle_sources(cx);
     capture("04-usages", cx)?;
+    cx.simulate_keystrokes(handle.into(), "space");
+    settle_sources(cx);
+    capture("04a-preview", cx)?;
+    cx.simulate_keystrokes(handle.into(), "space");
+    shifted.store(true, std::sync::atomic::Ordering::Release);
     buffer
         .update(cx, |buffer, cx| buffer.edit([(0..0, "\n")], None, cx))
         .context("Failed to shift NamedEntity in memory")?;
     expect_response("refreshed-usages", cx)?;
+    settle_sources(cx);
     capture("05-refreshed-usages", cx)?;
     cx.simulate_keystrokes(handle.into(), "right");
     capture("06-library-usages", cx)?;

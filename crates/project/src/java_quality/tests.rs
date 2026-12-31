@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn java_target_packages_are_not_build_artifacts() {
+    for path in [
+        "module/src/com/example/target/Example.java",
+        "src/main/java/com/example/target/local/LocalExample.java",
+        "src/test/java/example/target/ExampleTest.java",
+    ] {
+        assert!(target_is_java_package(Path::new(path)), "{path}");
+    }
+    for path in [
+        "module/target/classes/Example.java",
+        "module/target/generated-sources/src/example/Example.java",
+        "module/src/tools/target/generated-sources/example/Example.java",
+        "src/example/target/Example.JAVA",
+        "src/main/java/example/target/Pom.xml",
+        "src/example/target/Task.py",
+    ] {
+        assert!(!target_is_java_package(Path::new(path)), "{path}");
+    }
+}
+
+#[test]
 fn report_versions_and_independent_rules_survive_grouping() {
     let path = PathBuf::from("Example.java");
     let mut report = QualityReport::default();

@@ -1,11 +1,11 @@
 ---
-title: Tasks - Run Commands in Zed
-description: Run and rerun shell commands from Zed with task definitions. Supports variables, templates, and language-specific tasks.
+title: Tasks - Run Commands in Luma
+description: Run and rerun shell commands from Luma with task definitions. Supports variables, templates, and language-specific tasks.
 ---
 
 # Tasks
 
-Zed supports ways to spawn (and rerun) commands using its integrated [terminal](./terminal.md) to output the results. These commands can read a limited subset of Zed state (such as a path to the file currently being edited or selected text).
+Luma runs tasks in the integrated [terminal](./terminal.md). Use the **Run** tool window to switch between their outputs. A task can use the current file path, selected text, and other [variables](#variables).
 
 ```json [tasks]
 [
@@ -72,16 +72,32 @@ Keep `"use_new_terminal": false` and set `"allow_concurrent_runs": true` to allo
 
 ## Task templates
 
-Tasks can be defined:
+Choose **Run → Choose Run Configuration** ({#kb debugger::ChooseRunConfiguration}) to view runnable tasks for the current project. Use {#kb search::FindAction} to find the following actions.
 
-- in the global `tasks.json` file; such tasks are available in all Zed projects you work on. This file is usually located in `~/.config/zed/tasks.json`. You can edit them by using the {#action zed::OpenTasks} action.
-- in the worktree-specific (local) `.zed/tasks.json` file; such tasks are available only when working on a project with that worktree included. You can edit worktree-specific tasks by using the {#action zed::OpenProjectTasks} action.
-- on the fly with [oneshot tasks](#oneshot-tasks). These tasks are project-specific and do not persist across sessions.
-- by language extension.
+- Run {#action zed::OpenProjectTasks} to edit `.zed/tasks.json` for the project. A module can keep its own `.zed/tasks.json` in a subdirectory. When several modules use the same label, run {#action debugger::SelectRunConfiguration} and check the directory shown beside the task.
+- Run {#action zed::OpenTasks} to edit personal tasks for all your projects. The file is named `tasks.json` and lives next to your [personal settings](./getting-started.md#personal-and-project-settings).
+- For a command you only need once, use a [oneshot task](#oneshot-tasks). Language extensions can also provide tasks.
+
+Luma reads project task definitions from `.zed` directories. It leaves configuration files belonging to other editors alone. You can open them as ordinary files. To define a task, give it a `label` and `command`. For example, these entries run a package script and a Cargo build.
+
+```json [tasks]
+[
+  {
+    "label": "Start web app",
+    "command": "npm",
+    "args": ["run", "start"]
+  },
+  {
+    "label": "Build release",
+    "command": "cargo",
+    "args": ["build", "--release"]
+  }
+]
+```
 
 ## Variables
 
-Zed tasks act just like your shell; that also means that you can reference environmental variables via sh-esque `$VAR_NAME` syntax. A couple of additional environmental variables are set for your convenience.
+Luma tasks act just like your shell; that also means that you can reference environmental variables via sh-esque `$VAR_NAME` syntax. A couple of additional environmental variables are set for your convenience.
 These variables allow you to pull information from the current editor and use it in your tasks. The following variables are available:
 
 - `ZED_COLUMN`: current line column
@@ -232,11 +248,11 @@ This could be useful for launching a terminal application that you want to use i
 
 ## Hooks
 
-In addition to being spawned manually, tasks can be configured to run automatically in response to certain Zed events by adding a hook to the `hooks` field on a task template. A task with a matching hook will be resolved and spawned when that event fires.
+In addition to being spawned manually, tasks can be configured to run automatically in response to certain Luma events by adding a hook to the `hooks` field on a task template. A task with a matching hook will be resolved and spawned when that event fires.
 
 The following hooks are currently supported:
 
-- `create_worktree` — runs after Zed creates a new linked Git worktree, either directly through the CLI or from the [worktree picker](./git.md#git-worktrees). The task is spawned with `ZED_WORKTREE_ROOT` pointing at the newly created worktree and `ZED_MAIN_GIT_WORKTREE` pointing at the original repository's working directory, which makes these hooks well-suited to copying untracked files (such as `.env` files) or running per-worktree setup commands.
+- `create_worktree` — runs after Luma creates a new linked Git worktree, either directly through the CLI or from the [worktree picker](./git.md#git-worktrees). The task is spawned with `ZED_WORKTREE_ROOT` pointing at the newly created worktree and `ZED_MAIN_GIT_WORKTREE` pointing at the original repository's working directory, which makes these hooks well-suited to copying untracked files (such as `.env` files) or running per-worktree setup commands.
 
 Hook tasks are resolved from the same global and worktree-local `tasks.json` files as manually spawned tasks, and multiple tasks may register for the same hook; they all run when the hook fires. A hook task still benefits from the usual task configuration fields — `cwd`, `env`, `reveal`, `hide`, and so on — so you can control how much of the terminal UI is shown while it runs.
 
@@ -291,38 +307,9 @@ For example:
 ]
 ```
 
-## VS Code Task Format
-
-When importing VS Code tasks from `.vscode/tasks.json`, you can omit the `label` field. Zed automatically generates labels based on the task type:
-
-- **npm tasks**: `npm: <script>` (e.g., `npm: start`)
-- **gulp tasks**: `gulp: <task>` (e.g., `gulp: build`)
-- **shell tasks**: Uses the `command` string directly (e.g., `echo hello`), or `shell` if the command is empty
-- **Tasks without type**: `Untitled Task`
-
-Example task file with auto-generated labels:
-
-```json
-{
-  "version": "2.0.0",
-  "tasks": [
-    {
-      "type": "npm",
-      "script": "start"
-    },
-    {
-      "type": "shell",
-      "command": "cargo build --release"
-    }
-  ]
-}
-```
-
-These tasks appear in the task picker as "npm: start" and "cargo build --release". You can override the generated label by providing an explicit `label` field.
-
 ## Binding runnable tags to task templates
 
-Zed supports overriding the default action for inline runnable indicators via workspace-local and global `tasks.json` file with the following precedence hierarchy:
+Luma supports overriding the default action for inline runnable indicators via workspace-local and global `tasks.json` file with the following precedence hierarchy:
 
 1. Workspace `tasks.json`
 2. Global `tasks.json`
@@ -342,17 +329,11 @@ In doing so, you can change which task is shown in the runnables indicator.
 
 ## Keybindings to run tasks bound to runnables
 
-When you have a task definition that is bound to the runnable, you can quickly run it using [Code Actions](https://zed.dev/docs/configuring-languages?#code-actions) that you can trigger either via {#action editor::ToggleCodeActions} command or by the `cmd-.`/`ctrl-.` shortcut. Your task will be the first in the dropdown. The task will run immediately if there are no additional Code Actions for this line.
+Place the caret on a runnable line and press {#kb editor::ToggleCodeActions} for [Code Actions](./configuring-languages.md#code-actions). If the task is the only available action, it runs immediately. Otherwise, select it from the list.
 
 ## Running Bash Scripts
 
-You can run bash scripts directly from Zed. When you open a `.sh` or `.bash` file, Zed automatically detects the script as runnable and makes it available in the task picker.
-
-To run a bash script:
-
-1. Open the command palette with {#kb command_palette::Toggle}
-2. Search for "task" and select **task: spawn**
-3. Select the script from the list
+Open a `.sh` or `.bash` file in Luma. Press {#kb debugger::ChooseRunConfiguration} and select the script from the task list. You can also press {#kb search::FindAction} and run {#action task::Spawn}.
 
 Bash scripts are tagged with `bash-script`, allowing you to filter or reference them in task configurations.
 
@@ -371,7 +352,7 @@ If you need to pass arguments or customize the execution environment, add a task
 
 ## Shell Initialization
 
-When Zed runs a task, it launches the command in a login shell. This ensures your shell's initialization files (`.bash_profile`, `.zshrc`, etc.) are sourced before the task executes.
+When Luma runs a task, it launches the command in a login shell. This ensures your shell's initialization files (`.bash_profile`, `.zshrc`, etc.) are sourced before the task executes.
 
 This behavior gives tasks access to the same environment variables, aliases, and PATH modifications you've configured in your shell profile. If a task fails to find a command that works in your terminal, verify your shell configuration files are properly set up.
 

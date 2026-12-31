@@ -1,6 +1,6 @@
 use super::{MavenModel, MavenStore};
 use crate::{
-    java_project::{JavaUsageKind, JavaUsages, parse_java_uri},
+    java_project::{JavaSemanticState, JavaUsageKind, JavaUsages, parse_java_uri},
     project_settings::ProjectSettings,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -243,23 +243,17 @@ impl MavenStore {
                     );
                     let project = store.project.upgrade().context("Project closed")?;
                     let tree = reactor.worktree;
-                    let server_id = project
-                        .read(cx)
-                        .java_projects_for_worktree(tree)
-                        .next()
-                        .context("Missing JDT LS")?
-                        .0;
+                    let JavaSemanticState::Ready(version) =
+                        project.read(cx).java_semantic_state(tree, None)
+                    else {
+                        anyhow::bail!("Missing or ambiguous JDT import");
+                    };
+                    let server_id = version.server;
                     let server = project
                         .read(cx)
                         .lsp_store()
                         .update(cx, |store, cx| store.trusted_jdt(server_id, tree, cx))?;
-                    Ok::<_, anyhow::Error>((
-                        project,
-                        tree,
-                        server,
-                        snapshot.revision,
-                        reactor.revision,
-                    ))
+                    Ok::<_, anyhow::Error>((project, tree, server, version, reactor.revision))
                 })?
             };
             let (project, tree, server, revision, reactor_revision) = current(cx)?;

@@ -5,7 +5,7 @@ description: Choose an agent, prepare a local draft and configure optional model
 
 # AI Quick Start
 
-Open a project and run {#action agent::NewThread} in the command palette. You can write a local draft before an agent is ready. Connecting or signing in leaves the draft unsent.
+Open a project and run {#action agent::NewThread} in **Find Action**. You can write a local draft before an agent is ready. Connecting or signing in leaves the draft unsent.
 
 ## Start a chat {#zed-agent}
 

@@ -45,19 +45,27 @@ impl AssetSource for Assets {
 impl Assets {
     /// Populate the [`TextSystem`] of the given [`AppContext`] with all `.ttf` fonts in the `fonts` directory.
     pub fn load_fonts(&self, cx: &App) -> anyhow::Result<()> {
+        self.load_fonts_into(cx.asset_source().as_ref(), cx.text_system())
+    }
+
+    /// Register the same bundled faces before the first layout, without holding the app context.
+    pub fn load_fonts_into(
+        &self,
+        source: &dyn AssetSource,
+        text_system: &gpui::TextSystem,
+    ) -> anyhow::Result<()> {
         let font_paths = self.list("fonts")?;
         let mut embedded_fonts = Vec::new();
         for font_path in font_paths {
             if font_path.ends_with(".ttf") {
-                let font_bytes = cx
-                    .asset_source()
+                let font_bytes = source
                     .load(&font_path)?
-                    .expect("Assets should never return None");
+                    .with_context(|| format!("Missing embedded font {font_path}"))?;
                 embedded_fonts.push(font_bytes);
             }
         }
 
-        cx.text_system().add_fonts(embedded_fonts)
+        text_system.add_fonts(embedded_fonts)
     }
 
     pub fn load_test_fonts(&self, cx: &App) {

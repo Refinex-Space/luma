@@ -28,11 +28,105 @@ pub struct OpenZedUrl {
     pub url: Arc<str>,
 }
 
-/// Opens the keymap to either add a keybinding or change an existing one
+/// A shortcut request addressed to the command under the original focus.
 #[derive(PartialEq, Clone, Default, Action, JsonSchema, Serialize, Deserialize)]
 #[action(namespace = zed, no_json, no_register)]
 pub struct ChangeKeybinding {
     pub action: String,
+    /// Keep user arguments out of serialized actions and command history.
+    #[serde(skip)]
+    pub binding: Option<KeybindingTarget>,
+}
+
+#[derive(PartialEq, Clone)]
+pub struct KeybindingTarget {
+    pub keystrokes: Vec<gpui::KeybindingKeystroke>,
+    pub context: Option<String>,
+    pub arguments: Option<gpui::SharedString>,
+    pub source: Option<gpui::KeyBindingMetaIndex>,
+}
+
+impl ChangeKeybinding {
+    /// Use the same priority, predicate and suppression rules as an actual keypress.
+    /// An action and chord alone do not distinguish Editor, Terminal and DatabaseGrid.
+    pub fn effective_binding(
+        action: &dyn Action,
+        contexts: &[gpui::KeyContext],
+        cx: &gpui::App,
+    ) -> Option<gpui::KeyBinding> {
+        let bindings = cx.key_bindings();
+        let bindings = bindings.borrow();
+        bindings
+            .bindings_for_action(action)
+            .rev()
+            .find_map(|candidate| {
+                if let Some(predicate) = candidate.predicate() {
+                    predicate.depth_of(contexts)?;
+                }
+                let (matches, _) = bindings.bindings_for_input(candidate.keystrokes(), contexts);
+                matches
+                    .into_iter()
+                    .next()
+                    .filter(|winner| winner.action().partial_eq(action))
+            })
+    }
+
+    pub fn for_action(
+        action: &dyn Action,
+        focus: &gpui::FocusHandle,
+        contexts: &[gpui::KeyContext],
+        window: &gpui::Window,
+        cx: &gpui::App,
+    ) -> Option<Self> {
+        if !window.is_action_available_in(action, focus, cx)
+            || gpui::is_no_action(action)
+            || gpui::is_unbind(action)
+        {
+            return None;
+        }
+        let binding = Self::effective_binding(action, contexts, cx);
+        // An interceptor can construct an action with arbitrary arguments.
+        // GPUI only guarantees the reverse mapping for a loaded keybinding.
+        if binding
+            .as_ref()
+            .is_none_or(|binding| binding.action_input().is_none())
+            && !cx
+                .build_action(action.name(), None)
+                .ok()?
+                .partial_eq(action)
+        {
+            return None;
+        }
+        let binding = binding.map(|binding| KeybindingTarget {
+            keystrokes: binding.keystrokes().to_vec(),
+            context: binding.predicate().map(|predicate| predicate.to_string()),
+            arguments: binding.action_input(),
+            source: binding.meta(),
+        });
+        let request = Self {
+            action: action.name().to_owned(),
+            binding,
+        };
+        window
+            .is_action_available_in(&request, focus, cx)
+            .then_some(request)
+    }
+
+    /// The previous command surface may have lost its binding while the picker closed.
+    pub fn dispatch_if_current(
+        &self,
+        action: &dyn Action,
+        focus: &gpui::FocusHandle,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) {
+        if focus.is_focused(window)
+            && Self::for_action(action, focus, &window.context_stack(), window, cx).as_ref()
+                == Some(self)
+        {
+            focus.dispatch_action(self, window, cx);
+        }
+    }
 }
 
 actions!(
@@ -77,8 +171,6 @@ actions!(
         OpenTelemetryLog,
         /// Opens the performance profiler.
         OpenPerformanceProfiler,
-        /// Opens the onboarding view.
-        OpenOnboarding,
         /// Shows the auto-update notification for testing.
         ShowUpdateNotification,
     ]
@@ -412,6 +504,20 @@ pub mod text_finder {
     );
 }
 
+pub mod file_finder {
+    use gpui::actions;
+
+    actions!(
+        file_finder,
+        [
+            /// Shows files visited in the current workspace.
+            RecentFiles,
+            /// Shows recent navigation locations in the current workspace.
+            RecentLocations
+        ]
+    );
+}
+
 pub mod project_panel {
     use gpui::actions;
 
@@ -520,6 +626,7 @@ pub mod search {
         Strings,
         ExceptComments,
         ExceptStrings,
+        Structural,
     }
 
     #[derive(Clone, Debug, Default, PartialEq, Action)]

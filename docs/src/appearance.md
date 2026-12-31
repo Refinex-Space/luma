@@ -13,11 +13,11 @@ For information on how the settings system works, see [All Settings](./reference
 
 Here's how to make Zed feel like home:
 
-1. **Pick a theme**: Press {#kb theme_selector::Toggle} to open the Theme Selector. Arrow through the list to preview themes in real time, and press Enter to apply.
+1. Run {#action theme_selector::Toggle} to open the Theme Selector. Use the arrow keys to preview themes and press `Enter` to apply one.
 
-2. **Toggle light/dark mode quickly**: Press {#kb theme::ToggleMode}. If you currently use a static `"theme": "..."` value, the first toggle converts it to dynamic mode settings with default themes.
+2. Run {#action theme::ToggleMode} to switch between light and dark modes. If you currently use a static `"theme": "..."` value, the first toggle converts it to dynamic mode settings with default themes.
 
-3. **Choose an icon theme**: Run {#action icon_theme_selector::Toggle} from the command palette to browse icon themes.
+3. Run {#action icon_theme_selector::Toggle} from **Find Action** to choose an icon theme.
 
 4. **Set your font**: Open the Settings Editor with {#kb zed::OpenSettings} and search for `buffer_font_family`. Set it to your preferred coding font.
 
@@ -27,7 +27,7 @@ That's it. You now have a personalized Zed setup.
 
 ## Themes
 
-Install themes from the Extensions page ({#action zed::Extensions}), then switch between them with the Theme Selector ({#kb theme_selector::Toggle}).
+Install themes from the Extensions page ({#action zed::Extensions}), then run {#action theme_selector::Toggle} to switch between them.
 
 Zed supports separate themes for light and dark mode with automatic switching based on your system preference:
 
@@ -47,7 +47,7 @@ You can also override specific theme attributes for fine-grained control.
 
 ## Icon Themes
 
-Customize file and folder icons in the Project Panel and tabs. Browse available icon themes with the Icon Theme Selector ({#action icon_theme_selector::Toggle} in the command palette).
+Customize file and folder icons in the Project Panel and tabs. Browse available icon themes with the Icon Theme Selector ({#action icon_theme_selector::Toggle} in **Find Action**).
 
 Like color themes, icon themes support separate light and dark variants:
 

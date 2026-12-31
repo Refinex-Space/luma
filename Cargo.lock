@@ -2660,6 +2660,7 @@ dependencies = [
  "lsp",
  "menu",
  "picker",
+ "picker_preview",
  "project",
  "proto",
  "serde_json",
@@ -2771,24 +2772,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
 dependencies = [
  "cipher",
-]
-
-[[package]]
-name = "cbindgen"
-version = "0.28.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eadd868a2ce9ca38de7eeafdcec9c7065ef89b42b32f0839278d55f35c54d1ff"
-dependencies = [
- "heck 0.4.1",
- "indexmap 2.14.2",
- "log",
- "proc-macro2",
- "quote",
- "serde",
- "serde_json",
- "syn 2.0.117",
- "tempfile",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -5034,6 +5017,7 @@ dependencies = [
  "log",
  "lsp",
  "markdown",
+ "menu",
  "paths",
  "pretty_assertions",
  "project",
@@ -7517,12 +7501,10 @@ dependencies = [
 [[package]]
 name = "gpui_apple"
 version = "0.1.0"
-source = "git+https://github.com/zed-industries/gpui?rev=72729192efec27c9f1072f5fba3c272dc38ee2fa#72729192efec27c9f1072f5fba3c272dc38ee2fa"
 dependencies = [
  "anyhow",
  "async-task",
  "block2 0.6.2",
- "cbindgen",
  "core-foundation 0.10.0",
  "core-foundation-sys",
  "core-graphics",
@@ -12657,36 +12639,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "onboarding"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "collections",
- "component",
- "db",
- "documented",
- "fs",
- "fuzzy",
- "gpui",
- "menu",
- "notifications",
- "picker",
- "project",
- "schemars 1.0.4",
- "serde",
- "settings",
- "telemetry",
- "theme",
- "theme_settings",
- "ui",
- "util",
- "vim_mode_setting",
- "workspace",
- "zed_actions",
- "zlog",
-]
-
-[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -17152,7 +17104,6 @@ dependencies = [
  "schemars 1.0.4",
  "serde",
  "serde_json",
- "serde_json_lenient",
  "settings_content",
  "settings_json",
  "settings_macros",
@@ -23333,7 +23284,7 @@ dependencies = [
 
 [[package]]
 name = "zed"
-version = "1.42.0"
+version = "1.43.0"
 dependencies = [
  "acp_thread",
  "acp_tools",
@@ -23399,6 +23350,7 @@ dependencies = [
  "git_ui_core",
  "go_to_line",
  "gpui",
+ "gpui_apple",
  "gpui_platform",
  "gpui_tokio",
  "hang_telemetry",
@@ -23435,7 +23387,6 @@ dependencies = [
  "miniprofiler_ui",
  "nix 0.30.1",
  "notifications",
- "onboarding",
  "outline",
  "outline_panel",
  "parking_lot",

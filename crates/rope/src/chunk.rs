@@ -42,6 +42,24 @@ const fn saturating_shr_mask(offset: u32) -> Bitmap {
     !Bitmap::MAX.unbounded_shr(offset)
 }
 
+// Gather the high bit of each byte in little-endian order. After shifting,
+// each input bit contributes to a distinct output bit in the high byte.
+#[inline(always)]
+fn byte_mask(word: u64) -> u8 {
+    ((word & 0x8080_8080_8080_8080) >> 7)
+        .wrapping_mul(0x0102_0408_1020_4080)
+        .to_be_bytes()[0]
+}
+
+#[inline(always)]
+fn matching_bytes(word: u64, byte: u8) -> u8 {
+    let difference = word ^ u64::from_le_bytes([byte; 8]);
+    // Masked addition cannot carry into a neighbouring byte. The high
+    // bit stays clear only when both the high bit and low seven bits are zero.
+    const LOW_BITS: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    byte_mask(!(((difference & LOW_BITS) + LOW_BITS) | difference))
+}
+
 impl Chunk {
     pub const MASK_BITS: usize = Bitmap::BITS as usize;
 
@@ -60,34 +78,22 @@ impl Chunk {
         let mut tabs_bytes = [0; MAX_BASE / CHUNK_SIZE];
         let mut chars_utf16_bytes = [0; MAX_BASE / CHUNK_SIZE];
 
-        let mut chunk_ix = 0;
-
-        let mut bytes = text.as_bytes();
-        while !bytes.is_empty() {
-            let (chunk, rest) = bytes.split_at(bytes.len().min(CHUNK_SIZE));
-            bytes = rest;
-
-            let mut chars = 0;
-            let mut newlines = 0;
-            let mut tabs = 0;
-            let mut chars_utf16 = 0;
-
-            for (ix, &b) in chunk.iter().enumerate() {
-                chars |= (is_utf8_char_boundary(b) as u8) << ix;
-                newlines |= ((b == b'\n') as u8) << ix;
-                tabs |= ((b == b'\t') as u8) << ix;
-                // b >= 240 when we are at the first byte of the 4 byte encoded
-                // utf-8 code point (U+010000 or greater) it means that it would
-                // be encoded as two 16-bit code units in utf-16
-                chars_utf16 |= ((b >= 240) as u8) << ix;
-            }
-
-            chars_bytes[chunk_ix] = chars;
-            newlines_bytes[chunk_ix] = newlines;
-            tabs_bytes[chunk_ix] = tabs;
-            chars_utf16_bytes[chunk_ix] = chars_utf16;
-
-            chunk_ix += 1;
+        let (words, tail) = text.as_bytes().as_chunks::<CHUNK_SIZE>();
+        for (index, bytes) in words.iter().enumerate() {
+            let word = u64::from_le_bytes(*bytes);
+            // UTF-8 continuation bytes start with 10, supplementary code
+            // points with 1111. Keep the extra UTF-16 bit across word edges.
+            chars_bytes[index] = !byte_mask(word & !(word << 1));
+            chars_utf16_bytes[index] = byte_mask(word & (word << 1) & (word << 2) & (word << 3));
+            newlines_bytes[index] = matching_bytes(word, b'\n');
+            tabs_bytes[index] = matching_bytes(word, b'\t');
+        }
+        for (bit, &byte) in tail.iter().enumerate() {
+            let index = words.len();
+            chars_bytes[index] |= (is_utf8_char_boundary(byte) as u8) << bit;
+            chars_utf16_bytes[index] |= ((byte >= 240) as u8) << bit;
+            newlines_bytes[index] |= ((byte == b'\n') as u8) << bit;
+            tabs_bytes[index] |= ((byte == b'\t') as u8) << bit;
         }
 
         let chars = Bitmap::from_le_bytes(chars_bytes);
@@ -823,6 +829,35 @@ mod tests {
     use super::*;
     use rand::prelude::*;
     use util::RandomCharIter;
+
+    #[test]
+    fn byte_masks_preserve_all_lanes_and_unicode_boundaries() {
+        for mask in 0..=u8::MAX {
+            let bytes =
+                std::array::from_fn(|bit| if mask & (1 << bit) != 0 { b'\n' } else { b'\t' });
+            let word = u64::from_le_bytes(bytes);
+            assert_eq!(matching_bytes(word, b'\n'), mask);
+            assert_eq!(matching_bytes(word, b'\t'), !mask);
+        }
+        for padding in 0..=8 {
+            for suffix in ["🦀\n\t", "\t中\n", "é🦀", "\r\n", "\0\t\u{b}\n"] {
+                let text = format!("{}{suffix}", "a".repeat(padding));
+                let chunk = Chunk::new(&text);
+                verify_chunk(chunk.as_slice(), &text);
+                let mut expected = [0 as Bitmap; 4];
+                for (offset, value) in text.char_indices() {
+                    expected[0] |= 1 << offset;
+                    expected[1] |= saturating_shl_mask(value.len_utf16() as u32) << offset;
+                    expected[2] |= ((value == '\n') as Bitmap) << offset;
+                    expected[3] |= ((value == '\t') as Bitmap) << offset;
+                }
+                assert_eq!(
+                    [chunk.chars, chunk.chars_utf16, chunk.newlines, chunk.tabs],
+                    expected
+                );
+            }
+        }
+    }
 
     #[gpui::test(iterations = 100)]
     fn test_random_chunks(mut rng: StdRng) {

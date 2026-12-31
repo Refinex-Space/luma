@@ -1,6 +1,8 @@
 mod encrypted_password;
+mod ssh;
 
 pub use encrypted_password::{EncryptedPassword, IKnowWhatIAmDoingAndIHaveReadTheDocs};
+pub use ssh::SshAuthentication;
 
 use net::async_net::UnixListener;
 use smol::lock::Mutex;
@@ -27,13 +29,8 @@ use util::{ResultExt as _, debug_panic, maybe};
 #[cfg(not(target_os = "windows"))]
 use util::{paths::PathExt, shell::ShellKind};
 
-/// Path to the program used for askpass
-///
-/// On Unix and remote servers, this defaults to the current executable.
-/// On Windows, this must be set to the CLI variant of zed via set_askpass_program(),
-/// because SSH_ASKPASS must point to a directly executable binary. The CLI binary
-/// handles the ZED_ASKPASS_SOCKET env var to communicate with Zed over a Unix socket
-/// without needing a wrapper script.
+/// The desktop executable can service askpass itself. Using a separate console
+/// executable on Windows can flash a window even when SSH was started hidden.
 static ASKPASS_PROGRAM: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 #[derive(PartialEq, Eq)]
@@ -108,7 +105,7 @@ impl AskPassDelegate {
 
 pub struct AskPassSession {
     #[cfg(target_os = "windows")]
-    secret: std::sync::Arc<std::sync::Mutex<Option<EncryptedPassword>>>,
+    secret: Arc<std::sync::Mutex<Option<(String, EncryptedPassword)>>>,
     askpass_task: PasswordProxy,
     askpass_opened_rx: Option<oneshot::Receiver<()>>,
     askpass_kill_master_rx: Option<oneshot::Receiver<()>>,
@@ -141,7 +138,9 @@ impl AskPassSession {
 
             #[cfg(target_os = "windows")]
             let askpass_secret = secret.clone();
-            move |prompt| {
+            move |prompt: String| {
+                #[cfg(windows)]
+                let request = prompt.clone();
                 let prompt = delegate.ask_password(prompt);
                 let kill_tx = kill_tx.clone();
                 let askpass_opened_tx = askpass_opened_tx.clone();
@@ -153,8 +152,8 @@ impl AskPassSession {
                     }
                     if let Some(password) = prompt.await {
                         #[cfg(target_os = "windows")]
-                        {
-                            askpass_secret.lock().unwrap().replace(password.clone());
+                        if let Ok(mut last) = askpass_secret.lock() {
+                            *last = Some((request, password.clone()));
                         }
                         ControlFlow::Continue(Ok(password))
                     } else {
@@ -216,10 +215,11 @@ impl AskPassSession {
         }
     }
 
-    /// This will return the password that was last set by the askpass script.
+    /// The caller must validate the challenge and actual authentication method
+    /// before allowing subsequent SSH commands to reuse this response.
     #[cfg(target_os = "windows")]
-    pub fn get_password(&self) -> Option<EncryptedPassword> {
-        self.secret.lock().ok()?.clone()
+    pub fn take_response(&self) -> Option<(String, EncryptedPassword)> {
+        self.secret.lock().ok()?.take()
     }
 
     /// Returns the value to set as SSH_ASKPASS.
@@ -240,10 +240,9 @@ impl AskPassSession {
 
     /// Returns the socket path to set as ZED_ASKPASS_SOCKET.
     ///
-    /// On Windows, SSH_ASKPASS points directly to cli.exe. SSH passes only
+    /// On Windows, SSH_ASKPASS points directly to an executable. SSH passes only
     /// the prompt string as argv[1] with no mechanism for extra arguments,
     /// so the socket path is communicated via this environment variable instead.
-    /// cli.exe must check ZED_ASKPASS_SOCKET before clap parses args.
     #[cfg(target_os = "windows")]
     pub fn socket_path(&self) -> impl AsRef<OsStr> {
         self.askpass_task.socket_path()
@@ -253,12 +252,12 @@ impl AskPassSession {
 pub struct PasswordProxy {
     _task: Task<()>,
     /// On Unix: path to the generated .sh askpass script (set as SSH_ASKPASS).
-    /// On Windows: path to cli.exe (set as SSH_ASKPASS directly — no script needed).
+    /// On Windows: the executable itself, without a shell wrapper.
     askpass_script_path: std::path::PathBuf,
     #[cfg(not(target_os = "windows"))]
     gpg_wrapper_script_path: Option<std::path::PathBuf>,
     /// On Windows only: path to the Unix socket, passed as ZED_ASKPASS_SOCKET
-    /// so cli.exe can find it without --askpass argument parsing.
+    /// so the helper can find it without --askpass argument parsing.
     #[cfg(target_os = "windows")]
     askpass_socket_path: std::path::PathBuf,
 }
@@ -287,7 +286,7 @@ impl PasswordProxy {
         let askpass_program = ASKPASS_PROGRAM.get_or_init(|| current_exec);
 
         // Unix: SSH_ASKPASS = path to generated .sh script in temp dir.
-        // Windows: SSH_ASKPASS = path to cli.exe directly. No script is written.
+        // Windows: SSH_ASKPASS points directly to the executable.
         #[cfg(not(target_os = "windows"))]
         let askpass_script_path = temp_dir.path().join(ASKPASS_SCRIPT_NAME);
         #[cfg(target_os = "windows")]
@@ -353,7 +352,7 @@ impl PasswordProxy {
         });
 
         // Unix only: write the shell script and mark it executable.
-        // On Windows cli.exe is invoked directly, so no script is needed.
+        // On Windows the executable is invoked directly, so no script is needed.
         #[cfg(not(target_os = "windows"))]
         {
             let askpass_script = generate_askpass_script(askpass_program, &askpass_socket_path)?;
@@ -431,6 +430,30 @@ pub fn main(socket: &str) {
     connect_and_write_prompt(socket, buffer)
 }
 
+#[cfg(any(windows, test))]
+fn is_askpass_program(executable: &OsStr, programs: [Option<std::ffi::OsString>; 2]) -> bool {
+    programs
+        .into_iter()
+        .flatten()
+        .any(|path| path.eq_ignore_ascii_case(executable))
+}
+
+/// Run before argument parsing. An SSH prompt may itself look like a CLI option.
+#[cfg(windows)]
+pub fn run_if_requested() -> bool {
+    let Ok(socket) = std::env::var("ZED_ASKPASS_SOCKET") else {
+        return false;
+    };
+    let programs = ["SSH_ASKPASS", "GIT_ASKPASS"].map(std::env::var_os);
+    if socket.is_empty()
+        || !std::env::current_exe().is_ok_and(|path| is_askpass_program(path.as_os_str(), programs))
+    {
+        return false;
+    }
+    main_from_args(&socket, std::env::args().skip(1));
+    true
+}
+
 /// Runs Zed in askpass mode using prompts passed as arguments.
 pub fn main_from_args(socket: &str, args: impl IntoIterator<Item = String>) {
     let prompt = args.into_iter().collect::<Vec<_>>().join("\0");
@@ -482,7 +505,7 @@ pub fn set_askpass_program(path: std::path::PathBuf) {
 }
 
 /// Generates the Unix shell askpass script.
-/// Not used on Windows — cli.exe is invoked directly as SSH_ASKPASS.
+/// Not used on Windows, where SSH_ASKPASS is directly executable.
 #[cfg(not(target_os = "windows"))]
 fn generate_askpass_script(
     askpass_program: &std::path::Path,
@@ -628,6 +651,18 @@ fn find_gpg_program() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn inherited_socket_alone_does_not_select_askpass() {
+        let app = OsStr::new(r"C:\Program Files\Luma\Luma.exe");
+        assert!(!is_askpass_program(app, [None, None]));
+        assert!(!is_askpass_program(app, [Some("other.exe".into()), None]));
+        assert!(is_askpass_program(app, [None, Some(app.into())]));
+        assert!(is_askpass_program(
+            app,
+            [Some(app.to_ascii_lowercase()), None]
+        ));
+    }
 
     #[cfg(unix)]
     #[gpui::test]

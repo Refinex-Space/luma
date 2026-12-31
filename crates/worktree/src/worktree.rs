@@ -39,7 +39,7 @@ use language::DiskState;
 
 use async_channel::{self, Sender};
 use parking_lot::Mutex;
-use paths::{local_settings_folder_name, local_vscode_folder_name};
+use paths::is_local_settings_directory;
 use postage::{
     barrier,
     prelude::{Sink as _, Stream as _},
@@ -140,6 +140,8 @@ impl fmt::Debug for LoadedBinaryFile {
 
 pub struct LocalWorktree {
     snapshot: LocalSnapshot,
+    entry_revision: u64,
+    last_entry_updates: Option<UpdatedEntriesSet>,
     scan_requests_tx: async_channel::Sender<ScanRequest>,
     path_prefixes_to_scan_tx: async_channel::Sender<PathPrefixScanRequest>,
     is_scanning: (watch::Sender<bool>, watch::Receiver<bool>),
@@ -609,6 +611,8 @@ impl Worktree {
             let (scan_requests_tx, scan_requests_rx) = async_channel::unbounded();
             let (path_prefixes_to_scan_tx, path_prefixes_to_scan_rx) = async_channel::unbounded();
             let mut worktree = LocalWorktree {
+                entry_revision: 0,
+                last_entry_updates: None,
                 share_private_files,
                 next_entry_id,
                 snapshot,
@@ -1505,6 +1509,16 @@ impl LocalWorktree {
                 != new_snapshot.root_repo_source_common_dir;
         let old_root_repo_common_dir =
             root_repo_metadata_changed.then(|| self.snapshot.root_repo_common_dir.clone());
+        if !entry_changes.is_empty() {
+            self.entry_revision += 1;
+            // Retain only a small batch of in-place changes. Keeping the
+            // initial scan or the previous tree would pin entire directories.
+            self.last_entry_updates = (entry_changes.len() <= 64
+                && entry_changes
+                    .iter()
+                    .all(|(_, _, change)| *change == PathChange::Updated))
+            .then(|| entry_changes.clone());
+        }
         self.snapshot = new_snapshot;
 
         if let Some(share) = self.update_observer.as_mut() {
@@ -1678,6 +1692,21 @@ impl LocalWorktree {
             rx.await?;
             Ok(())
         }
+    }
+
+    /// Each published set of entry changes advances this number, even
+    /// when several sets belong to a single scan.
+    pub fn entry_revision(&self) -> u64 {
+        self.entry_revision
+    }
+
+    /// The complete update is only available to observers of the immediately
+    /// preceding revision. Missing or structural changes require a new snapshot.
+    pub fn entry_updates_since(&self, revision: u64) -> Option<&UpdatedEntriesSet> {
+        if revision.checked_add(1)? != self.entry_revision {
+            return None;
+        }
+        self.last_entry_updates.as_ref()
     }
 
     pub fn snapshot(&self) -> LocalSnapshot {
@@ -1882,6 +1911,19 @@ impl LocalWorktree {
         has_bom: bool,
         cx: &Context<Worktree>,
     ) -> Task<Result<Arc<File>>> {
+        self.write_file_with_snapshot(path, text, line_ending, encoding, has_bom, None, cx)
+    }
+
+    pub fn write_file_with_snapshot(
+        &self,
+        path: Arc<RelPath>,
+        text: Rope,
+        line_ending: LineEnding,
+        encoding: &'static Encoding,
+        has_bom: bool,
+        expected: Option<fs::FileSnapshot>,
+        cx: &Context<Worktree>,
+    ) -> Task<Result<Arc<File>>> {
         let fs = self.fs.clone();
         let is_private = self.is_path_private(&path);
         let abs_path = self.absolutize(&path);
@@ -1892,7 +1934,7 @@ impl LocalWorktree {
             async move {
                 // For UTF-8, use the optimized `fs.save` which writes Rope chunks directly to disk
                 // without allocating a contiguous string.
-                if encoding == encoding_rs::UTF_8 && !has_bom {
+                if expected.is_none() && encoding == encoding_rs::UTF_8 && !has_bom {
                     return fs.save(&abs_path, &text, line_ending).await;
                 }
 
@@ -1909,7 +1951,15 @@ impl LocalWorktree {
                 };
 
                 let bytes = encode_text(normalized_text, encoding, has_bom);
-                fs.write(&abs_path, &bytes).await
+                if let Some(expected) = expected {
+                    if matches!(expected, fs::FileSnapshot::Missing) {
+                        fs.create_dir(abs_path.parent().context("Missing destination directory")?)
+                            .await?;
+                    }
+                    fs.atomic_write_checked(abs_path, expected, bytes).await
+                } else {
+                    fs.write(&abs_path, &bytes).await
+                }
             }
         });
 
@@ -2043,58 +2093,49 @@ impl LocalWorktree {
         paths: Vec<Arc<Path>>,
         cx: &Context<Worktree>,
     ) -> Task<Result<Vec<ProjectEntryId>>> {
-        let target_directory = self.absolutize(&target_directory);
-        let worktree_path = self.abs_path().clone();
         let fs = self.fs.clone();
-        let paths = paths
-            .into_iter()
-            .filter_map(|source| {
-                let file_name = source.file_name()?;
-                let mut target = target_directory.clone();
-                target.push(file_name);
-
-                // Do not allow copying the same file to itself.
-                if source.as_ref() != target.as_path() {
-                    Some((source, target))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let paths_to_refresh = paths
-            .iter()
-            .filter_map(|(_, target)| {
-                RelPath::new(
-                    target.strip_prefix(&worktree_path).ok()?,
-                    PathStyle::local(),
-                )
-                .ok()
-                .map(|path| path.into_arc())
-            })
-            .collect::<Vec<_>>();
+        let mut transfers = Vec::with_capacity(paths.len());
+        let mut paths_to_refresh = Vec::with_capacity(paths.len());
+        for source in paths {
+            let Some(name) = source.file_name() else {
+                return Task::ready(Err(anyhow::anyhow!("Missing file name")));
+            };
+            let relative = match RelPath::new(Path::new(name), PathStyle::local()) {
+                Ok(name) => target_directory.join(&name),
+                Err(error) => return Task::ready(Err(error)),
+            };
+            let target = self.absolutize(&relative);
+            if source.as_ref() == target.as_path() {
+                continue;
+            }
+            // Only an existing entry can have been offered for replacement.
+            // Do not promote a concurrent creation to an approved overwrite.
+            let overwrite = self.entry_for_path(&relative).is_some();
+            paths_to_refresh.push(relative.into());
+            transfers.push((source, target, overwrite));
+        }
 
         cx.spawn(async move |this, cx| {
-            cx.background_spawn(async move {
-                for (source, target) in paths {
-                    copy_recursive(
-                        fs.as_ref(),
-                        &source,
-                        &target,
-                        fs::CopyOptions {
-                            overwrite: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .with_context(|| {
-                        format!("Failed to copy file from {source:?} to {target:?}")
-                    })?;
-                }
-                anyhow::Ok(())
-            })
-            .await
-            .log_err();
+            let copied = cx
+                .background_spawn(async move {
+                    for (source, target, overwrite) in transfers {
+                        copy_recursive(
+                            fs.as_ref(),
+                            &source,
+                            &target,
+                            fs::CopyOptions {
+                                overwrite,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("Failed to copy file from {source:?} to {target:?}")
+                        })?;
+                    }
+                    anyhow::Ok(())
+                })
+                .await;
             let mut refresh = cx.read_entity(
                 &this.upgrade().with_context(|| "Dropped worktree")?,
                 |this, _| {
@@ -2110,8 +2151,8 @@ impl LocalWorktree {
                 refresh.next().await;
                 anyhow::Ok(())
             })
-            .await
-            .log_err();
+            .await?;
+            copied?;
 
             let this = this.upgrade().with_context(|| "Dropped worktree")?;
             Ok(cx.read_entity(&this, |this, _| {
@@ -3133,45 +3174,73 @@ impl LocalSnapshot {
         inodes
     }
 
+    /// Consult the rule stack even for an absent leaf. Its nearest ancestor
+    /// can be visible while the proposed or previously deleted name is ignored.
+    pub fn is_file_ignored(&self, path: &RelPath) -> bool {
+        if let Some(entry) = self.entry_for_path(path) {
+            return entry.is_ignored;
+        }
+        let absolute = self.absolutize(path);
+        let outer = self.root_repo_work_directory();
+        let repository = self
+            .git_repositories
+            .values()
+            .map(|entry| &entry.work_directory_abs_path)
+            .filter(|root| absolute.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
+            .or(outer)
+            .cloned();
+        self.ignore_rules(&absolute, false, repository, outer.map(AsRef::as_ref))
+            .is_abs_path_ignored(&absolute, false)
+    }
+
     async fn ignore_stack_for_abs_path(
         &self,
         abs_path: &Path,
         is_dir: bool,
         fs: &dyn Fs,
     ) -> IgnoreStack {
-        let mut new_ignores = Vec::new();
-        let mut repo_excludes = Vec::new();
         let mut repo_root = None;
-        for (index, ancestor) in abs_path.ancestors().enumerate() {
-            if index > 0 {
-                if let Some((ignore, _)) = self.ignores_by_parent_abs_path.get(ancestor) {
-                    new_ignores.push((ancestor, Some(ignore.clone())));
-                } else {
-                    new_ignores.push((ancestor, None));
-                }
-            }
-
-            // Collect the `info/exclude` rules of every containing repository, not just
-            // the innermost one: a nested repository's files are still governed by the
-            // exclude rules of the outer repository that contains it.
-            if let Some((repo_exclude, _)) = self.repo_exclude_by_work_dir_abs_path.get(ancestor) {
-                repo_excludes.push(repo_exclude.clone());
-            }
-
-            let is_repo_root = fs
+        let mut outer = None;
+        for ancestor in abs_path.ancestors() {
+            if fs
                 .metadata(&ancestor.join(DOT_GIT))
                 .await
-                .is_ok_and(|metadata| metadata.is_some());
-            if is_repo_root {
-                if repo_root.is_none() {
-                    repo_root = Some(Arc::from(ancestor));
-                }
-
-                // Stop at the repository containing the worktree root, but not at
-                // ones nested below it, where its rules still apply.
+                .is_ok_and(|metadata| metadata.is_some())
+            {
+                repo_root.get_or_insert_with(|| Arc::from(ancestor));
                 if self.abs_path.as_path().starts_with(ancestor) {
+                    outer = Some(ancestor);
                     break;
                 }
+            }
+        }
+        self.ignore_rules(abs_path, is_dir, repo_root, outer)
+    }
+
+    fn ignore_rules(
+        &self,
+        abs_path: &Path,
+        is_dir: bool,
+        repo_root: Option<Arc<Path>>,
+        outer: Option<&Path>,
+    ) -> IgnoreStack {
+        let mut new_ignores = Vec::new();
+        let mut repo_excludes = Vec::new();
+        for (index, ancestor) in abs_path.ancestors().enumerate() {
+            if index > 0 {
+                let rules = self
+                    .ignores_by_parent_abs_path
+                    .get(ancestor)
+                    .map(|(ignore, _)| ignore.clone());
+                new_ignores.push((ancestor, rules));
+            }
+            // A nested repository is also governed by its outer repo's info/exclude.
+            if let Some((rules, _)) = self.repo_exclude_by_work_dir_abs_path.get(ancestor) {
+                repo_excludes.push(rules.clone());
+            }
+            if Some(ancestor) == outer {
+                break;
             }
         }
 
@@ -6550,8 +6619,7 @@ impl BackgroundScanner {
 
         scannable
             || entry.path.file_name() == Some(DOT_GIT)
-            || entry.path.file_name() == Some(local_settings_folder_name())
-            || entry.path.file_name() == Some(local_vscode_folder_name())
+            || is_local_settings_directory(&entry.path)
             || state.scanned_dirs.contains(&entry.id) // If we've ever scanned it, keep scanning
             || state
                 .paths_to_scan
@@ -7845,42 +7913,33 @@ async fn stream_utf8_into_rope(
     let mut line_ending = None;
     let mut scratch = String::new();
     let mut pending = prefix;
-    let mut buf = vec![0u8; STREAM_BLOCK_BYTES];
     let mut eof = reached_eof;
-
     loop {
-        // Fill a whole block before decoding, so that each `Rope::push` gets a
-        // slice large enough to build its chunks in parallel.
-        while !eof && pending.len() < STREAM_BLOCK_BYTES {
-            let n = file
-                .read(&mut buf)
+        if !eof {
+            // Read directly behind the header or the partial character left by
+            // the last block. A short read is not EOF. Take also bounds the
+            // amount consumed before we yield to another file.
+            let room = STREAM_BLOCK_BYTES - pending.len();
+            pending.reserve_exact(room);
+            let count = std::io::Read::take(&mut *file, room as u64)
+                .read_to_end(&mut pending)
                 .with_context(|| format!("reading bytes of the file {abs_path:?}"))?;
-            if n == 0 {
-                eof = true;
-            } else {
-                pending.extend_from_slice(&buf[..n]);
-            }
+            eof = count < room;
         }
 
-        // Decode as much of `pending` as forms complete UTF-8.
-        let valid_len = match std::str::from_utf8(&pending) {
-            Ok(_) => pending.len(),
-            // A multi-byte character straddling the block boundary; the rest of
-            // it arrives with the next block.
-            Err(e) if e.error_len().is_none() && !eof => e.valid_up_to(),
-            // Genuinely not UTF-8, or truncated at EOF: fall back.
+        let valid = match std::str::from_utf8(&pending) {
+            Ok(text) => text,
+            Err(error) if !eof && error.error_len().is_none() => {
+                std::str::from_utf8(&pending[..error.valid_up_to()])?
+            }
             Err(_) => return Ok(None),
         };
-
-        // Hold back a trailing carriage return until we know what follows it.
-        let emit_len = if !eof && valid_len > 0 && pending[valid_len - 1] == b'\r' {
-            valid_len - 1
+        let text = if eof {
+            valid
         } else {
-            valid_len
+            // CRLF may be split across two reads.
+            valid.strip_suffix('\r').unwrap_or(valid)
         };
-
-        let text = std::str::from_utf8(&pending[..emit_len])
-            .expect("a prefix of validated UTF-8 is itself valid UTF-8");
 
         // ISO-2022-JP and friends are valid UTF-8 but carry escape sequences, so
         // they need the full-file encoding detector rather than this fast path.
@@ -7895,7 +7954,8 @@ async fn stream_utf8_into_rope(
         }
 
         push_normalized(&mut rope, text, &mut scratch);
-        pending.drain(..emit_len);
+        let consumed = text.len();
+        pending.drain(..consumed);
 
         if eof {
             break;
@@ -7978,6 +8038,71 @@ mod tests {
     }
 
     #[test]
+    fn stream_utf8_retries_interrupted_reads_and_keeps_the_header() -> anyhow::Result<()> {
+        struct ShortReads {
+            bytes: std::io::Cursor<Vec<u8>>,
+            interrupted: bool,
+        }
+        impl std::io::Read for ShortReads {
+            fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let count = output.len().min(347);
+                self.bytes.read(&mut output[..count])
+            }
+        }
+        let prefix = vec![b'a'; 1024];
+        let mut expected = "a".repeat(1024);
+        expected.push_str("🦀\n模块\n");
+        let mut reader = ShortReads {
+            bytes: std::io::Cursor::new("🦀\r\n模块\r".as_bytes().to_vec()),
+            interrupted: false,
+        };
+        let (text, _) = futures_lite::future::block_on(stream_utf8_into_rope(
+            &mut reader,
+            prefix,
+            false,
+            Path::new("test"),
+            true,
+        ))?
+        .expect("valid encoded source");
+        assert_eq!(text.to_string(), expected);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a real tracked UTF-8 source file supplied by the release benchmark"]
+    fn benchmark_document_rope() -> anyhow::Result<()> {
+        let path = PathBuf::from(std::env::var_os("LUMA_DOCUMENT_BENCH").expect("benchmark path"));
+        let mut expected = std::fs::read_to_string(&path)?;
+        let expected_ending = LineEnding::detect(&expected);
+        LineEnding::normalize(&mut expected);
+        for iteration in 0..25 {
+            let start = std::time::Instant::now();
+            let mut reader = std::fs::File::open(&path)?;
+            let (header, eof) = file_content::read_byte_header(&mut reader)?;
+            let (rope, ending) = futures_lite::future::block_on(stream_utf8_into_rope(
+                &mut reader,
+                header,
+                eof,
+                &path,
+                true,
+            ))?
+            .expect("benchmark must be plain UTF-8");
+            let elapsed_us = start.elapsed().as_micros();
+            assert_eq!(ending, expected_ending);
+            assert!(rope.to_string() == expected);
+            eprintln!(
+                "DOCUMENT iteration={iteration} bytes={} us={elapsed_us}",
+                rope.len()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_stream_utf8_yields_between_blocks() {
         let mut reader = std::io::Cursor::new(vec![b'a'; STREAM_BLOCK_BYTES * 2]);
 
@@ -8029,6 +8154,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[gpui::test]
+    async fn missing_files_respect_the_same_ignore_rules_as_scanned_files(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        fs.insert_tree(
+            root,
+            json!({
+                ".git": {"HEAD": "ref: refs/heads/main\n", "info": {"exclude": "*.draft\n"}},
+                ".gitignore": "*.cache\n/outputs/\n!keep.cache\n",
+                "src": {".gitignore": "scratch*.txt\n", "report.cache": "example"},
+            }),
+        )
+        .await;
+        let tree = Worktree::local(
+            root,
+            true,
+            fs,
+            Arc::default(),
+            true,
+            WorktreeId::from_usize(1),
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("worktree");
+        tree.read_with(cx, |tree, _| {
+            tree.as_local().expect("local").scan_complete()
+        })
+        .await;
+        tree.read_with(cx, |tree, _| {
+            let local = tree.as_local().expect("local");
+            for (name, ignored) in [
+                ("src/report.cache", true),
+                ("src/not-created.cache", true),
+                ("src/keep.cache", false),
+                ("outputs/inner/data.txt", true),
+                ("src/scratch.txt", true),
+                ("scratch.txt", false),
+                ("src/notes.draft", true),
+                ("src/normal.txt", false),
+            ] {
+                let path = rel_path(name);
+                assert_eq!(local.is_file_ignored(path), ignored, "{name}");
+            }
+        });
     }
 
     #[gpui::test]

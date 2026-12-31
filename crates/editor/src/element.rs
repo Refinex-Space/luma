@@ -616,6 +616,9 @@ impl EditorElement {
         register_action(editor, window, Editor::save_location);
         register_action(editor, window, Editor::swap_selection_ends);
         register_action(editor, window, Editor::show_completions);
+        if editor.read(cx).mode().is_full() {
+            register_action(editor, window, Editor::smart_complete);
+        }
         register_action(editor, window, Editor::show_word_completions);
         register_action(editor, window, Editor::toggle_code_actions);
         register_action(editor, window, Editor::open_excerpts);
@@ -722,6 +725,11 @@ impl EditorElement {
         register_action(editor, window, Editor::go_to_next_bookmark);
         register_action(editor, window, Editor::go_to_previous_bookmark);
         register_action(editor, window, Editor::toggle_breakpoint);
+        if self.split_side != Some(SplitSide::Left)
+            && editor.read(cx).can_toggle_temporary_breakpoint(cx)
+        {
+            register_action(editor, window, Editor::toggle_temporary_breakpoint);
+        }
         register_action(editor, window, Editor::edit_log_breakpoint);
         register_action(editor, window, Editor::enable_breakpoint);
         register_action(editor, window, Editor::disable_breakpoint);
@@ -732,6 +740,7 @@ impl EditorElement {
             register_action(editor, window, Editor::newline);
             register_action(editor, window, Editor::newline_above);
             register_action(editor, window, Editor::newline_below);
+            register_action(editor, window, Editor::complete_statement);
             register_action(editor, window, Editor::backspace);
             register_action(editor, window, Editor::delete);
             register_action(editor, window, Editor::tab);
@@ -761,7 +770,9 @@ impl EditorElement {
             register_action(editor, window, Editor::convert_to_lower_camel_case);
             register_action(editor, window, Editor::convert_to_opposite_case);
             register_action(editor, window, Editor::convert_to_sentence_case);
-            register_action(editor, window, Editor::toggle_case);
+            if editor.read(cx).mode().is_full() {
+                register_action(editor, window, Editor::toggle_case);
+            }
             register_action(editor, window, Editor::convert_to_rot13);
             register_action(editor, window, Editor::convert_to_rot47);
             register_action(editor, window, Editor::convert_to_base64);
@@ -778,6 +789,10 @@ impl EditorElement {
             register_action(editor, window, Editor::duplicate_selection);
             register_action(editor, window, Editor::move_line_up);
             register_action(editor, window, Editor::move_line_down);
+            if editor.read(cx).can_move_statement(cx) {
+                register_action(editor, window, Editor::move_statement_up);
+                register_action(editor, window, Editor::move_statement_down);
+            }
             register_action(editor, window, Editor::transpose);
             register_action(editor, window, |editor, _: &crate::Rewrap, _, cx| {
                 editor.rewrap(crate::RewrapOptions::default(), cx);
@@ -787,6 +802,13 @@ impl EditorElement {
             register_action(editor, window, Editor::kill_ring_yank);
             register_action(editor, window, Editor::paste);
             register_action(editor, window, Editor::undo);
+            register_action(
+                editor,
+                window,
+                |editor, _: &crate::actions::ShowLocalHistory, window, cx| {
+                    crate::local_history::show(editor, window, cx);
+                },
+            );
             register_action(editor, window, Editor::redo);
             register_action(editor, window, Editor::toggle_comments);
             register_action(editor, window, Editor::toggle_block_comments);
@@ -865,12 +887,21 @@ impl EditorElement {
             });
             register_action(editor, window, |editor, action, window, cx| {
                 if let Some(task) = editor.confirm_code_action(action, window, cx) {
-                    editor.detach_and_notify_err(task, window, cx);
+                    editor.detach_code_action(task, window, cx);
                 } else {
                     cx.propagate();
                 }
             });
-            register_action(editor, window, Editor::java_refactor);
+            if editor.read(cx).mode().is_full() && editor.read(cx).lsp_data_enabled() {
+                register_action(editor, window, Editor::refactor_this);
+                let current = editor.read(cx);
+                if current
+                    .language_at(current.selections.newest_anchor().head(), cx)
+                    .is_some_and(|language| language.name() == "Java")
+                {
+                    crate::java_refactoring::register_actions(editor, window);
+                }
+            }
             register_action(editor, window, Editor::undo_java_refactoring);
             register_action(editor, window, |editor, action, window, cx| {
                 if let Some(task) = editor.rename(action, window, cx) {

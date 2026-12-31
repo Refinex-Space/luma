@@ -12,7 +12,7 @@ use dap::{
 };
 use db::kvp::KeyValueStore;
 use editor::{Editor, ToPoint as _};
-use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
+use gpui::{BackgroundExecutor, Focusable, TestAppContext, VisualTestContext};
 use project::{FakeFs, Project};
 use serde_json::json;
 use std::sync::Arc;
@@ -183,13 +183,20 @@ async fn test_fetch_initial_stack_frames_and_go_to_stack_frame(
 async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     init_test(cx);
+    cx.update(|cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "alt-f10",
+            crate::ShowExecutionPoint,
+            Some("Workspace && debugger_stopped"),
+        )]);
+    });
 
     let fs = FakeFs::new(executor.clone());
 
     let test_file_content = r#"
         import { SOME_VALUE } './module.js';
 
-        console.log(SOME_VALUE);
+        /*🚀*/ console.log(SOME_VALUE);
     "#
     .unindent();
 
@@ -245,7 +252,7 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
                 checksums: None,
             }),
             line: 3,
-            column: 1,
+            column: 8,
             end_line: None,
             end_column: None,
             can_restart: None,
@@ -393,31 +400,102 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
         assert_eq!(stack_frames, stack_frame_list.dap_stack_frames(cx));
     });
 
-    let _ = workspace.update(cx, |workspace, window, cx| {
-        let editors = workspace.items_of_type::<Editor>(cx).collect::<Vec<_>>();
-        assert_eq!(1, editors.len());
+    workspace
+        .update(cx, |workspace, window, cx| {
+            let editors = workspace.items_of_type::<Editor>(cx).collect::<Vec<_>>();
+            assert_eq!(1, editors.len());
 
-        let project_path = editors[0]
-            .update(cx, |editor, cx| editor.active_project_path(cx))
-            .unwrap();
-        assert_eq!(rel_path("src/module.js"), project_path.path.as_ref());
-        assert_eq!(module_file_content, editors[0].read(cx).text(cx));
+            let project_path = editors[0]
+                .update(cx, |editor, cx| editor.active_project_path(cx))
+                .unwrap();
+            assert_eq!(rel_path("src/module.js"), project_path.path.as_ref());
+            assert_eq!(module_file_content, editors[0].read(cx).text(cx));
+            assert_eq!(
+                vec![0..1],
+                editors[0].update(cx, |editor, cx| {
+                    let snapshot = editor.snapshot(window, cx);
+
+                    editor
+                        .highlighted_rows::<editor::ActiveDebugLine>(cx)
+                        .map(|(range, _)| {
+                            let start = range.start.to_point(&snapshot.buffer_snapshot());
+                            let end = range.end.to_point(&snapshot.buffer_snapshot());
+                            start.row..end.row
+                        })
+                        .collect::<Vec<_>>()
+                })
+            );
+        })
+        .expect("inspect caller");
+
+    cx.simulate_keystrokes("alt-f10");
+    cx.run_until_parked();
+    assert_eq!(
+        stack_frame_list.read_with(cx, |list, _| list.opened_stack_frame_id()),
+        Some(1),
+        "Show Execution Point should leave the caller and reveal the paused instruction"
+    );
+    let store = project.read_with(cx, |project, _| project.breakpoint_store());
+    store.update(cx, |store, cx| {
         assert_eq!(
-            vec![0..1],
-            editors[0].update(cx, |editor, cx| {
-                let snapshot = editor.snapshot(window, cx);
-
-                editor
-                    .highlighted_rows::<editor::ActiveDebugLine>(cx)
-                    .map(|(range, _)| {
-                        let start = range.start.to_point(&snapshot.buffer_snapshot());
-                        let end = range.end.to_point(&snapshot.buffer_snapshot());
-                        start.row..end.row
-                    })
-                    .collect::<Vec<_>>()
-            })
+            store.active_position().expect("top frame").stack_frame_id,
+            1
+        );
+        store.remove_active_position(Some(dap::client::SessionId(395)), cx);
+    });
+    cx.run_until_parked();
+    let editor = workspace
+        .read_with(cx, |multi, cx| {
+            multi
+                .workspace()
+                .read(cx)
+                .active_item_as::<Editor>(cx)
+                .expect("execution editor")
+        })
+        .expect("inspect execution point");
+    editor.update_in(cx, |editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        assert_eq!(editor.text(cx), test_file_content);
+        assert_eq!(
+            editor
+                .selections
+                .newest::<language::Point>(&snapshot.display_snapshot)
+                .head(),
+            language::Point::new(2, "/*🚀*/ ".len() as u32)
+        );
+        assert_eq!(
+            editor
+                .highlighted_rows::<editor::ActiveDebugLine>(cx)
+                .count(),
+            1,
+            "an unrelated session must not clear the active execution marker"
         );
     });
+
+    client.on_request::<dap::requests::Continue, _>(|_, _| {
+        Ok(dap::ContinueResponse {
+            all_threads_continued: Some(true),
+        })
+    });
+    let pending = stack_frame_list.update_in(cx, |list, window, cx| {
+        let pending = list.go_to_stack_frame(2, window, cx);
+        session.update(cx, |session, cx| {
+            session.continue_program(project::debugger::session::ThreadId(1), cx)
+        });
+        pending
+    });
+    pending.await.expect("a late frame is discarded");
+    cx.run_until_parked();
+    assert!(store.read_with(cx, |store, _| store.active_position().is_none()));
+    workspace
+        .read_with(cx, |multi, cx| {
+            assert_eq!(
+                multi.workspace().read(cx).active_item_as::<Editor>(cx),
+                Some(editor),
+                "a late caller must not replace the preview after resuming"
+            );
+        })
+        .expect("inspect preview after resume");
 }
 
 #[gpui::test]
@@ -1019,7 +1097,26 @@ async fn test_stack_frame_filter(executor: BackgroundExecutor, cx: &mut TestAppC
         assert_eq!(user_frames.len(), 2, "Should only see 2 user frames");
         assert_eq!(user_frames[0].name, "main");
         assert_eq!(user_frames[1].name, "doSomething");
-
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        stack_frame_list.focus_handle(cx).focus(window, cx);
+        cx.bind_keys([
+            gpui::KeyBinding::new("home", menu::SelectFirst, None),
+            gpui::KeyBinding::new("down", menu::SelectNext, None),
+            gpui::KeyBinding::new("enter", menu::Confirm, None),
+        ]);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(stack_frame_list.focus_handle(cx).is_focused(window));
+        assert!(window.is_action_available(&menu::SelectNext, cx));
+    });
+    cx.simulate_keystrokes("home down enter");
+    cx.run_until_parked();
+    stack_frame_list.update(cx, |stack_frame_list, cx| {
+        assert_eq!(stack_frame_list.opened_stack_frame_id(), Some(5),
+            "Down and Enter must operate on the visible frames without expanding hidden runtime frames");
         // Toggle back to all frames
         stack_frame_list
             .toggle_frame_filter(Some(project::debugger::session::ThreadStatus::Stopped), cx);

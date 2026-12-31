@@ -1,3 +1,4 @@
+mod action_context;
 pub mod active_file_name;
 mod agent_workspace;
 pub mod dock;
@@ -45,6 +46,7 @@ pub use path_list::{PathList, SerializedPathList};
 pub use remote::RemoteConnectionIdentity;
 pub use toast_layer::{ToastAction, ToastLayer, ToastView};
 
+pub use action_context::{ActionAvailability, ActionContext, ItemActionCheck};
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, anyhow};
 use client::{
@@ -95,8 +97,9 @@ pub use pane_group::{
 pub use persistence::{
     RecentWorkspace, WorkspaceDb, dedupe_recent_workspaces, delete_unloaded_items,
     model::{
-        DockData, DockStructure, ItemId, MultiWorkspaceState, SerializedMultiWorkspace,
-        SerializedProjectGroup, SerializedWorkspaceLocation, SessionWorkspace,
+        DockData, DockSplitData, DockStructure, ItemId, MultiWorkspaceState,
+        SerializedMultiWorkspace, SerializedProjectGroup, SerializedWorkspaceLocation,
+        SessionWorkspace,
     },
     read_serialized_multi_workspaces,
 };
@@ -164,9 +167,9 @@ use util::{
 };
 use uuid::Uuid;
 pub use workspace_settings::{
-    AccessibleMode, AutosaveSetting, BottomDockLayout, EncodingDisplayOptions, FocusFollowsMouse,
-    RestoreOnStartupBehavior, StatusBarSettings, TabBarSettings, WorkspaceSettings,
-    closing_last_window_quits_app, observe_accessible_mode,
+    AccessibleMode, ActionHistorySettings, AutosaveSetting, BottomDockLayout,
+    EncodingDisplayOptions, FocusFollowsMouse, RestoreOnStartupBehavior, StatusBarSettings,
+    TabBarSettings, WorkspaceSettings, closing_last_window_quits_app, observe_accessible_mode,
 };
 use zed_actions::{Spawn, auto_update::Check, feedback::FileBugReport, theme::ToggleMode};
 
@@ -238,8 +241,6 @@ impl WindowTitleContext {
             "remoteHost" => self.remote_host.as_deref(),
             "appName" => Some(self.app_name),
             "branch" => self.branch.as_deref(),
-            // Unknown placeholders collapse like missing values so imported and
-            // native templates follow the same rendering rules.
             _ => None,
         }
     }
@@ -249,8 +250,6 @@ fn parse_window_title_format(template: &str) -> Vec<WindowTitleTemplatePart<'_>>
     let mut parts = Vec::new();
     let mut start = 0;
 
-    // Keep this placeholder scan in sync with the importer in
-    // settings/src/vscode_import.rs.
     while let Some(offset) = template[start..].find("${") {
         let variable_start = start + offset;
         if variable_start > start {
@@ -338,9 +337,25 @@ pub trait TerminalProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Option<Result<ExitStatus>>>;
+
+    /// Providers with a task-specific stop handle publish it only after the
+    /// terminal exists. A plain shell or an unrelated terminal is never a target.
+    fn spawn_tracked(
+        &self,
+        task: SpawnInTerminal,
+        _launch: tasks::TaskLaunch,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Option<Result<ExitStatus>>> {
+        self.spawn(task, window, cx)
+    }
 }
 
 pub trait DebuggerProvider {
+    fn run_toolbar(&self) -> Option<AnyView> {
+        None
+    }
+
     // `active_buffer` is used to resolve build task's name against language-specific tasks.
     fn start_session(
         &self,
@@ -364,6 +379,7 @@ pub trait DebuggerProvider {
     fn debug_scenario_scheduled(&self, cx: &mut App);
     fn debug_scenario_scheduled_last(&self, cx: &App) -> bool;
 
+    fn has_live_session(&self, cx: &App) -> bool;
     fn active_thread_state(&self, cx: &App) -> Option<ThreadStatus>;
 }
 
@@ -1061,6 +1077,7 @@ pub fn prompt_for_open_path_and_open(
 pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     component::init();
     theme_preview::init(cx);
+    welcome::init(cx);
     toast_layer::init(cx);
     history_manager::init(app_state.fs.clone(), cx);
 
@@ -1241,6 +1258,16 @@ impl ProjectItemRegistry {
 
 type WorkspaceItemBuilder =
     Box<dyn FnOnce(&mut Pane, &mut Window, &mut Context<Pane>) -> Box<dyn ItemHandle>>;
+
+/// Loading a closed history entry must not move focus until the picker
+/// confirms that the original selection still belongs to this workspace.
+pub struct PreparedHistoryItem {
+    workspace: EntityId,
+    pane: EntityId,
+    path: ProjectPath,
+    entry_id: ProjectEntryId,
+    build: Option<WorkspaceItemBuilder>,
+}
 
 impl Global for ProjectItemRegistry {}
 
@@ -1755,6 +1782,7 @@ pub struct Workspace {
     active_call: Option<(GlobalAnyActiveCall, Vec<Subscription>)>,
     leader_updates_tx: mpsc::UnboundedSender<(PeerId, proto::UpdateFollowers)>,
     database_id: Option<WorkspaceId>,
+    window_persistence_suspended: Arc<AtomicBool>,
     app_state: Arc<AppState>,
     dispatching_keystrokes: Rc<RefCell<DispatchingKeystrokes>>,
     _subscriptions: Vec<Subscription>,
@@ -1848,6 +1876,17 @@ impl Workspace {
         workspace_id: Option<WorkspaceId>,
         project: Entity<Project>,
         app_state: Arc<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_for_window(workspace_id, project, app_state, false, window, cx)
+    }
+
+    fn new_for_window(
+        workspace_id: Option<WorkspaceId>,
+        project: Entity<Project>,
+        app_state: Arc<AppState>,
+        preparing_window: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -2045,6 +2084,9 @@ impl Workspace {
         }
 
         cx.on_focus_lost(window, |this, window, cx| {
+            if !this.owns_window_chrome() {
+                return;
+            }
             let focus_handle = window
                 .focus_lost_restore_target(cx)
                 .unwrap_or_else(|| this.fallback_focus_handle(window, cx));
@@ -2077,12 +2119,13 @@ impl Workspace {
 
         cx.emit(Event::PaneAdded(center_pane.clone()));
 
-        let any_window_handle = window.window_handle();
-        app_state.workspace_store.update(cx, |store, _| {
-            store
-                .workspaces
-                .insert((any_window_handle, weak_handle.clone()));
-        });
+        if !preparing_window {
+            app_state.workspace_store.update(cx, |store, _| {
+                store
+                    .workspaces
+                    .insert((window.window_handle(), weak_handle.clone()));
+            });
+        }
 
         let mut current_user = app_state.user_store.read(cx).watch_current_user();
         let mut connection_status = app_state.client.status();
@@ -2113,7 +2156,7 @@ impl Workspace {
         });
 
         cx.emit(Event::WorkspaceCreated(weak_handle.clone()));
-        let modal_layer = cx.new(|_| ModalLayer::new());
+        let modal_layer = cx.new(|_| ModalLayer::for_workspace(weak_handle.clone()));
         let toast_layer = cx.new(|_| ToastLayer::new());
         cx.subscribe(
             &modal_layer,
@@ -2286,6 +2329,7 @@ impl Workspace {
             dirty_items: Default::default(),
             active_call,
             database_id: workspace_id,
+            window_persistence_suspended: Arc::new(AtomicBool::new(preparing_window)),
             app_state,
             _observe_current_user,
             _apply_leader_updates,
@@ -2325,6 +2369,56 @@ impl Workspace {
             restoring_from: Rc::default(),
             keeps_saved_state_while_restoring: false,
         }
+    }
+
+    async fn restore_local_toolchains(
+        project_handle: &Entity<Project>,
+        app_state: &AppState,
+        workspace_id: WorkspaceId,
+        serialized_workspace: Option<&SerializedWorkspace>,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let toolchains = cx
+            .update(|cx| WorkspaceDb::global(cx))
+            .toolchains(workspace_id)
+            .await?;
+
+        for (toolchain, worktree_path, path) in toolchains {
+            let toolchain_path = PathBuf::from(toolchain.path.to_string());
+            let Some(worktree_id) = project_handle.read_with(cx, |this, cx| {
+                this.find_worktree(&worktree_path, cx)
+                    .and_then(|(worktree, rel_path)| {
+                        if rel_path.is_empty() {
+                            Some(worktree.read(cx).id())
+                        } else {
+                            None
+                        }
+                    })
+            }) else {
+                // We did not find a worktree with a given path, but that's whatever.
+                continue;
+            };
+            if !app_state.fs.is_file(toolchain_path.as_path()).await {
+                continue;
+            }
+
+            project_handle
+                .update(cx, |this, cx| {
+                    this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
+                })
+                .await;
+        }
+        if let Some(workspace) = serialized_workspace {
+            project_handle.update(cx, |this, cx| {
+                for (scope, toolchains) in &workspace.user_toolchains {
+                    for toolchain in toolchains {
+                        this.add_toolchain(toolchain.clone(), scope.clone(), cx);
+                    }
+                }
+            });
+        }
+
+        Ok(())
     }
 
     pub fn new_local(
@@ -2393,42 +2487,14 @@ impl Workspace {
                 db.next_id().await.unwrap_or_else(|_| Default::default())
             };
 
-            let toolchains = db.toolchains(workspace_id).await?;
-
-            for (toolchain, worktree_path, path) in toolchains {
-                let toolchain_path = PathBuf::from(toolchain.path.to_string());
-                let Some(worktree_id) = project_handle.read_with(cx, |this, cx| {
-                    this.find_worktree(&worktree_path, cx)
-                        .and_then(|(worktree, rel_path)| {
-                            if rel_path.is_empty() {
-                                Some(worktree.read(cx).id())
-                            } else {
-                                None
-                            }
-                        })
-                }) else {
-                    // We did not find a worktree with a given path, but that's whatever.
-                    continue;
-                };
-                if !app_state.fs.is_file(toolchain_path.as_path()).await {
-                    continue;
-                }
-
-                project_handle
-                    .update(cx, |this, cx| {
-                        this.activate_toolchain(ProjectPath { worktree_id, path }, toolchain, cx)
-                    })
-                    .await;
-            }
-            if let Some(workspace) = serialized_workspace.as_ref() {
-                project_handle.update(cx, |this, cx| {
-                    for (scope, toolchains) in &workspace.user_toolchains {
-                        for toolchain in toolchains {
-                            this.add_toolchain(toolchain.clone(), scope.clone(), cx);
-                        }
-                    }
-                });
-            }
+            Self::restore_local_toolchains(
+                &project_handle,
+                &app_state,
+                workspace_id,
+                serialized_workspace.as_ref(),
+                cx,
+            )
+            .await?;
 
             let window_to_replace = match open_mode {
                 OpenMode::NewWindow => None,
@@ -2436,9 +2502,7 @@ impl Workspace {
             };
 
             let is_empty_workspace = project_paths.is_empty();
-            let serialized_workspace_has_paths = serialized_workspace
-                .as_ref()
-                .is_some_and(|workspace| !workspace.paths.is_empty());
+            let has_saved_layout = serialized_workspace.is_some();
             let all_paths_resolved = project_paths.iter().all(|(_, path)| path.is_some());
 
             let (window, workspace, opening_items) = if let Some(window) = window_to_replace {
@@ -2561,11 +2625,8 @@ impl Workspace {
                 task.await;
             }
 
-            // Restore default dock state for empty workspaces
-            // Only restore if:
-            // 1. This is an empty workspace (no paths), AND
-            // 2. The serialized workspace either doesn't exist or has no paths
-            if is_empty_workspace && !serialized_workspace_has_paths {
+            // A saved empty workspace can have its own tool window groups.
+            if is_empty_workspace && !has_saved_layout {
                 if let Some(default_docks) = persistence::read_default_dock_state(&kvp) {
                     window
                         .update(cx, |_, window, cx| {
@@ -2655,47 +2716,47 @@ impl Workspace {
         [&self.left_dock, &self.bottom_dock, &self.right_dock]
     }
 
+    pub fn dock_state(&self, position: DockPosition, cx: &App) -> DockData {
+        self.dock_at_position(position)
+            .read(cx)
+            .snapshot(self.zoomed_position == Some(position))
+    }
+
     pub fn capture_dock_state(&self, _window: &Window, cx: &App) -> DockStructure {
-        let left_dock = self.left_dock.read(cx);
-        let left_visible = left_dock.is_open();
-        let left_active_panel = left_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
-        // `zoomed_position` is kept in sync with individual panel zoom state
-        // by the dock code in `Dock::new` and `Dock::add_panel`.
-        let left_dock_zoom = self.zoomed_position == Some(DockPosition::Left);
-
-        let right_dock = self.right_dock.read(cx);
-        let right_visible = right_dock.is_open();
-        let right_active_panel = right_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
-        let right_dock_zoom = self.zoomed_position == Some(DockPosition::Right);
-
-        let bottom_dock = self.bottom_dock.read(cx);
-        let bottom_visible = bottom_dock.is_open();
-        let bottom_active_panel = bottom_dock
-            .active_panel()
-            .map(|panel| panel.persistent_name().to_string());
-        let bottom_dock_zoom = self.zoomed_position == Some(DockPosition::Bottom);
-
         DockStructure {
-            left: DockData {
-                visible: left_visible,
-                active_panel: left_active_panel,
-                zoom: left_dock_zoom,
-            },
-            right: DockData {
-                visible: right_visible,
-                active_panel: right_active_panel,
-                zoom: right_dock_zoom,
-            },
-            bottom: DockData {
-                visible: bottom_visible,
-                active_panel: bottom_active_panel,
-                zoom: bottom_dock_zoom,
-            },
+            left: self.dock_state(DockPosition::Left, cx),
+            right: self.dock_state(DockPosition::Right, cx),
+            bottom: self.dock_state(DockPosition::Bottom, cx),
         }
+    }
+
+    /// Restore only the edge temporarily used by a workflow. The user may
+    /// have customized the remaining edges in the meantime.
+    pub fn restore_dock_state(
+        &mut self,
+        position: DockPosition,
+        state: DockData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock_at_position(position).update(cx, |dock, cx| {
+            dock.restore_serialized_state(state, window, cx);
+        });
+        self.serialize_workspace(window, cx);
+        cx.notify();
+    }
+
+    pub fn is_panel_visible(&self, id: EntityId, cx: &App) -> bool {
+        self.owns_window_chrome()
+            && !self.is_agent_mode()
+            && self
+                .zoomed_item()
+                .and_then(|item| item.upgrade())
+                .is_none_or(|view| view.entity_id() == id)
+            && self
+                .all_docks()
+                .iter()
+                .any(|dock| dock.read(cx).panel_is_visible(id))
     }
 
     pub fn set_dock_structure(
@@ -2717,8 +2778,8 @@ impl Workspace {
 
     pub fn finish_dock_restoration(&self, cx: &mut App) {
         for dock in [&self.left_dock, &self.bottom_dock, &self.right_dock] {
-            dock.update(cx, |dock, _| {
-                dock.finish_restoration();
+            dock.update(cx, |dock, cx| {
+                dock.finish_restoration(cx);
             });
         }
     }
@@ -2733,7 +2794,8 @@ impl Workspace {
         ]
         .into_iter()
         .find(|(_, dock)| {
-            dock.read(cx).is_open() && dock.focus_handle(cx).contains_focused(window, cx)
+            dock.read(cx).visible_panel().is_some()
+                && dock.focus_handle(cx).contains_focused(window, cx)
         })
         .map(|(position, _)| position)
     }
@@ -2881,7 +2943,7 @@ impl Workspace {
     }
 
     fn dock_size(&self, dock: &Dock, window: &Window, cx: &App) -> Option<Pixels> {
-        let panel = dock.active_panel()?;
+        let panel = dock.sizing_panel(window, cx)?;
         let size_state = dock
             .stored_panel_size_state(panel.as_ref())
             .unwrap_or_default();
@@ -2967,7 +3029,10 @@ impl Workspace {
         };
 
         let opposite_dock = self.dock_at_position(opposite_position).read(cx);
-        let panel = opposite_dock.visible_panel()?;
+        if !opposite_dock.is_visible() {
+            return None;
+        }
+        let panel = opposite_dock.sizing_panel(window, cx)?;
         let mut size_state = opposite_dock
             .stored_panel_size_state(panel.as_ref())
             .unwrap_or_default();
@@ -3260,6 +3325,90 @@ impl Workspace {
             .collect()
     }
 
+    pub fn prepare_history_item(
+        &mut self,
+        pane: EntityId,
+        path: ProjectPath,
+        entry_id: ProjectEntryId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<PreparedHistoryItem>> {
+        let Some(destination) = self.pane_for_entity_id(pane) else {
+            return Task::ready(Err(anyhow!("history pane was removed")));
+        };
+        let mut prepared = PreparedHistoryItem {
+            workspace: cx.entity_id(),
+            pane,
+            path,
+            entry_id,
+            build: None,
+        };
+        if destination.read(cx).item_for_entry(entry_id, cx).is_some() {
+            return Task::ready(Ok(prepared));
+        }
+        let load = self.load_path(prepared.path.clone(), window, cx);
+        cx.spawn(async move |_, _| {
+            let (loaded, build) = load.await?;
+            anyhow::ensure!(loaded == Some(entry_id), "history file changed");
+            prepared.build = Some(build);
+            Ok(prepared)
+        })
+    }
+
+    pub fn activate_history_item(
+        &mut self,
+        prepared: PreparedHistoryItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Box<dyn ItemHandle>> {
+        anyhow::ensure!(
+            prepared.workspace == cx.entity_id(),
+            "history workspace changed"
+        );
+        let destination = self
+            .pane_for_entity_id(prepared.pane)
+            .context("history pane was removed")?;
+        let entry = self.project.read(cx).entry_for_path(&prepared.path, cx);
+        anyhow::ensure!(
+            entry.is_some_and(|entry| entry.id == prepared.entry_id),
+            "history file changed"
+        );
+        let source = self.active_pane().clone();
+        let item = destination.update(cx, |pane, cx| {
+            if let Some(build) = prepared.build {
+                return Ok(pane.open_item(
+                    Some(prepared.entry_id),
+                    prepared.path,
+                    true,
+                    false,
+                    true,
+                    None,
+                    window,
+                    cx,
+                    build,
+                ));
+            }
+            let item = pane
+                .item_for_entry(prepared.entry_id, cx)
+                .context("history tab closed")?;
+            let index = pane
+                .index_for_item(item.as_ref())
+                .context("history tab moved")?;
+            pane.unpreview_item_if_preview(item.item_id());
+            pane.activate_item(index, true, true, window, cx);
+            anyhow::Ok(item)
+        })?;
+        if source != destination
+            && let Some(origin) = source.read(cx).active_item()
+        {
+            origin.deactivated(window, cx);
+            let history = source.read(cx).nav_history().clone();
+            let target_history = destination.read(cx).nav_history().clone();
+            history.transfer_reveal(&target_history, origin.item_id(), cx);
+        }
+        Ok(item)
+    }
+
     pub fn clear_navigation_history(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {
         for pane in &self.panes {
             pane.update(cx, |pane, cx| pane.nav_history_mut().clear(cx));
@@ -3460,6 +3609,15 @@ impl Workspace {
                 loop {
                     // Retrieve the weak item handle from the history.
                     let entry = cb(pane.nav_history_mut(), cx)?;
+
+                    if entry.reveal_from == Some(cx.entity_id())
+                        && let Some(owner) = self.pane_for_item_id(entry.item.id())
+                        && owner.entity_id() != cx.entity_id()
+                        && self.panes.contains(&owner)
+                        && pane.navigate_to_revealed_item(&owner, &entry, mode, window, cx)
+                    {
+                        break None;
+                    }
 
                     // If the item is still present in this pane, then activate it.
                     if let Some(index) = entry
@@ -3952,30 +4110,26 @@ impl Workspace {
                 }
             })?;
 
-            let workspace_count = cx.update(|_window, cx| {
-                cx.windows()
-                    .iter()
-                    .filter(|window| window.downcast::<MultiWorkspace>().is_some())
-                    .count()
-            })?;
-
-            let (remaining_workspaces, closing_last_window_quits) = cx.update(|window, cx| {
-                let current_window = window.window_handle();
-                let remaining_workspaces =
-                    cx.windows()
-                        .into_iter()
-                        .filter(|window| *window != current_window)
-                        .filter_map(|window| window.downcast::<MultiWorkspace>())
-                        .filter_map(|multi_workspace| {
-                            multi_workspace.read(cx).ok().map(|multi_workspace| {
-                                multi_workspace.workspace().read(cx).removing
-                            })
-                        })
-                        .filter(|removing| !removing)
-                        .count();
-
-                (remaining_workspaces, closing_last_window_quits_app(cx))
-            })?;
+            let (workspace_count, remaining_workspaces, closing_last_window_quits) =
+                cx.update(|window, cx| {
+                    let current_window = window.window_handle();
+                    // The current window is leased during this callback. It cannot
+                    // be discovered by reading the other available window roots.
+                    let mut count = 1;
+                    let mut remaining = 0;
+                    for other in workspace_windows(cx)
+                        .filter(|other| other.window_id() != current_window.window_id())
+                    {
+                        count += 1;
+                        if other
+                            .read(cx)
+                            .is_ok_and(|multi| !multi.workspace().read(cx).removing)
+                        {
+                            remaining += 1;
+                        }
+                    }
+                    (count, remaining, closing_last_window_quits_app(cx))
+                })?;
 
             let save_last_workspace = close_intent != CloseIntent::ReplaceWindow
                 && remaining_workspaces == 0
@@ -5015,7 +5169,11 @@ impl Workspace {
         if let Some(dock) = self.active_dock(window, cx).cloned() {
             self.save_open_dock_positions(cx);
             dock.update(cx, |dock, cx| {
-                dock.set_open(false, window, cx);
+                if let Some(index) = dock.active_panel_index() {
+                    dock.close_panel_at(index, window, cx);
+                } else {
+                    dock.set_open(false, window, cx);
+                }
             });
             return true;
         }
@@ -5160,10 +5318,14 @@ impl Workspace {
     }
 
     pub fn focus_center_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(item) = self.active_item(cx) {
-            item.item_focus_handle(cx).focus(window, cx);
-        } else {
-            log::error!("Could not find a focus target when switching focus to the center panes",);
+        if !self.owns_window_chrome() {
+            return;
+        }
+        if self.zoomed_position.is_some() {
+            self.dismiss_zoomed_items_to_reveal(None, window, cx);
+        }
+        if let Some(pane) = self.navigation_pane(window, cx) {
+            self.focus_navigation_pane(&pane, window, cx);
         }
     }
 
@@ -5225,9 +5387,9 @@ impl Workspace {
         }
         let mut result_panel = None;
         let mut serialize = false;
+        let mut focus_center = false;
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
-                let mut focus_center = false;
                 let panel = dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
 
@@ -5243,17 +5405,21 @@ impl Workspace {
                     panel
                 });
 
-                if focus_center {
-                    self.active_pane
-                        .update(cx, |pane, cx| window.focus(&pane.focus_handle(cx), cx))
-                }
-
                 result_panel = panel;
                 serialize = true;
                 break;
             }
         }
 
+        if focus_center {
+            // Waiting for the pane's FocusIn during draw loses a following
+            // edit command dispatched in the same frame.
+            if let Some(pane) = self.navigation_pane(window, cx) {
+                self.focus_navigation_pane(&pane, window, cx);
+            } else {
+                self.active_pane.focus_handle(cx).focus(window, cx);
+            }
+        }
         if serialize {
             self.serialize_workspace(window, cx);
         }
@@ -5319,8 +5485,8 @@ impl Workspace {
         }
         for dock in self.all_docks().iter() {
             dock.update(cx, |dock, cx| {
-                if dock.panel::<T>().is_some() {
-                    dock.set_open(false, window, cx)
+                if let Some(index) = dock.panel_index_for_type::<T>() {
+                    dock.close_panel_at(index, window, cx);
                 }
             })
         }
@@ -5344,11 +5510,7 @@ impl Workspace {
         self.all_docks()
             .into_iter()
             .find_map(|dock| {
-                let dock = dock.read(cx);
-                if !dock.is_open() {
-                    return None;
-                }
-                let panel = dock.active_panel()?;
+                let panel = dock.read(cx).visible_panel()?;
                 if panel.is_zoomed(window, cx) {
                     Some(panel.activation_focus_handle(cx))
                 } else {
@@ -5380,7 +5542,12 @@ impl Workspace {
                     && panel.is_zoomed(window, cx)
                 {
                     focus_center |= panel.panel_focus_handle(cx).contains_focused(window, cx);
-                    dock.set_open(false, window, cx);
+                    if dock.is_grouped() {
+                        dock.zoom_out(window, cx);
+                        cx.notify();
+                    } else {
+                        dock.set_open(false, window, cx);
+                    }
                 }
             });
         }
@@ -5400,6 +5567,12 @@ impl Workspace {
     }
 
     fn add_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Pane> {
+        let pane = self.create_pane(window, cx);
+        window.focus(&pane.focus_handle(cx), cx);
+        pane
+    }
+
+    fn create_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Pane> {
         let pane = cx.new(|cx| {
             let mut pane = Pane::new(
                 self.weak_handle(),
@@ -5418,8 +5591,6 @@ impl Workspace {
         cx.subscribe_in(&pane, window, Self::handle_pane_event)
             .detach();
         self.panes.push(pane.clone());
-
-        window.focus(&pane.focus_handle(cx), cx);
 
         cx.emit(Event::PaneAdded(pane.clone()));
         pane
@@ -6281,11 +6452,137 @@ impl Workspace {
         window.focus(&last_pane.focus_handle(cx), cx);
     }
 
+    // The renderer keeps the areas underneath a zoomed view mounted. A live
+    // focus handle alone therefore says nothing about whether the user sees it.
+    fn pane_is_visible(&self, pane: &Entity<Pane>, window: &Window, cx: &App) -> bool {
+        if let Some(zoomed) = &self.zoomed {
+            if zoomed != &pane.downgrade().into() {
+                return false;
+            }
+        } else if self
+            .maximized_pane
+            .as_ref()
+            .is_some_and(|maximized| maximized.entity_id() != pane.entity_id())
+            || (self.is_agent_mode() && !self.agent_editor_open())
+        {
+            return false;
+        }
+        self.panes.contains(pane) && pane.focus_handle(cx).is_rendered(window)
+    }
+
+    fn navigation_pane(&self, window: &Window, cx: &App) -> Option<Entity<Pane>> {
+        self.last_active_center_pane
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .filter(|pane| self.pane_is_visible(pane, window, cx))
+            .or_else(|| {
+                std::iter::once(&self.active_pane)
+                    .chain(&self.panes)
+                    .find(|pane| self.pane_is_visible(pane, window, cx))
+                    .cloned()
+            })
+    }
+
+    fn navigation_panel(&self, dock: &Entity<Dock>, cx: &App) -> Option<Arc<dyn PanelHandle>> {
+        // Agent mode moves tools into tabs, while their classic docks keep their state.
+        if self.is_agent_mode() {
+            return None;
+        }
+        let panel = dock.read(cx).visible_panel()?;
+        if let Some(zoomed) = &self.zoomed
+            && zoomed != &panel.to_any().downgrade()
+        {
+            return None;
+        }
+        Some(panel.clone())
+    }
+
+    fn mounted_panel_focus(
+        panel: &dyn PanelHandle,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        if !panel.enabled(cx) {
+            return None;
+        }
+        let root = panel.panel_focus_handle(cx);
+        let preferred = panel.activation_focus_handle(cx);
+        if preferred.is_rendered(window) {
+            Some(preferred)
+        } else {
+            root.is_rendered(window).then_some(root)
+        }
+    }
+
+    fn focus_owner(&self, handle: &FocusHandle, window: &Window, cx: &App) -> Option<EntityId> {
+        if !handle.is_rendered(window) {
+            return None;
+        }
+        for pane in &self.panes {
+            if pane.focus_handle(cx).contains(handle, window) {
+                if !self.pane_is_visible(pane, window, cx) {
+                    return None;
+                }
+                return Some(
+                    pane.read(cx)
+                        .active_item()
+                        .filter(|item| item.item_focus_handle(cx).contains(handle, window))
+                        .map_or_else(|| pane.entity_id(), |item| item.item_id()),
+                );
+            }
+        }
+        for dock in self.all_docks() {
+            if !self.is_agent_mode()
+                && self.zoomed.is_none()
+                && dock.read(cx).is_grouped()
+                && let Some(panel) = dock.read(cx).visible_groups().find(|panel| {
+                    panel.enabled(cx) && panel.panel_focus_handle(cx).contains(handle, window)
+                })
+            {
+                return Some(panel.panel_id());
+            }
+            let position = dock.read(cx).position();
+            let wrapper = self.region_focus_handles.dock(position);
+            if dock.focus_handle(cx).contains(handle, window)
+                || handle == wrapper
+                || self.zoomed_position == Some(position)
+                    && dock
+                        .read(cx)
+                        .active_panel()
+                        .is_some_and(|panel| panel.panel_focus_handle(cx).contains(handle, window))
+            {
+                let panel = self.navigation_panel(dock, cx)?;
+                return (panel.enabled(cx)
+                    && (handle == wrapper
+                        || dock.focus_handle(cx) == *handle
+                        || panel.panel_focus_handle(cx).contains(handle, window)))
+                .then(|| panel.panel_id());
+            }
+        }
+        Some(self.weak_self.entity_id())
+    }
+
+    fn focus_navigation_pane(
+        &mut self,
+        pane: &Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = pane.read(cx).preferred_focus_handle(window, cx);
+        target.focus(window, cx);
+        // GPUI delivers FocusIn after drawing. An immediate next command (such as
+        // NewFile) must already see the pane that accepted the keystroke.
+        if target.is_focused(window) && self.active_pane != *pane {
+            self.set_active_pane(pane, window, cx);
+            cx.notify();
+        }
+    }
+
     pub fn activate_pane_in_direction(
         &mut self,
         direction: SplitDirection,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) {
         use ActivateInDirectionTarget as Target;
         enum Origin {
@@ -6296,10 +6593,13 @@ impl Workspace {
             Center,
         }
 
+        if !self.owns_window_chrome() || self.modal_layer.read(cx).has_active_modal() {
+            return;
+        }
         let standalone_sidebar = self
             .sidebar_focus_handle
             .as_ref()
-            .filter(|_| !self.agent_mode_available(cx));
+            .filter(|handle| handle.is_rendered(window) && !self.agent_mode_available(cx));
         let origin: Origin = if standalone_sidebar.is_some_and(|h| h.contains_focused(window, cx)) {
             Origin::Sidebar
         } else {
@@ -6310,7 +6610,9 @@ impl Workspace {
             ]
             .into_iter()
             .find_map(|(dock, origin)| {
-                if dock.focus_handle(cx).contains_focused(window, cx) && dock.read(cx).is_open() {
+                if dock.focus_handle(cx).contains_focused(window, cx)
+                    && self.navigation_panel(dock, cx).is_some()
+                {
                     Some(origin)
                 } else {
                     None
@@ -6319,22 +6621,11 @@ impl Workspace {
             .unwrap_or(Origin::Center)
         };
 
-        let get_last_active_pane = || {
-            let pane = self
-                .last_active_center_pane
-                .clone()
-                .unwrap_or_else(|| {
-                    self.panes
-                        .first()
-                        .expect("There must be an active pane")
-                        .downgrade()
-                })
-                .upgrade()?;
-            (pane.read(cx).items_len() != 0).then_some(pane)
+        let get_last_active_pane = || self.navigation_pane(window, cx);
+        let try_dock = |dock: &Entity<Dock>| {
+            self.navigation_panel(dock, cx)
+                .map(|panel| Target::Dock(dock.clone(), panel.panel_id()))
         };
-
-        let try_dock =
-            |dock: &Entity<Dock>| dock.read(cx).is_open().then(|| Target::Dock(dock.clone()));
 
         let sidebar_target = standalone_sidebar.map(|h| Target::Sidebar(h.clone()));
 
@@ -6358,122 +6649,156 @@ impl Workspace {
             (&self.left_dock, &self.right_dock)
         };
 
-        let target = match (origin, direction) {
-            (Origin::Sidebar, dir) if dir == away_from_sidebar => try_dock(near_dock)
-                .or_else(|| get_last_active_pane().map(Target::Pane))
-                .or_else(|| try_dock(&self.bottom_dock))
-                .or_else(|| try_dock(far_dock)),
+        let adjacent = self
+            .active_dock(window, cx)
+            .filter(|_| self.zoomed.is_none() && !self.is_agent_mode())
+            .and_then(|dock| {
+                dock.read(cx)
+                    .neighbor_group(direction)
+                    .map(|panel| (dock.clone(), panel.panel_id()))
+            });
+        let within_dock = adjacent.is_some();
+        let target = if let Some((dock, id)) = adjacent {
+            Some(Target::Dock(dock, id))
+        } else {
+            match (origin, direction) {
+                (Origin::Sidebar, dir) if dir == away_from_sidebar => try_dock(near_dock)
+                    .or_else(|| get_last_active_pane().map(Target::Pane))
+                    .or_else(|| try_dock(&self.bottom_dock))
+                    .or_else(|| try_dock(far_dock)),
 
-            (Origin::Sidebar, _) => None,
+                (Origin::Sidebar, _) => None,
 
-            // We're in the center, so we first try to go to a different pane,
-            // otherwise try to go to a dock.
-            (Origin::Center, direction) => {
-                if let Some(pane) = self.find_pane_in_direction(direction, cx) {
-                    Some(Target::Pane(pane))
-                } else {
-                    match direction {
-                        SplitDirection::Up => None,
-                        SplitDirection::Down => try_dock(&self.bottom_dock),
-                        SplitDirection::Left => {
-                            let dock_target = try_dock(&self.left_dock);
-                            if sidebar_on_right {
-                                dock_target
-                            } else {
-                                dock_target.or(sidebar_target)
+                // We're in the center, so we first try to go to a different pane,
+                // otherwise try to go to a dock.
+                (Origin::Center, direction) => {
+                    if let Some(pane) =
+                        self.center
+                            .find_pane_in_direction(&self.active_pane, direction, cx)
+                        && self.pane_is_visible(pane, window, cx)
+                    {
+                        Some(Target::Pane(pane.clone()))
+                    } else {
+                        match direction {
+                            SplitDirection::Up => None,
+                            SplitDirection::Down => try_dock(&self.bottom_dock),
+                            SplitDirection::Left => {
+                                let dock_target = try_dock(&self.left_dock);
+                                if sidebar_on_right {
+                                    dock_target
+                                } else {
+                                    dock_target.or(sidebar_target)
+                                }
                             }
-                        }
-                        SplitDirection::Right => {
-                            let dock_target = try_dock(&self.right_dock);
-                            if sidebar_on_right {
-                                dock_target.or(sidebar_target)
-                            } else {
-                                dock_target
+                            SplitDirection::Right => {
+                                let dock_target = try_dock(&self.right_dock);
+                                if sidebar_on_right {
+                                    dock_target.or(sidebar_target)
+                                } else {
+                                    dock_target
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            (Origin::LeftDock, SplitDirection::Right) => {
-                if let Some(last_active_pane) = get_last_active_pane() {
-                    Some(Target::Pane(last_active_pane))
-                } else {
-                    try_dock(&self.bottom_dock).or_else(|| try_dock(&self.right_dock))
+                (Origin::LeftDock, SplitDirection::Right) => {
+                    if let Some(last_active_pane) = get_last_active_pane() {
+                        Some(Target::Pane(last_active_pane))
+                    } else {
+                        try_dock(&self.bottom_dock).or_else(|| try_dock(&self.right_dock))
+                    }
                 }
-            }
 
-            (Origin::LeftDock, SplitDirection::Left) => {
-                if sidebar_on_right {
-                    None
-                } else {
-                    sidebar_target
+                (Origin::LeftDock, SplitDirection::Left) => {
+                    if sidebar_on_right {
+                        None
+                    } else {
+                        sidebar_target
+                    }
                 }
-            }
 
-            (Origin::LeftDock, SplitDirection::Down)
-            | (Origin::RightDock, SplitDirection::Down) => try_dock(&self.bottom_dock),
+                (Origin::LeftDock, SplitDirection::Down)
+                | (Origin::RightDock, SplitDirection::Down) => try_dock(&self.bottom_dock),
 
-            (Origin::BottomDock, SplitDirection::Up) => get_last_active_pane().map(Target::Pane),
-            (Origin::BottomDock, SplitDirection::Left) => {
-                let dock_target = try_dock(&self.left_dock);
-                if sidebar_on_right {
-                    dock_target
-                } else {
-                    dock_target.or(sidebar_target)
+                (Origin::BottomDock, SplitDirection::Up) => {
+                    get_last_active_pane().map(Target::Pane)
                 }
-            }
-            (Origin::BottomDock, SplitDirection::Right) => {
-                let dock_target = try_dock(&self.right_dock);
-                if sidebar_on_right {
-                    dock_target.or(sidebar_target)
-                } else {
-                    dock_target
+                (Origin::BottomDock, SplitDirection::Left) => {
+                    let dock_target = try_dock(&self.left_dock);
+                    if sidebar_on_right {
+                        dock_target
+                    } else {
+                        dock_target.or(sidebar_target)
+                    }
                 }
-            }
-
-            (Origin::RightDock, SplitDirection::Left) => {
-                if let Some(last_active_pane) = get_last_active_pane() {
-                    Some(Target::Pane(last_active_pane))
-                } else {
-                    try_dock(&self.bottom_dock).or_else(|| try_dock(&self.left_dock))
+                (Origin::BottomDock, SplitDirection::Right) => {
+                    let dock_target = try_dock(&self.right_dock);
+                    if sidebar_on_right {
+                        dock_target.or(sidebar_target)
+                    } else {
+                        dock_target
+                    }
                 }
-            }
 
-            (Origin::RightDock, SplitDirection::Right) => {
-                if sidebar_on_right {
-                    sidebar_target
-                } else {
-                    None
+                (Origin::RightDock, SplitDirection::Left) => {
+                    if let Some(last_active_pane) = get_last_active_pane() {
+                        Some(Target::Pane(last_active_pane))
+                    } else {
+                        try_dock(&self.bottom_dock).or_else(|| try_dock(&self.left_dock))
+                    }
                 }
-            }
 
-            _ => None,
+                (Origin::RightDock, SplitDirection::Right) => {
+                    if sidebar_on_right {
+                        sidebar_target
+                    } else {
+                        None
+                    }
+                }
+
+                _ => None,
+            }
         };
 
         match target {
-            Some(ActivateInDirectionTarget::Pane(pane)) => {
-                let pane = pane.read(cx);
-                if let Some(item) = pane.active_item() {
-                    item.item_focus_handle(cx).focus(window, cx);
-                } else {
-                    log::error!(
-                        "Could not find a focus target when in switching focus in {direction} direction for a pane",
-                    );
-                }
-            }
-            Some(ActivateInDirectionTarget::Dock(dock)) => {
-                // Defer this to avoid a panic when the dock's active panel is already on the stack.
+            Some(Target::Pane(pane)) => self.focus_navigation_pane(&pane, window, cx),
+            Some(Target::Dock(dock, panel_id)) => {
+                let workspace = self.weak_handle();
+                let source = window.focused(cx);
+                // A terminal or debugger panel may still be borrowed by its own
+                // action handler. Resolve the actual child only after it returns.
                 window.defer(cx, move |window, cx| {
-                    let dock = dock.read(cx);
-                    if let Some(panel) = dock.active_panel() {
-                        panel.activation_focus_handle(cx).focus(window, cx);
-                    } else {
-                        log::error!("Could not find a focus target when in switching focus in {direction} direction for a {:?} dock", dock.position());
+                    let Some(workspace) = workspace.upgrade() else {
+                        return;
+                    };
+                    let workspace = workspace.read(cx);
+                    if !workspace.owns_window_chrome()
+                        || workspace.modal_layer.read(cx).has_active_modal()
+                        || window.focused(cx) != source
+                        || source.as_ref().is_some_and(|handle| {
+                            workspace.focus_owner(handle, window, cx).is_none()
+                        })
+                    {
+                        return;
                     }
-                })
+                    let panel = if within_dock {
+                        if workspace.is_agent_mode() || workspace.zoomed.is_some() {
+                            return;
+                        }
+                        dock.read(cx).neighbor_group(direction).cloned()
+                    } else {
+                        workspace.navigation_panel(&dock, cx)
+                    };
+                    if let Some(panel) = panel
+                        && panel.panel_id() == panel_id
+                        && let Some(target) = Self::mounted_panel_focus(panel.as_ref(), window, cx)
+                    {
+                        target.focus(window, cx);
+                    }
+                });
             }
-            Some(ActivateInDirectionTarget::Sidebar(focus_handle)) => {
+            Some(Target::Sidebar(focus_handle)) => {
                 focus_handle.focus(window, cx);
             }
             None => {}
@@ -6532,7 +6857,7 @@ impl Workspace {
     }
 
     pub fn find_pane_in_direction(
-        &mut self,
+        &self,
         direction: SplitDirection,
         cx: &App,
     ) -> Option<Entity<Pane>> {
@@ -6669,6 +6994,9 @@ impl Workspace {
     }
 
     fn flush_deferred_saves(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.persistence_suspended() {
+            return;
+        }
         let deferred = std::mem::take(&mut self.deferred_save_items);
         for weak_item in deferred {
             let Some(item) = weak_item.upgrade() else {
@@ -6858,7 +7186,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Pane> {
-        let new_pane = self.add_pane(window, cx);
+        let new_pane = self.split_pane_without_focus(pane_to_split, split_direction, window, cx);
+        window.focus(&new_pane.focus_handle(cx), cx);
+        new_pane
+    }
+
+    /// An asynchronous open may finish after the user has moved to another window or tab.
+    pub fn split_pane_without_focus(
+        &mut self,
+        pane_to_split: Entity<Pane>,
+        split_direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Pane> {
+        let new_pane = self.create_pane(window, cx);
         self.center
             .split(&pane_to_split, &new_pane, split_direction);
         cx.notify();
@@ -7264,6 +7605,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.persistence_suspended() {
+            return;
+        }
         cx.emit(Event::ActiveItemChanged);
         let active_entry = self.active_project_path(cx);
         let active_project_path_changed =
@@ -7315,6 +7659,9 @@ impl Workspace {
     /// simply compare against our own id. A workspace with no shared cell (e.g.
     /// a plain test window) owns its window unconditionally.
     fn owns_window_chrome(&self) -> bool {
+        if self.persistence_suspended() {
+            return false;
+        }
         match &self.active_workspace_id {
             Some(active_workspace_id) => active_workspace_id.get() == self.weak_self.entity_id(),
             None => true,
@@ -8093,6 +8440,9 @@ impl Workspace {
     }
 
     pub fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.persistence_suspended() {
+            return;
+        }
         if self.has_project_gradient() {
             cx.notify();
         }
@@ -8174,10 +8524,22 @@ impl Workspace {
     }
 
     pub fn session_id(&self) -> Option<String> {
+        if self.persistence_suspended() {
+            return None;
+        }
         self.session_id.clone()
     }
 
+    /// A provisional or retired workspace cannot save data for its project.
+    pub fn persistence_suspended(&self) -> bool {
+        self.window_persistence_suspended
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.persistence_suspended() {
+            return Task::ready(());
+        }
         let Some(display) = window.display(cx) else {
             return Task::ready(());
         };
@@ -8223,6 +8585,9 @@ impl Workspace {
     /// to the DB immediately. Returns a task the caller can await to ensure the
     /// writes complete before the process exits.
     pub fn flush_serialization(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.persistence_suspended() {
+            return Task::ready(());
+        }
         self._schedule_serialize_workspace.take();
         self._serialize_workspace_task.take();
         self.bounds_save_task_queued.take();
@@ -8336,7 +8701,7 @@ impl Workspace {
     }
 
     fn serialize_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self._schedule_serialize_workspace.is_none() {
+        if !self.persistence_suspended() && self._schedule_serialize_workspace.is_none() {
             self._schedule_serialize_workspace =
                 Some(cx.spawn_in(window, async move |this, cx| {
                     cx.background_executor()
@@ -8353,9 +8718,42 @@ impl Workspace {
     }
 
     fn serialize_workspace_internal(&self, window: &mut Window, cx: &mut App) -> Task<()> {
-        let Some(database_id) = self.database_id() else {
+        if self.persistence_suspended() || self.database_id().is_none() {
             return Task::ready(());
-        };
+        }
+        let db = WorkspaceDb::global(cx);
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        if let Some(workspace) = self.workspace_snapshot(window, cx) {
+            let defaults = (workspace.paths.is_empty()
+                && workspace.location == SerializedWorkspaceLocation::Local)
+                .then(|| workspace.docks.clone());
+            let suspended = self.window_persistence_suspended.clone();
+            cx.background_spawn(async move {
+                if db
+                    .persist_workspace(workspace, suspended.clone(), false)
+                    .await
+                    .log_err()
+                    .is_some()
+                    && let Some(docks) = defaults
+                    && !suspended.load(std::sync::atomic::Ordering::Acquire)
+                {
+                    persistence::write_default_dock_state(&kvp, docks)
+                        .await
+                        .log_err();
+                }
+            })
+        } else {
+            let docks = self.capture_dock_state(window, cx);
+            cx.background_spawn(async move {
+                persistence::write_default_dock_state(&kvp, docks)
+                    .await
+                    .log_err();
+            })
+        }
+    }
+
+    fn workspace_snapshot(&self, window: &mut Window, cx: &mut App) -> Option<SerializedWorkspace> {
+        let database_id = self.database_id()?;
         fn build_serialized_pane_group(
             pane_group: &Member,
             window: &mut Window,
@@ -8402,7 +8800,7 @@ impl Workspace {
                     project
                         .breakpoint_store()
                         .read(cx)
-                        .all_source_breakpoints(cx)
+                        .persistent_source_breakpoints(cx)
                 });
                 let user_toolchains = self
                     .project
@@ -8422,13 +8820,15 @@ impl Workspace {
                             bookmark.row
                         });
                     }
-                    add_saved_rows(&mut breakpoints, restoring_from.breakpoints, |breakpoint| {
-                        breakpoint.row
-                    });
+                    if project::debugger::breakpoint_store::BreakpointStore::persistence_enabled(cx)
+                    {
+                        add_saved_rows(
+                            &mut breakpoints,
+                            restoring_from.breakpoints,
+                            |breakpoint| breakpoint.row,
+                        );
+                    }
                 }
-                let default_docks = (paths.is_empty()
-                    && location == SerializedWorkspaceLocation::Local)
-                    .then(|| docks.clone());
                 let window_bounds = Some(SerializedWindowBounds(window.window_bounds()));
                 let identity_paths_hint = self.project_group_key(cx).path_list().clone();
                 let recent_navigation_history = self.persisted_recent_navigation_history.clone();
@@ -8453,27 +8853,9 @@ impl Workspace {
                     path_style,
                 };
 
-                let db = WorkspaceDb::global(cx);
-                let kvp = db::kvp::KeyValueStore::global(cx);
-                cx.background_spawn(async move {
-                    if let Some(docks) = default_docks {
-                        persistence::write_default_dock_state(&kvp, docks)
-                            .await
-                            .log_err();
-                    }
-                    db.save_workspace(serialized_workspace).await;
-                })
+                Some(serialized_workspace)
             }
-            WorkspaceLocation::None => {
-                // Save dock state for empty non-local workspaces
-                let docks = build_serialized_docks(self, window, cx);
-                let kvp = db::kvp::KeyValueStore::global(cx);
-                cx.background_spawn(async move {
-                    persistence::write_default_dock_state(&kvp, docks)
-                        .await
-                        .log_err();
-                })
-            }
+            WorkspaceLocation::None => None,
         }
     }
 
@@ -8524,9 +8906,12 @@ impl Workspace {
             // We use into_iter() here so that the references to the items are moved into
             // the tasks and not kept alive while we're sleeping.
             for (_, item) in unique_items.into_iter() {
-                if let Ok(Some(task)) =
-                    this.update(cx, |workspace, cx| item.serialize(workspace, false, cx))
-                {
+                if let Ok(Some(task)) = this.update(cx, |workspace, cx| {
+                    if workspace.persistence_suspended() {
+                        return None;
+                    }
+                    item.serialize(workspace, false, cx)
+                }) {
                     cx.background_spawn(async move { task.await.log_err() })
                         .detach();
                 }
@@ -8544,6 +8929,9 @@ impl Workspace {
         &mut self,
         item: Box<dyn SerializableItemHandle>,
     ) -> Result<()> {
+        if self.persistence_suspended() {
+            return Ok(());
+        }
         self.serializable_items_tx
             .unbounded_send(item)
             .map_err(|err| anyhow!("failed to send serializable item over channel: {err}"))
@@ -8730,6 +9118,12 @@ impl Workspace {
                 workspace.restoring_from.borrow_mut().take();
             })?;
 
+            // A provisional window must leave the saved item IDs available for
+            // the next attempt if even one of its siblings fails to restore.
+            if workspace.read_with(cx, |workspace, _| workspace.persistence_suspended())? {
+                return Ok(opened_items);
+            }
+
             // Clean up all the items that have _not_ been loaded. Our ItemIds aren't stable. That means
             // after loading the items, we might have different items and in order to avoid
             // the database filling up, we delete items that haven't been loaded now.
@@ -8771,27 +9165,18 @@ impl Workspace {
         let mut context = KeyContext::new_with_defaults(cx.platform_info().os);
         context.add("Workspace");
         context.set("keyboard_layout", cx.keyboard_layout().name().to_string());
-        if let Some(status) = self
-            .debugger_provider
-            .as_ref()
-            .and_then(|provider| provider.active_thread_state(cx))
+        if let Some(provider) = &self.debugger_provider
+            && provider.has_live_session(cx)
         {
-            match status {
-                ThreadStatus::Running | ThreadStatus::Stepping => {
+            // Restart belongs to the process. The adapter may not have
+            // enumerated any threads yet, especially on an unpaused launch.
+            context.add("debugger_session");
+            match provider.active_thread_state(cx) {
+                Some(ThreadStatus::Running | ThreadStatus::Stepping) => {
                     context.add("debugger_running");
                 }
-                ThreadStatus::Stopped => context.add("debugger_stopped"),
-                ThreadStatus::Exited | ThreadStatus::Ended => {}
-            }
-            // A coarse "there is a live debug session" flag (running, stepping,
-            // or stopped at a breakpoint) used to gate debugger controls like
-            // step/pause/stop. Distinct from `debugger_running`, which is only
-            // true while the program is actually executing.
-            if matches!(
-                status,
-                ThreadStatus::Running | ThreadStatus::Stepping | ThreadStatus::Stopped
-            ) {
-                context.add("debugger_session");
+                Some(ThreadStatus::Stopped) => context.add("debugger_stopped"),
+                Some(ThreadStatus::Exited | ThreadStatus::Ended) | None => {}
             }
         }
 
@@ -9317,8 +9702,9 @@ impl Workspace {
     }
 
     pub fn hide_modal(&mut self, window: &mut Window, cx: &mut App) -> bool {
-        self.modal_layer
-            .update(cx, |modal_layer, cx| modal_layer.hide_modal(window, cx))
+        self.modal_layer.update(cx, |modal_layer, cx| {
+            modal_layer.dismiss(Some(self), window, cx)
+        })
     }
 
     fn reopen_last_picker(
@@ -9445,22 +9831,18 @@ impl Workspace {
         // focusing it announces the region instead of falling back to the whole
         // window. We only make it focusable in that case so it never adds a
         // hitbox or intercepts mouse focus for other users.
-        let (dock_element_id, dock_label) = match position {
-            DockPosition::Left => ("left-dock", ui::t("Left dock")),
-            DockPosition::Right => ("right-dock", ui::t("Right dock")),
-            DockPosition::Bottom => ("bottom-dock", ui::t("Bottom dock")),
+        let dock_element_id = match position {
+            DockPosition::Left => "left-dock",
+            DockPosition::Right => "right-dock",
+            DockPosition::Bottom => "bottom-dock",
         };
         let dock_is_open = dock.read(cx).is_visible();
-        let a11y_active = window.is_a11y_active();
 
         let mut container = div()
             .id(dock_element_id)
-            .when(dock_is_open, |this| {
-                this.role(gpui::Role::Complementary)
-                    .aria_label(dock_label)
-                    .when(a11y_active, |this| {
-                        this.track_focus(self.region_focus_handles.dock(position))
-                    })
+            .when(dock_is_open && self.zoomed.is_none(), |this| {
+                self.region_focus_handles
+                    .landmark(this, Some(position), window)
             })
             .flex()
             .overflow_hidden()
@@ -9489,7 +9871,9 @@ impl Workspace {
         // included in the element tree so its focus handle remains mounted — without
         // this, toggle_panel_focus cannot focus the panel when the dock is closed.
         let dock = dock.read(cx);
-        if let Some(panel) = dock.visible_panel() {
+        if dock.is_visible()
+            && let Some(panel) = dock.sizing_panel(window, cx)
+        {
             let size_state = dock.stored_panel_size_state(panel.as_ref());
             let min_size = panel.min_size(window, cx);
             if position.axis() == Axis::Horizontal {
@@ -9519,7 +9903,28 @@ impl Workspace {
                     let style = container.style();
                     style.flex_shrink = Some(1.0);
                 }
-                if let Some(min) = min_size {
+                if dock.is_grouped() {
+                    let width = if self.bounds.size.width > px(0.) {
+                        self.bounds.size.width
+                    } else {
+                        window.viewport_size().width
+                    };
+                    let available =
+                        (width - (width * 0.6).min(px(340.)) - dock::SIDE_GAP * 2.).max(px(0.));
+                    let opposite = if position == DockPosition::Left {
+                        &self.right_dock
+                    } else {
+                        &self.left_dock
+                    };
+                    let limit = if opposite.read(cx).visible_panel().is_some() {
+                        available / 2.
+                    } else {
+                        available
+                    };
+                    container = container
+                        .max_w(limit)
+                        .min_w(min_size.unwrap_or_default().min(limit));
+                } else if let Some(min) = min_size {
                     container = container.min_w(min);
                 }
             } else {
@@ -9527,6 +9932,15 @@ impl Workspace {
                     .and_then(|state| state.size)
                     .unwrap_or_else(|| panel.default_size(window, cx));
                 container = container.h(size);
+                if dock.is_grouped() {
+                    let height = if self.bounds.size.height > px(0.) {
+                        self.bounds.size.height
+                    } else {
+                        window.viewport_size().height
+                    };
+                    let reserve = (height * 0.55).min(px(216.));
+                    container = container.max_h((height - reserve - dock::SIDE_GAP).max(px(0.)));
+                }
             }
         }
 
@@ -9538,57 +9952,57 @@ impl Workspace {
     /// status bar. Closed docks are skipped. Used by
     /// [`FocusNextPart`]/[`FocusPreviousPart`] so keyboard and screen-reader
     /// users can move between regions without a mouse.
-    fn focusable_parts(&self, cx: &App) -> Vec<FocusablePart> {
-        // The interactive focus target inside an open dock: the active panel, or
-        // the dock itself as a fallback. This is what region navigation focuses
-        // when no screen reader is active (preserving the previous behavior).
-        fn dock_content_handle(dock: &Entity<Dock>, cx: &App) -> FocusHandle {
-            let dock = dock.read(cx);
-            dock.active_panel()
-                .map(|panel| panel.activation_focus_handle(cx))
-                .unwrap_or_else(|| dock.focus_handle(cx))
-        }
-
-        let dock_part = |dock: &Entity<Dock>, wrapper: &FocusHandle| {
-            dock.read(cx)
-                .is_visible()
-                .then(|| FocusablePart::landmark(wrapper.clone(), dock_content_handle(dock, cx)))
+    fn focusable_parts(&self, window: &Window, cx: &App) -> Vec<FocusablePart> {
+        let dock_parts = |dock: &Entity<Dock>| -> Vec<FocusablePart> {
+            if !self.is_agent_mode() && self.zoomed.is_none() && dock.read(cx).is_grouped() {
+                return dock
+                    .read(cx)
+                    .visible_groups()
+                    .filter_map(|panel| {
+                        let content = Self::mounted_panel_focus(panel.as_ref(), window, cx)?;
+                        Some(FocusablePart::landmark(
+                            panel.panel_focus_handle(cx),
+                            content,
+                        ))
+                    })
+                    .collect();
+            }
+            let single = || {
+                let panel = self.navigation_panel(dock, cx)?;
+                let content = Self::mounted_panel_focus(panel.as_ref(), window, cx)?;
+                let wrapper = self.region_focus_handles.dock(dock.read(cx).position());
+                Some(FocusablePart::landmark(wrapper.clone(), content))
+            };
+            single().into_iter().collect()
         };
 
         let mut parts = Vec::new();
-        if self.titlebar_item.is_some() {
-            // The title bar is an ARIA toolbar, so region navigation lands on
-            // its first control rather than the toolbar container.
+        if self.titlebar_item.is_some() && self.titlebar_focus_handle.is_rendered(window) {
             parts.push(FocusablePart::toolbar(self.titlebar_focus_handle.clone()));
         }
-        parts.extend(dock_part(
-            &self.left_dock,
-            &self.region_focus_handles.left_dock,
-        ));
-
-        let center_pane = self
-            .last_active_center_pane
-            .as_ref()
-            .and_then(|pane| pane.upgrade())
-            .unwrap_or_else(|| self.center.first_pane());
-        parts.push(FocusablePart::landmark(
-            self.region_focus_handles.editor.clone(),
-            center_pane.read(cx).focus_handle(cx),
-        ));
-
-        parts.extend(dock_part(
-            &self.right_dock,
-            &self.region_focus_handles.right_dock,
-        ));
-        parts.extend(dock_part(
-            &self.bottom_dock,
-            &self.region_focus_handles.bottom_dock,
-        ));
-        if self.status_bar_visible(cx) {
-            // Region navigation should never focus an unmounted toolbar.
-            parts.push(FocusablePart::toolbar(
-                self.status_bar.read(cx).focus_handle(cx),
+        parts.extend(dock_parts(&self.left_dock));
+        if self.agent_conversation_visible()
+            && let Some(panel) = self.agent_panel(cx)
+            && let Some(content) = Self::mounted_panel_focus(panel.as_ref(), window, cx)
+        {
+            parts.push(FocusablePart::landmark(
+                panel.panel_focus_handle(cx),
+                content,
             ));
+        }
+        if let Some(pane) = self.navigation_pane(window, cx) {
+            parts.push(FocusablePart::landmark(
+                self.region_focus_handles.editor.clone(),
+                pane.focus_handle(cx),
+            ));
+        }
+        parts.extend(dock_parts(&self.right_dock));
+        parts.extend(dock_parts(&self.bottom_dock));
+        if self.status_bar_visible(cx) {
+            let status_bar = self.status_bar.read(cx).focus_handle(cx);
+            if status_bar.is_rendered(window) {
+                parts.push(FocusablePart::toolbar(status_bar));
+            }
         }
         parts
     }
@@ -9596,7 +10010,10 @@ impl Workspace {
     /// Moves focus to the next (or previous) visible window region. See
     /// [`FocusNextPart`].
     fn move_part_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let parts = self.focusable_parts(cx);
+        if !self.owns_window_chrome() || self.modal_layer.read(cx).has_active_modal() {
+            return;
+        }
+        let parts = self.focusable_parts(window, cx);
         if parts.is_empty() {
             return;
         }
@@ -9632,7 +10049,7 @@ impl Workspace {
                 // Without a screen reader, focus the interactive content so
                 // sighted keyboard users land somewhere usable, unchanged from
                 // before this feature existed.
-                if window.is_a11y_active() {
+                if window.is_a11y_active() && part.container.is_rendered(window) {
                     window.focus(&part.container, cx);
                 } else {
                     window.focus(content, cx);
@@ -9684,10 +10101,9 @@ impl Workspace {
     ) -> impl IntoElement {
         div()
             .id("editor-region")
-            .role(gpui::Role::Main)
-            .aria_label(ui::t("Editor"))
-            .when(window.is_a11y_active(), |this| {
-                this.track_focus(&self.region_focus_handles.editor)
+            .debug_selector(|| "editor-region".into())
+            .when(self.zoomed.is_none(), |this| {
+                self.region_focus_handles.landmark(this, None, window)
             })
             .size_full()
             .relative()
@@ -10198,6 +10614,24 @@ struct PendingWorkspaceItems {
     restoring: Option<StopRestoringOnDrop>,
 }
 
+/// Only a measurement session installs this observer. Production builds
+/// should not need to register callbacks on the window creation path.
+#[cfg(all(feature = "startup-probe", target_os = "macos"))]
+#[derive(Clone, Default)]
+pub struct WindowOpenProbe(pub std::rc::Rc<std::cell::OnceCell<WindowOpenTiming>>);
+
+#[cfg(all(feature = "startup-probe", target_os = "macos"))]
+impl gpui::Global for WindowOpenProbe {}
+
+#[cfg(all(feature = "startup-probe", target_os = "macos"))]
+pub struct WindowOpenTiming {
+    pub id: gpui::WindowId,
+    pub requested: std::time::Instant,
+    pub scheduled: Option<std::time::Instant>,
+    pub ready: std::time::Instant,
+    pub root: std::time::Instant,
+}
+
 async fn open_workspace_window(
     options: WindowOptions,
     build_workspace: impl FnOnce(&mut Window, &mut Context<Workspace>) -> Workspace + 'static,
@@ -10209,11 +10643,17 @@ async fn open_workspace_window(
     Entity<Workspace>,
     PendingWorkspaceItems,
 )> {
+    #[cfg(all(feature = "startup-probe", target_os = "macos"))]
+    let probe = cx
+        .update(|cx| cx.try_global::<WindowOpenProbe>().cloned())
+        .map(|probe| (probe, std::time::Instant::now()));
     let initialized = Rc::new(Cell::new(None));
     let window = cx
         .open_window(options, {
             let initialized = initialized.clone();
             move |window, cx| {
+                #[cfg(all(feature = "startup-probe", target_os = "macos"))]
+                let ready = std::time::Instant::now();
                 let workspace = cx.new(|cx| build_workspace(window, cx));
                 // The window can be saved or closed as soon as GPUI publishes it, before
                 // this task resumes. Install the restore state while building the window.
@@ -10221,7 +10661,31 @@ async fn open_workspace_window(
                     PendingWorkspaceItems::new(workspace, serialized_workspace, project_paths)
                 });
                 initialized.set(Some((workspace.clone(), opening_items)));
-                cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
+                let view = cx.new(|cx| MultiWorkspace::new(workspace, window, cx));
+                #[cfg(all(feature = "startup-probe", target_os = "macos"))]
+                if let Some((probe, requested)) = probe {
+                    let root = std::time::Instant::now();
+                    let scheduled = gpui::profiler::get_current_thread_timings(
+                        gpui::TasksIncluded::CompletedAndRunning,
+                    )
+                    .timings
+                    .last()
+                    .filter(|task| {
+                        task.location.file().ends_with("gpui/src/app.rs")
+                            && task.spawned.0 >= requested
+                            && task.start <= ready
+                            && task.start >= task.spawned.0
+                    })
+                    .map(|task| task.start);
+                    probe.0.get_or_init(|| WindowOpenTiming {
+                        id: window.window_handle().window_id(),
+                        requested,
+                        scheduled,
+                        ready,
+                        root,
+                    });
+                }
+                view
             }
         })
         .await?;
@@ -10387,7 +10851,7 @@ fn finish_opening_items(
 #[derive(Clone)]
 enum ActivateInDirectionTarget {
     Pane(Entity<Pane>),
-    Dock(Entity<Dock>),
+    Dock(Entity<Dock>, EntityId),
     Sidebar(FocusHandle),
 }
 
@@ -10474,6 +10938,31 @@ impl RegionFocusHandles {
             DockPosition::Right => &self.right_dock,
             DockPosition::Bottom => &self.bottom_dock,
         }
+    }
+
+    fn landmark(
+        &self,
+        element: Stateful<Div>,
+        position: Option<DockPosition>,
+        window: &Window,
+    ) -> Stateful<Div> {
+        let (role, label, handle) = match position {
+            Some(position) => {
+                let label = match position {
+                    DockPosition::Left => ui::t("Left dock"),
+                    DockPosition::Right => ui::t("Right dock"),
+                    DockPosition::Bottom => ui::t("Bottom dock"),
+                };
+                (gpui::Role::Complementary, label, self.dock(position))
+            }
+            None => (gpui::Role::Main, ui::t("Editor"), &self.editor),
+        };
+        element
+            .role(role)
+            .aria_label(label)
+            .when(window.is_a11y_active(), |element| {
+                element.track_focus(handle)
+            })
     }
 }
 
@@ -10740,6 +11229,11 @@ impl Render for Workspace {
                                             let bounds_changed = this.bounds != bounds;
                                             this.bounds = bounds;
 
+                                            this.sync_dock_visibility_after_draw(
+                                                bounds_changed,
+                                                window,
+                                                cx,
+                                            );
                                             if bounds_changed && this.is_agent_mode() {
                                                 this.agent_viewport_changed(window, cx);
                                             } else if bounds_changed {
@@ -11088,7 +11582,13 @@ impl Render for Workspace {
                                         })
                                         .into_any_element(),
                                 };
-                                let overlay = div()
+                                let overlay = self
+                                    .region_focus_handles
+                                    .landmark(
+                                        div().id("zoomed-region"),
+                                        self.zoomed_position,
+                                        window,
+                                    )
                                     .occlude()
                                     .absolute()
                                     .overflow_hidden()
@@ -11123,9 +11623,9 @@ impl Render for Workspace {
                                         .bg(frame_background)
                                         .px(workbench::TOOL_BAR_INSET)
                                         .pt(dock::SIDE_GAP)
-                                        .child(self.tool_bars.sidebar(true, navigation))
+                                        .child(self.tool_bars.sidebar(true, navigation, cx))
                                         .child(content)
-                                        .child(self.tool_bars.sidebar(false, Vec::new()));
+                                        .child(self.tool_bars.sidebar(false, Vec::new(), cx));
                                 }
                                 h_flex()
                                     .w_full()
@@ -11935,17 +12435,31 @@ pub async fn get_any_active_multi_workspace(
     activate_any_workspace_window(&mut cx).context("could not open zed")
 }
 
+/// Hidden transfer windows do not own the projects they are preparing.
+/// They must never receive open requests or present an application quit prompt.
+pub fn workspace_windows(cx: &App) -> impl Iterator<Item = WindowHandle<MultiWorkspace>> + '_ {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+        .filter(|window| window.read(cx).is_ok_and(|multi| !multi.preparing_window))
+}
+
 pub fn activate_any_workspace_window(cx: &mut AsyncApp) -> Option<WindowHandle<MultiWorkspace>> {
     cx.update(|cx| {
         if let Some(workspace_window) = cx
             .active_window()
             .and_then(|window| window.downcast::<MultiWorkspace>())
+            .filter(|window| window.read(cx).is_ok_and(|multi| !multi.preparing_window))
         {
             return Some(workspace_window);
         }
 
         for window in cx.windows() {
-            if let Some(workspace_window) = window.downcast::<MultiWorkspace>() {
+            if let Some(workspace_window) = window.downcast::<MultiWorkspace>()
+                && workspace_window
+                    .read(cx)
+                    .is_ok_and(|multi| !multi.preparing_window)
+            {
                 workspace_window
                     .update(cx, |_, window, _| window.activate_window())
                     .ok();
@@ -12022,24 +12536,21 @@ pub fn workspace_windows_for_location<'a>(
     serialized_location: &'a SerializedWorkspaceLocation,
     cx: &'a App,
 ) -> impl Iterator<Item = WindowHandle<MultiWorkspace>> + 'a {
-    cx.windows()
-        .into_iter()
-        .filter_map(|window| window.downcast::<MultiWorkspace>())
-        .filter(move |multi_workspace| {
-            multi_workspace.read(cx).is_ok_and(|multi_workspace| {
-                multi_workspace.workspaces().any(|workspace| {
-                    let project = workspace.read(cx).project.read(cx);
+    workspace_windows(cx).filter(move |multi_workspace| {
+        multi_workspace.read(cx).is_ok_and(|multi_workspace| {
+            multi_workspace.workspaces().any(|workspace| {
+                let project = workspace.read(cx).project.read(cx);
 
-                    match (project.remote_connection_options(cx), serialized_location) {
-                        (Some(connection), SerializedWorkspaceLocation::Remote(requested)) => {
-                            matches_remote_location(connection, requested)
-                        }
-                        (None, SerializedWorkspaceLocation::Local) => project.is_local(),
-                        _ => false,
+                match (project.remote_connection_options(cx), serialized_location) {
+                    (Some(connection), SerializedWorkspaceLocation::Remote(requested)) => {
+                        matches_remote_location(connection, requested)
                     }
-                })
+                    (None, SerializedWorkspaceLocation::Local) => project.is_local(),
+                    _ => false,
+                }
             })
         })
+    })
 }
 
 fn preferred_workspace_target(
@@ -12049,6 +12560,9 @@ fn preferred_workspace_target(
 ) -> Option<WorkspaceOpenTarget> {
     let target_for_window = |window: WindowHandle<MultiWorkspace>| {
         let multi_workspace = window.read(cx).ok()?;
+        if multi_workspace.preparing_window {
+            return None;
+        }
         let active_workspace = multi_workspace.workspace();
         let matches_host = |workspace: &Entity<Workspace>| {
             matches_requested_host(workspace.read(cx).project.read(cx), host, cx)
@@ -12078,9 +12592,7 @@ fn preferred_workspace_target(
     {
         Some(target)
     } else {
-        cx.windows()
-            .into_iter()
-            .filter_map(|window| window.downcast::<MultiWorkspace>())
+        workspace_windows(cx)
             .filter(|window| Some(*window) != active_window)
             .find_map(target_for_window)
     }
@@ -12119,11 +12631,7 @@ pub fn find_existing_workspace(
         let active_window = cx.active_window();
 
         if open_options.workspace_matching != WorkspaceMatching::None {
-            for window in cx
-                .windows()
-                .into_iter()
-                .filter_map(|window| window.downcast::<MultiWorkspace>())
-            {
+            for window in workspace_windows(cx) {
                 if let Ok(multi_workspace) = window.read(cx) {
                     let active_workspace = multi_workspace.workspace();
                     for workspace in std::iter::once(active_workspace).chain(
@@ -12980,18 +13488,15 @@ pub fn join_in_room_project(
     })
 }
 
+pub fn workspace_windows_for_quit(cx: &mut App) -> Vec<WindowHandle<MultiWorkspace>> {
+    let mut windows = workspace_windows(cx).collect::<Vec<_>>();
+    windows.sort_by_key(|window| window.is_active(cx) == Some(false));
+    windows
+}
+
 pub fn reload(cx: &mut App) {
     let should_confirm = WorkspaceSettings::get_global(cx).confirm_quit;
-    let mut workspace_windows = cx
-        .windows()
-        .into_iter()
-        .filter_map(|window| window.downcast::<MultiWorkspace>())
-        .collect::<Vec<_>>();
-
-    // If multiple windows have unsaved changes, and need a save prompt,
-    // prompt in the active window before switching to a different window.
-    workspace_windows.sort_by_key(|window| window.is_active(cx) == Some(false));
-
+    let workspace_windows = workspace_windows_for_quit(cx);
     let mut prompt = None;
     if let (true, Some(window)) = (should_confirm, workspace_windows.first()) {
         prompt = window
@@ -13031,6 +13536,20 @@ pub async fn prepare_windows_to_quit(
     workspace_windows: &[WindowHandle<MultiWorkspace>],
     cx: &mut AsyncApp,
 ) -> bool {
+    // An OS confirmation may have been open while a project finished moving.
+    // Include the current owners before presenting the first save prompt.
+    let current = cx.update(workspace_windows_for_quit);
+    let workspace_windows = if current.is_empty() {
+        workspace_windows
+    } else {
+        current.as_slice()
+    };
+    // Stop other handoffs before awaiting even the first window's prompt.
+    for window in workspace_windows {
+        window
+            .update(cx, |multi, _, _| multi.cancel_project_move())
+            .log_err();
+    }
     // If the user cancels any save prompt, then keep the app open.
     let mut prepared_windows = Vec::new();
     let mut cancelled = false;
@@ -13068,7 +13587,9 @@ pub async fn prepare_windows_to_quit(
     // session_id/window_id are up-to-date in the database.
     flush_windows_serialization(workspace_windows, cx).await;
 
-    true
+    // Another window can be created while a different window is displaying
+    // its save dialog. It has not negotiated the loss of its unsaved edits.
+    cx.update(|cx| self::workspace_windows(cx).all(|window| workspace_windows.contains(&window)))
 }
 
 pub(crate) async fn prepare_window_to_close(
@@ -13078,15 +13599,20 @@ pub(crate) async fn prepare_window_to_close(
 ) -> Result<bool> {
     let active_and_workspaces = window
         .update(cx, |multi_workspace, window, _cx| {
+            if multi_workspace.preparing_window {
+                return None;
+            }
+            multi_workspace.cancel_project_move();
             if close_intent == CloseIntent::Quit {
                 window.activate_window();
             }
-            (
+            Some((
                 multi_workspace.workspace().clone(),
                 multi_workspace.workspaces().cloned().collect::<Vec<_>>(),
-            )
+            ))
         })
-        .log_err();
+        .log_err()
+        .flatten();
 
     let Some((originally_active, workspaces)) = active_and_workspaces else {
         return Ok(true);
@@ -13734,6 +14260,8 @@ fn load_legacy_panel_size(
 
 #[cfg(test)]
 mod tests {
+    mod focus_navigation;
+
     use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
     use super::*;
@@ -19712,7 +20240,10 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("idle-reopen").is_none());
         assert!(cx.debug_bounds("idle-search").is_some());
-        assert!(cx.debug_bounds("idle-commands").is_some());
+        assert!(cx.debug_bounds("idle-project").is_some());
+        assert!(cx.debug_bounds("idle-go-to-file").is_some());
+        assert!(cx.debug_bounds("idle-recent").is_some());
+        assert!(cx.debug_bounds("idle-find-action").is_some());
         assert!(cx.debug_bounds("idle-agent").is_some());
         cx.update(|_, cx| {
             SettingsStore::update_global(cx, |settings, cx| {
@@ -21384,12 +21915,12 @@ mod tests {
             });
             cx.run_until_parked();
             assert_eq!(cx.debug_bounds("workspace-status-bar").is_some(), !enabled);
-            workspace.read_with(cx, |workspace, cx| {
+            workspace.update_in(cx, |workspace, window, cx| {
                 assert_eq!(workspace.status_bar_visible(cx), !enabled);
                 let status_bar = workspace.status_bar().read(cx).focus_handle(cx);
                 assert_eq!(
                     workspace
-                        .focusable_parts(cx)
+                        .focusable_parts(window, cx)
                         .iter()
                         .any(|part| part.container == status_bar),
                     !enabled
@@ -22731,6 +23262,789 @@ mod tests {
         assert_eq!(cx.opened_url(), Some("nonexistent.txt".to_string()));
     }
 
+    fn split_dock_state() -> DockData {
+        let secondary = SecondTestPanel::persistent_name().to_owned();
+        DockData {
+            visible: true,
+            active_panel: Some(secondary.clone()),
+            zoom: false,
+            split: Some(crate::persistence::model::DockSplitData {
+                secondary_panels: vec![secondary.clone()],
+                primary: Some(TestPanel::persistent_name().to_owned()),
+                secondary: Some(secondary),
+                primary_open: true,
+                secondary_open: true,
+                active_secondary: true,
+                proportion: 0.4,
+            }),
+        }
+    }
+
+    #[gpui::test]
+    async fn split_dock_restores_both_panels_and_closes_only_the_requested_group(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (first, second) = workspace.update_in(cx, |workspace, window, cx| {
+            let first = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            let second = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(first.clone(), window, cx);
+            workspace.add_panel(second.clone(), window, cx);
+            workspace.bottom_dock().update(cx, |dock, cx| {
+                dock.restore_serialized_state(split_dock_state(), window, cx)
+            });
+            (first, second)
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(
+                first.read(cx).active,
+                "primary must remain active alongside the secondary group"
+            );
+            assert_eq!(
+                workspace.capture_dock_state(window, cx).bottom,
+                split_dock_state()
+            );
+            workspace.focus_panel::<TestPanel>(window, cx);
+            workspace.focus_panel::<SecondTestPanel>(window, cx);
+            assert_eq!(first.read(cx).activation_history, vec![true]);
+            workspace.close_panel::<TestPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let dock = workspace.bottom_dock().read(cx);
+            assert!(dock.is_open());
+            assert_eq!(
+                dock.visible_panel().map(|panel| panel.panel_id()),
+                Some(second.entity_id())
+            );
+            assert_eq!(first.read(cx).activation_history, vec![true, false]);
+            let state = workspace
+                .capture_dock_state(window, cx)
+                .bottom
+                .split
+                .expect("remember split");
+            assert!(!state.primary_open && state.secondary_open);
+            assert_eq!(state.proportion, 0.4);
+            workspace.toggle_all_docks(&ToggleAllDocks, window, cx);
+            workspace.toggle_all_docks(&ToggleAllDocks, window, cx);
+            assert!(!first.read(cx).active);
+            assert!(workspace.bottom_dock().read(cx).is_open());
+        });
+    }
+
+    #[gpui::test]
+    async fn split_dock_draws_and_resizes_two_real_regions_without_forgetting_user_intent(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(1120.), px(740.)));
+        let (first, second) = workspace.update_in(cx, |workspace, window, cx| {
+            let first = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            let second = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(first.clone(), window, cx);
+            workspace.add_panel(second.clone(), window, cx);
+            workspace.bottom_dock().update(cx, |dock, cx| {
+                dock.restore_serialized_state(split_dock_state(), window, cx)
+            });
+            (first, second)
+        });
+        cx.run_until_parked();
+        let both = |cx: &mut gpui::VisualTestContext| {
+            let left = cx.debug_bounds("dock-Bottom-primary").expect("left pane");
+            let right = cx
+                .debug_bounds("dock-Bottom-secondary")
+                .expect("right pane");
+            assert!((left.right() - right.left()).abs() <= px(2.));
+            assert_eq!(left.top(), right.top());
+            assert!(left.size.height > px(80.) && left.size.height == right.size.height);
+            cx.update(|window, cx| {
+                assert!(first.focus_handle(cx).is_rendered(window));
+                assert!(second.focus_handle(cx).is_rendered(window));
+            });
+            left.size.width / (left.size.width + right.size.width)
+        };
+        assert!((both(cx) - 0.4).abs() < 0.01);
+        let divider = cx
+            .debug_bounds("dock-Bottom-divider")
+            .expect("splitter")
+            .center();
+        cx.simulate_mouse_down(divider, MouseButton::Left, Modifiers::none());
+        for offset in [10., 65., 140.] {
+            cx.simulate_mouse_move(
+                divider + point(px(offset), px(0.)),
+                MouseButton::Left,
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_up(
+            divider + point(px(140.), px(0.)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        let resized = both(cx);
+        assert!(
+            resized > 0.50 && resized < 0.62,
+            "unexpected new proportion {resized}"
+        );
+        cx.simulate_resize(size(px(370.), px(620.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("dock-Bottom-divider").is_none());
+        cx.update(|window, cx| {
+            assert!(!first.focus_handle(cx).is_rendered(window));
+            assert!(second.focus_handle(cx).is_rendered(window));
+        });
+        cx.simulate_resize(size(px(1120.), px(740.)));
+        cx.run_until_parked();
+        assert!((both(cx) - resized).abs() < 0.01);
+        cx.simulate_resize(size(px(370.), px(620.)));
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<TestPanel>(window, cx)
+        });
+        cx.simulate_resize(size(px(1120.), px(740.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("dock-Bottom-divider").is_none());
+        cx.update(|window, cx| {
+            assert!(!first.focus_handle(cx).is_rendered(window));
+            assert!(second.focus_handle(cx).is_rendered(window));
+        });
+    }
+
+    #[gpui::test]
+    async fn split_dock_tool_button_menu_moves_swaps_and_merges_live_views(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(1180.), px(810.)));
+        let (first, second) = workspace.update_in(cx, |workspace, window, cx| {
+            let first = cx.new(|cx| {
+                let mut panel = TestPanel::new(DockPosition::Bottom, 100, cx);
+                panel.status = Some(Default::default());
+                panel
+            });
+            let second = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(first.clone(), window, cx);
+            workspace.add_panel(second.clone(), window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+            (first, second)
+        });
+        cx.run_until_parked();
+        let command = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            let button = cx
+                .debug_bounds("tool-button-SecondTestPanel")
+                .expect("tool button")
+                .center();
+            cx.simulate_mouse_down(button, MouseButton::Right, Modifiers::none());
+            cx.simulate_mouse_up(button, MouseButton::Right, Modifiers::none());
+            cx.run_until_parked();
+            let item = cx.debug_bounds(selector).expect("group command");
+            cx.simulate_click(item.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        command(cx, "MENU_ITEM-Move to Right Group");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let current = workspace.capture_dock_state(window, cx).bottom;
+            assert_eq!(
+                current.active_panel.as_deref(),
+                Some(SecondTestPanel::persistent_name())
+            );
+            let split = current.split.expect("grouped");
+            assert!(split.primary_open && split.secondary_open && split.active_secondary);
+            assert!(first.focus_handle(cx).is_rendered(window));
+            assert!(second.focus_handle(cx).is_rendered(window));
+        });
+        command(cx, "MENU_ITEM-Swap Tool Window Groups");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let split = workspace
+                .capture_dock_state(window, cx)
+                .bottom
+                .split
+                .expect("swapped");
+            assert_eq!(
+                split.primary.as_deref(),
+                Some(SecondTestPanel::persistent_name())
+            );
+            assert_eq!(
+                split.secondary.as_deref(),
+                Some(TestPanel::persistent_name())
+            );
+            assert!(split.primary_open && split.secondary_open);
+        });
+        let peer = cx
+            .debug_bounds("tool-button-TestPanel")
+            .expect("first tool")
+            .center();
+        cx.simulate_click(peer, Modifiers::none());
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let state = workspace.capture_dock_state(window, cx).bottom;
+            assert!(state.visible);
+            assert!(!state.split.expect("retained assignment").secondary_open);
+            assert!(!first.read(cx).active);
+            assert!(second.focus_handle(cx).is_rendered(window));
+            workspace.open_panel::<TestPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        command(cx, "MENU_ITEM-Merge Tool Window Groups");
+        workspace.update_in(cx, |workspace, window, cx| {
+            let state = workspace.capture_dock_state(window, cx).bottom;
+            assert!(state.visible && state.split.is_none());
+            assert!(!first.focus_handle(cx).is_rendered(window));
+            assert!(second.focus_handle(cx).is_rendered(window));
+        });
+    }
+
+    async fn two_group_workspace(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Workspace>,
+        Entity<TestPanel>,
+        Entity<SecondTestPanel>,
+        &mut gpui::VisualTestContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(1080.), px(720.)));
+        let (first, second) = workspace.update_in(cx, |workspace, window, cx| {
+            let first = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            let second = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(first.clone(), window, cx);
+            workspace.add_panel(second.clone(), window, cx);
+            workspace.bottom_dock().update(cx, |dock, cx| {
+                dock.restore_serialized_state(split_dock_state(), window, cx)
+            });
+            (first, second)
+        });
+        cx.run_until_parked();
+        (workspace, first, second, cx)
+    }
+
+    #[gpui::test]
+    async fn split_dock_directional_focus_targets_the_mounted_peer(cx: &mut TestAppContext) {
+        let (workspace, first, second, cx) = two_group_workspace(cx).await;
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_panel::<TestPanel>(window, cx)
+        });
+        cx.run_until_parked();
+        for (direction, expected) in [
+            (SplitDirection::Right, second.entity_id()),
+            (SplitDirection::Left, first.entity_id()),
+        ] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.activate_pane_in_direction(direction, window, cx)
+            });
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                let focused = window.focused(cx).expect("visible focus target");
+                assert_eq!(workspace.focus_owner(&focused, window, cx), Some(expected));
+                assert_eq!(
+                    workspace
+                        .bottom_dock()
+                        .read(cx)
+                        .active_panel()
+                        .map(|panel| panel.panel_id()),
+                    Some(expected)
+                );
+            });
+        }
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_pane_in_direction(SplitDirection::Right, window, cx);
+            workspace.close_panel::<SecondTestPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(first.focus_handle(cx).contains_focused(window, cx)));
+    }
+
+    #[gpui::test]
+    async fn split_dock_zoom_is_owned_by_one_group_and_recovers_both(cx: &mut TestAppContext) {
+        let (workspace, first, second, cx) = two_group_workspace(cx).await;
+        first.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            let state = workspace.capture_dock_state(window, cx).bottom;
+            assert!(state.zoom);
+            assert!(!state.split.expect("remember split").active_secondary);
+            assert!(first.focus_handle(cx).is_rendered(window));
+            assert!(!second.focus_handle(cx).is_rendered(window));
+            workspace.focus_center_pane(window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.zoomed_item().is_none());
+            assert!(
+                workspace.bottom_dock().read(cx).is_visible(),
+                "centering hid both groups"
+            );
+            assert!(!first.read(cx).zoomed);
+            assert!(first.focus_handle(cx).is_rendered(window));
+            assert!(second.focus_handle(cx).is_rendered(window));
+        });
+        second.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_panel::<TestPanel>(window, cx)
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!second.read(cx).zoomed);
+            assert!(first.focus_handle(cx).contains_focused(window, cx));
+            assert!(workspace.zoomed_item().is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn split_dock_late_missing_group_cannot_open_after_restore_finished(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let first = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(first.clone(), window, cx);
+            let mut state = split_dock_state();
+            state.zoom = true;
+            workspace.bottom_dock().update(cx, |dock, cx| {
+                dock.restore_serialized_state(state, window, cx)
+            });
+            workspace.finish_dock_restoration(cx);
+            let late = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(late.clone(), window, cx);
+            assert!(!late.read(cx).zoomed);
+            assert_eq!(
+                workspace
+                    .bottom_dock()
+                    .read(cx)
+                    .visible_panel()
+                    .map(|panel| panel.panel_id()),
+                Some(first.entity_id())
+            );
+            assert!(!workspace.capture_dock_state(window, cx).bottom.zoom);
+        });
+    }
+
+    #[gpui::test]
+    async fn split_dock_vertical_regions_preserve_the_editor_and_the_requested_size(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::dock::test::TestAgentPanel;
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(1250.), px(890.)));
+        let (top, bottom) = workspace.update_in(cx, |workspace, window, cx| {
+            let top = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            let bottom = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+            workspace.add_panel(top.clone(), window, cx);
+            workspace.add_panel(bottom.clone(), window, cx);
+            let mut state = split_dock_state();
+            let name = TestAgentPanel::persistent_name().to_owned();
+            state.active_panel = Some(name.clone());
+            let groups = state.split.as_mut().expect("two groups");
+            groups.secondary_panels = vec![name.clone()];
+            groups.secondary = Some(name);
+            workspace.right_dock().update(cx, |dock, cx| {
+                dock.restore_serialized_state(state, window, cx)
+            });
+            workspace.resize_right_dock(px(495.), window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+            (top, bottom)
+        });
+        cx.run_until_parked();
+        let upper = cx.debug_bounds("dock-Right-primary").expect("top region");
+        let lower = cx
+            .debug_bounds("dock-Right-secondary")
+            .expect("bottom region");
+        assert!(upper.size.width >= px(490.));
+        assert!((upper.bottom() - lower.top()).abs() <= px(2.));
+        assert_eq!(upper.left(), lower.left());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_pane_in_direction(SplitDirection::Down, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(bottom.focus_handle(cx).contains_focused(window, cx)));
+        cx.simulate_resize(size(px(435.), px(275.)));
+        cx.run_until_parked();
+        let editor = cx.debug_bounds("editor-region").expect("editor");
+        assert!(
+            editor.size.width >= px(208.),
+            "no usable editor width: {editor:?}"
+        );
+        assert!(cx.debug_bounds("dock-Right-divider").is_none());
+        cx.update(|window, cx| {
+            assert!(bottom.focus_handle(cx).is_rendered(window));
+            assert!(!top.focus_handle(cx).is_rendered(window));
+        });
+        cx.simulate_resize(size(px(1250.), px(890.)));
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_panel::<TestPanel>(window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("dock-Right-primary")
+                .expect("reopened")
+                .size
+                .width,
+            upper.size.width
+        );
+    }
+
+    #[gpui::test]
+    async fn split_dock_keyboard_resizing_and_zoom_survive_a_window_move(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/group", serde_json::json!({})).await;
+        let project = Project::test(fs, ["/group".as_ref()], cx).await;
+        let key = project.read_with(cx, |project, cx| project.project_group_key(cx));
+        let _observer = cx.update(|cx| {
+            cx.observe_new(|workspace: &mut Workspace, window, cx| {
+                let window = window.expect("window");
+                let first = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+                let second = cx.new(|cx| SecondTestPanel {
+                    focus_handle: cx.focus_handle(),
+                    zoomed: false,
+                });
+                workspace.add_panel(first, window, cx);
+                workspace.add_panel(second, window, cx);
+                workspace.finish_dock_restoration(cx);
+            })
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let old = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let owner = cx.update(|window, _| window.window_handle().window_id());
+        old.update_in(cx, |workspace, window, cx| {
+            workspace.bottom_dock().update(cx, |dock, cx| {
+                dock.restore_serialized_state(split_dock_state(), window, cx)
+            });
+            workspace.set_panel_size_state::<SecondTestPanel>(
+                crate::dock::PanelSizeState {
+                    size: Some(px(248.)),
+                    flex: None,
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let divider = cx.debug_bounds("dock-Bottom-divider").expect("divider");
+        cx.simulate_click(divider.center(), Modifiers::none());
+        cx.simulate_keystrokes("right right right");
+        cx.run_until_parked();
+        let original = old.update_in(cx, |workspace, window, cx| {
+            let state = workspace.capture_dock_state(window, cx).bottom;
+            let ratio = state.split.as_ref().expect("split").proportion;
+            assert!((ratio - 0.55).abs() < 0.001, "keyboard ratio {ratio}");
+            let secondary = workspace.panel::<SecondTestPanel>(cx).expect("right group");
+            secondary.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+            state
+        });
+        cx.run_until_parked();
+        multi
+            .update_in(cx, |multi, window, cx| {
+                multi.open_project_group_in_new_window(&key, window, cx)
+            })
+            .await
+            .expect("group transfer");
+        cx.run_until_parked();
+        let target = cx
+            .windows()
+            .into_iter()
+            .find(|window| window.window_id() != owner)
+            .and_then(|window| window.downcast::<MultiWorkspace>())
+            .expect("new owner");
+        target
+            .update(cx, |multi, window, cx| {
+                let workspace = multi.workspace().read(cx);
+                let state = workspace.capture_dock_state(window, cx).bottom;
+                assert_eq!(state.split, original.split);
+                assert!(state.zoom);
+                assert_eq!(state.active_panel, original.active_panel);
+                assert_eq!(
+                    workspace
+                        .panel_size_state::<SecondTestPanel>(cx)
+                        .and_then(|size| size.size),
+                    Some(px(248.))
+                );
+            })
+            .expect("read destination");
+    }
+
+    #[gpui::test]
+    async fn split_dock_click_tracks_the_actual_child_before_window_activation(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, first, second, cx) = two_group_workspace(cx).await;
+        cx.deactivate_window();
+        cx.run_until_parked();
+        for (selector, id, secondary) in [
+            ("dock-Bottom-primary", first.entity_id(), false),
+            ("dock-Bottom-secondary", second.entity_id(), true),
+        ] {
+            let region = cx.debug_bounds(selector).expect("panel").center();
+            cx.simulate_click(region, Modifiers::none());
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                let focus = window.focused(cx).expect("element accepted focus");
+                assert_eq!(
+                    workspace.focus_owner(&focus, window, cx),
+                    Some(id),
+                    "content did not take focus"
+                );
+                let state = workspace.capture_dock_state(window, cx).bottom;
+                assert_eq!(state.split.expect("two groups").active_secondary, secondary);
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn split_dock_explicit_focus_cancels_pending_zoom_and_keeps_the_close_target(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let first = workspace.update_in(cx, |workspace, window, cx| {
+            let mut saved = split_dock_state();
+            saved.zoom = true;
+            workspace.bottom_dock().update(cx, |dock, cx| {
+                dock.restore_serialized_state(saved, window, cx)
+            });
+            let first = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(first.clone(), window, cx);
+            workspace.focus_panel::<TestPanel>(window, cx);
+            first
+        });
+        cx.run_until_parked();
+        let second = workspace.update_in(cx, |workspace, window, cx| {
+            let second = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(second.clone(), window, cx);
+            workspace.finish_dock_restoration(cx);
+            second
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(first.focus_handle(cx).contains_focused(window, cx));
+            assert!(!second.read(cx).zoomed);
+            let dock = workspace.bottom_dock().read(cx);
+            assert_eq!(
+                dock.active_panel().map(|panel| panel.panel_id()),
+                Some(first.entity_id())
+            );
+            assert!(workspace.close_active_dock(window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!first.read(cx).active);
+            assert!(second.focus_handle(cx).contains_focused(window, cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn split_dock_restore_never_activates_covered_tools(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let (first, second) = workspace.update_in(cx, |workspace, window, cx| {
+            let first = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            let second = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(first.clone(), window, cx);
+            workspace.add_panel(second.clone(), window, cx);
+            let mut saved = split_dock_state();
+            saved.zoom = true;
+            workspace.bottom_dock().update(cx, |dock, cx| {
+                dock.restore_serialized_state(saved, window, cx)
+            });
+            (first, second)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(second.focus_handle(cx).is_rendered(window));
+            assert!(!first.focus_handle(cx).is_rendered(window));
+            assert!(
+                first.read(cx).activation_history.is_empty(),
+                "hidden tool was started"
+            );
+        });
+        second.update(cx, |_, cx| cx.emit(PanelEvent::ZoomOut));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(first.focus_handle(cx).is_rendered(window));
+            assert_eq!(first.read(cx).activation_history, vec![true]);
+        });
+    }
+
+    #[gpui::test]
+    async fn split_dock_escape_leaves_the_divider_even_with_default_workspace_bindings(
+        cx: &mut TestAppContext,
+    ) {
+        let (_workspace, _, second, cx) = two_group_workspace(cx).await;
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new("escape", Unfollow, Some("Workspace"))])
+        });
+        let divider = cx
+            .debug_bounds("dock-Bottom-divider")
+            .expect("divider")
+            .center();
+        cx.simulate_click(divider, Modifiers::none());
+        cx.simulate_keystrokes("left right escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(second.focus_handle(cx).contains_focused(window, cx)));
+    }
+
+    #[gpui::test]
+    async fn split_dock_button_reveals_the_group_under_another_zoomed_dock(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, first, second, cx) = two_group_workspace(cx).await;
+        let side = workspace.update_in(cx, |workspace, window, cx| {
+            let side = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(side.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            side
+        });
+        side.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+        let target = cx
+            .debug_bounds("tool-button-SecondTestPanel")
+            .expect("button")
+            .center();
+        cx.simulate_click(target, Modifiers::none());
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.zoomed_item().is_none());
+            let groups = workspace
+                .capture_dock_state(window, cx)
+                .bottom
+                .split
+                .expect("paired");
+            assert!(groups.primary_open && groups.secondary_open);
+            assert!(second.focus_handle(cx).contains_focused(window, cx));
+            assert!(first.focus_handle(cx).is_rendered(window));
+        });
+    }
+
+    #[gpui::test]
+    async fn split_dock_replaying_a_narrow_layout_keeps_hidden_tools_inactive(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(378.), px(610.)));
+        let first = workspace.update_in(cx, |workspace, window, cx| {
+            let first = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            let second = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(first.clone(), window, cx);
+            workspace.add_panel(second, window, cx);
+            workspace.finish_dock_restoration(cx);
+            workspace.restore_dock_state(DockPosition::Bottom, split_dock_state(), window, cx);
+            first
+        });
+        cx.run_until_parked();
+        for _ in 0..2 {
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(
+                    first.read(cx).activation_history.is_empty(),
+                    "hidden group received activation before restore"
+                );
+                assert!(!first.focus_handle(cx).is_rendered(window));
+                let saved = workspace.dock_state(DockPosition::Bottom, cx);
+                workspace.restore_dock_state(DockPosition::Bottom, saved, window, cx);
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("dock-Bottom-divider").is_none());
+            assert!(first.read_with(&*cx, |panel, _| panel.activation_history.is_empty()));
+        }
+        cx.simulate_resize(size(px(1080.), px(740.)));
+        cx.run_until_parked();
+        first.read_with(&*cx, |panel, _| {
+            assert_eq!(panel.activation_history, vec![true])
+        });
+    }
+
+    #[gpui::test]
+    async fn split_dock_manual_close_wins_over_late_registration(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let first = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.bottom_dock().update(cx, |dock, cx| {
+                dock.restore_serialized_state(split_dock_state(), window, cx)
+            });
+            let first = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+            workspace.add_panel(first.clone(), window, cx);
+            first
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(
+                first.read(cx).active,
+                "a late secondary must not block the primary"
+            );
+            workspace.close_panel::<TestPanel>(window, cx);
+            let second = cx.new(|cx| SecondTestPanel {
+                focus_handle: cx.focus_handle(),
+                zoomed: false,
+            });
+            workspace.add_panel(second.clone(), window, cx);
+            workspace.finish_dock_restoration(cx);
+            let dock = workspace.bottom_dock().read(cx);
+            assert!(!first.read(cx).active, "closed panel came back");
+            assert_eq!(
+                dock.visible_panel().map(|panel| panel.panel_id()),
+                Some(second.entity_id())
+            );
+        });
+    }
+
     #[gpui::test]
     async fn test_serialized_dock_state_not_replayed_over_manual_panel_changes(
         cx: &mut gpui::TestAppContext,
@@ -22745,6 +24059,7 @@ mod tests {
             workspace.bottom_dock().update(cx, |dock, cx| {
                 dock.restore_serialized_state(
                     DockData {
+                        split: None,
                         visible: true,
                         active_panel: Some(SecondTestPanel::persistent_name().to_string()),
                         zoom: false,
@@ -22817,6 +24132,7 @@ mod tests {
             workspace.bottom_dock().update(cx, |dock, cx| {
                 dock.restore_serialized_state(
                     DockData {
+                        split: None,
                         visible: true,
                         active_panel: Some(SecondTestPanel::persistent_name().to_string()),
                         zoom: false,
@@ -22863,6 +24179,7 @@ mod tests {
             workspace.bottom_dock().update(cx, |dock, cx| {
                 dock.restore_serialized_state(
                     DockData {
+                        split: None,
                         visible: true,
                         active_panel: Some(SecondTestPanel::persistent_name().to_string()),
                         zoom: false,
@@ -22915,6 +24232,7 @@ mod tests {
             workspace.bottom_dock().update(cx, |dock, cx| {
                 dock.restore_serialized_state(
                     DockData {
+                        split: None,
                         visible: true,
                         active_panel: Some(SecondTestPanel::persistent_name().to_string()),
                         zoom: false,
@@ -22968,6 +24286,7 @@ mod tests {
             workspace.bottom_dock().update(cx, |dock, cx| {
                 dock.restore_serialized_state(
                     DockData {
+                        split: None,
                         visible: true,
                         active_panel: Some(SecondTestPanel::persistent_name().to_string()),
                         zoom: true,

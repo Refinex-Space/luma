@@ -1,3 +1,6 @@
+mod symbols;
+pub(crate) use symbols::{SymbolMatch, search_symbols};
+
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::ops::Range;
@@ -17,11 +20,10 @@ use gpui::{
 };
 use language::{Buffer, CodeLabel, CodeLabelBuilder, HighlightId};
 use lsp::CompletionContext;
-use ordered_float::OrderedFloat;
-use project::lsp_store::{CompletionDocumentation, SymbolLocation};
+use project::lsp_store::CompletionDocumentation;
 use project::{
     Completion, CompletionDisplayOptions, CompletionGroup, CompletionResponse, DiagnosticSummary,
-    PathMatchCandidateSet, Project, ProjectPath, Symbol, WorktreeId,
+    PathMatchCandidateSet, Project, ProjectPath, WorktreeId,
 };
 
 use rope::Point;
@@ -764,40 +766,41 @@ impl PromptCompletionProvider {
     }
 
     fn completion_for_symbol(
-        symbol: Symbol,
+        symbol: SymbolMatch,
+        original: &str,
         source_range: Range<Anchor>,
         message_editor: WeakEntity<MessageEditor>,
         project: &Entity<Project>,
         label_max_chars: usize,
         cx: &mut App,
     ) -> Option<Completion> {
-        let SymbolLocation::InProject(project_path) = &symbol.path else {
-            return None;
-        };
-        let tree = project
-            .read(cx)
-            .worktree_for_id(project_path.worktree_id, cx)?;
-        if !crate::message_editor::context::permitted_entry(tree.read(cx), &project_path.path) {
+        if !symbol.is_current_source(project.read(cx), cx) {
             return None;
         }
+        let project_path = symbol.path();
         let abs_path = project.read(cx).absolute_path(project_path, cx)?;
         let file_name = project_path.path.file_name()?.to_string();
 
-        let label = build_code_label_for_path(
-            &symbol.name,
+        let position = symbol.position();
+        let mut label = build_code_label_for_path(
+            symbol.name(),
             Some(&file_name),
-            Some(symbol.range.start.0.row + 1),
+            Some(position.row.saturating_add(1)),
             label_max_chars,
             cx,
         );
+        if symbol.show_column {
+            label
+                .text
+                .push_str(&format!(":{}", position.column.saturating_add(1)));
+        }
 
         let uri = MentionUri::Symbol {
             abs_path,
-            name: symbol.name.clone(),
-            line_range: symbol.range.start.0.row..=symbol.range.end.0.row,
+            name: symbol.name().to_owned(),
+            line_range: symbol.line_range(),
         };
         let new_text = format!("{} ", uri.as_link());
-        let new_text_len = new_text.len();
         let icon_path = uri.icon_path(cx);
         Some(Completion {
             replace_range: source_range.clone(),
@@ -810,12 +813,13 @@ impl PromptCompletionProvider {
             match_start: None,
             snippet_deduplication_key: None,
             insert_text_mode: None,
-            confirm: Some(MessageEditor::confirm_completion_callback(
+            confirm: Some(MessageEditor::confirm_symbol_callback(
                 message_editor,
-                symbol.name.into(),
                 source_range.start,
-                new_text_len - 1,
+                original.to_owned(),
                 uri,
+                symbol,
+                cx,
             )),
             group: None,
         })
@@ -1520,6 +1524,18 @@ impl CompletionProvider for PromptCompletionProvider {
             ..snapshot.anchor_after(state.source_range().end);
 
         let message_editor = self.message_editor.clone();
+        let original = matches!(
+            &state,
+            PromptCompletion::Mention(MentionCompletion {
+                mode: Some(PromptContextType::Symbol),
+                ..
+            })
+        )
+        .then(|| {
+            buffer
+                .text_for_range(state.source_range())
+                .collect::<String>()
+        });
         match state {
             PromptCompletion::SlashCommand(SlashCommandCompletion {
                 command, argument, ..
@@ -1625,6 +1641,9 @@ impl CompletionProvider for PromptCompletionProvider {
                     }
 
                     let completions = cx.update(|cx| {
+                        // Local settings cannot change during this synchronous update.
+                        // Resolve them once for the whole menu, only for symbol rows.
+                        let mut scope = None;
                         matches
                             .into_iter()
                             .filter_map(|mat| {
@@ -1679,9 +1698,21 @@ impl CompletionProvider for PromptCompletionProvider {
                                             cx,
                                         )
                                     }
-                                    Match::Symbol(SymbolMatch { symbol, .. }) => {
+                                    Match::Symbol(symbol) => {
+                                        let allowed = scope
+                                            .get_or_insert_with(|| {
+                                                crate::message_editor::context::symbol_scope(
+                                                    project.read(cx),
+                                                    cx,
+                                                )
+                                            })
+                                            .as_ref()?;
+                                        if !allowed(symbol.path()) {
+                                            return None;
+                                        }
                                         Self::completion_for_symbol(
                                             symbol,
+                                            original.as_deref()?,
                                             source_range.clone(),
                                             message_editor.clone(),
                                             &project,
@@ -2175,88 +2206,6 @@ pub(crate) fn search_files(
     }
 }
 
-pub(crate) fn search_symbols(
-    query: String,
-    cancellation_flag: Arc<AtomicBool>,
-    workspace: &Entity<Workspace>,
-    cx: &mut App,
-) -> Task<Vec<SymbolMatch>> {
-    let symbols_task = workspace.update(cx, |workspace, cx| {
-        workspace
-            .project()
-            .update(cx, |project, cx| project.symbols(&query, cx))
-    });
-    let project = workspace.read(cx).project().clone();
-    cx.spawn(async move |cx| {
-        let Some(symbols) = symbols_task.await.log_err() else {
-            return Vec::new();
-        };
-        let (visible_match_candidates, external_match_candidates): (Vec<_>, Vec<_>) = project
-            .update(cx, |project, cx| {
-                symbols
-                    .iter()
-                    .enumerate()
-                    .map(|(id, symbol)| StringMatchCandidate::new(id, symbol.label.filter_text()))
-                    .partition(|candidate| match &symbols[candidate.id].path {
-                        SymbolLocation::InProject(project_path) => project
-                            .entry_for_path(project_path, cx)
-                            .is_some_and(|e| !e.is_ignored),
-                        SymbolLocation::OutsideProject { .. }
-                        | SymbolLocation::JavaClass { .. } => false,
-                    })
-            });
-        // Try to support rust-analyzer's path based symbols feature which
-        // allows to search by rust path syntax, in that case we only want to
-        // filter names by the last segment
-        // Ideally this was a first class LSP feature (rich queries)
-        let query = query
-            .rsplit_once("::")
-            .map_or(&*query, |(_, suffix)| suffix)
-            .to_owned();
-        // Note if you make changes to this filtering below, also change `project_symbols::ProjectSymbolsDelegate::filter`
-        const MAX_MATCHES: usize = 100;
-        let mut visible_matches = cx.foreground_executor().block_on(fuzzy::match_strings(
-            &visible_match_candidates,
-            &query,
-            false,
-            true,
-            MAX_MATCHES,
-            &cancellation_flag,
-            cx.background_executor().clone(),
-        ));
-        let mut external_matches = cx.foreground_executor().block_on(fuzzy::match_strings(
-            &external_match_candidates,
-            &query,
-            false,
-            true,
-            MAX_MATCHES - visible_matches.len().min(MAX_MATCHES),
-            &cancellation_flag,
-            cx.background_executor().clone(),
-        ));
-        let sort_key_for_match = |mat: &StringMatch| {
-            let symbol = &symbols[mat.candidate_id];
-            (Reverse(OrderedFloat(mat.score)), symbol.label.filter_text())
-        };
-
-        visible_matches.sort_unstable_by_key(sort_key_for_match);
-        external_matches.sort_unstable_by_key(sort_key_for_match);
-        let mut matches = visible_matches;
-        matches.append(&mut external_matches);
-
-        matches
-            .into_iter()
-            .map(|mut mat| {
-                let symbol = symbols[mat.candidate_id].clone();
-                let filter_start = symbol.label.filter_range.start;
-                for position in &mut mat.positions {
-                    *position += filter_start;
-                }
-                SymbolMatch { symbol }
-            })
-            .collect()
-    })
-}
-
 fn collect_session_matches(project: &Entity<project::Project>, cx: &mut App) -> Vec<SessionMatch> {
     let (Ok(folder), Some(index), Some(history)) = (
         crate::message_editor::context::trusted_folder(project, cx),
@@ -2372,10 +2321,6 @@ pub(crate) fn search_skills(
             .map(|mat| skills[mat.candidate_id].clone())
             .collect()
     })
-}
-
-pub struct SymbolMatch {
-    pub symbol: Symbol,
 }
 
 pub struct FileMatch {
@@ -3003,6 +2948,808 @@ mod tests {
         let results = task.await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].session_id, alpha.session_id);
+    }
+
+    async fn agent_symbol_workspace(
+        cx: &mut TestAppContext,
+        files: serde_json::Value,
+    ) -> (
+        Entity<Project>,
+        Entity<Workspace>,
+        Entity<project::symbol_index::SymbolIndex>,
+        &mut gpui::VisualTestContext,
+    ) {
+        use project::symbol_index::SymbolIndex;
+        use util::path;
+        use workspace::{AppState, MultiWorkspace};
+        let state = cx.update(|cx| {
+            let state = AppState::test(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            state
+        });
+        let fs = state.fs.as_fake();
+        fs.insert_tree(path!("/root"), files).await;
+        let project = Project::test(state.fs.clone(), [path!("/root").as_ref()], cx).await;
+        crate::message_editor::context::trust_for_test(&project, cx);
+        project.read_with(cx, |project, _| {
+            project.languages().add(language::rust_lang())
+        });
+        let index = cx.update(|cx| SymbolIndex::shared(project.clone(), cx));
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        settle_symbol_query(cx);
+        (project, workspace, index, cx)
+    }
+
+    fn settle_symbol_query(cx: &mut gpui::VisualTestContext) {
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn agent_symbols_share_unopened_declarations_and_mask_dirty_files(
+        cx: &mut TestAppContext,
+    ) {
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+        use util::{path, rel_path::rel_path};
+
+        let (project, workspace, index, cx) = agent_symbol_workspace(
+            cx,
+            json!({
+                ".git":{},
+                ".gitignore":"ignored.rs",
+                "src":{"queue.rs":"pub struct DeliveryQueue;\n"},
+                "ignored.rs":"pub struct IgnoredQueue;\n",
+                ".hidden":{"queue.rs":"pub struct HiddenQueue;\n"}
+            }),
+        )
+        .await;
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        let initial = index.read_with(cx, |index, _| index.roots());
+        let root = initial.first().expect("root");
+        assert_eq!(root.state, project::symbol_index::RootIndexState::Ready);
+        let read = Arc::new(AtomicBool::new(false));
+        fs.before_load_bytes(
+            path!("/root/src/queue.rs"),
+            Box::pin({
+                let read = read.clone();
+                async move {
+                    read.store(true, Ordering::Release);
+                }
+            }),
+        );
+        let query = |name: &str, cancelled: bool, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                search_symbols(
+                    name.to_owned(),
+                    Arc::new(AtomicBool::new(cancelled)),
+                    &workspace,
+                    cx,
+                )
+            })
+        };
+        let matches = query("Queue", false, cx).await;
+        assert_eq!(matches.len(), 1, "only the shareable offline declaration");
+        assert_eq!(matches.first().expect("queue").name(), "DeliveryQueue");
+        settle_symbol_query(cx);
+        assert!(!read.load(Ordering::Acquire), "agent started another scan");
+        assert!(project.read_with(cx, |project, cx| project.opened_buffers(cx).is_empty()));
+        assert_eq!(index.read_with(cx, |index, _| index.roots()), initial);
+        let path = ProjectPath {
+            worktree_id: root.worktree_id,
+            path: rel_path("src/queue.rs").into(),
+        };
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await
+            .expect("open");
+        settle_symbol_query(cx);
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..buffer.len(), "pub struct DraftQueue;\n")], None, cx);
+        });
+        settle_symbol_query(cx);
+        assert!(query("DeliveryQueue", false, cx).await.is_empty());
+        assert!(query("DraftQueue", true, cx).await.is_empty());
+        let renamed = query("DraftQueue", false, cx).await;
+        assert_eq!(renamed.first().expect("renamed").name(), "DraftQueue");
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..buffer.len(), "")], None, cx);
+        });
+        settle_symbol_query(cx);
+        assert!(
+            query("Queue", false, cx).await.is_empty(),
+            "empty live document revived the on-disk declaration"
+        );
+    }
+
+    #[gpui::test]
+    async fn agent_symbols_distinguish_adjacent_overloads_and_reject_stale_text(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace, _index, cx) = agent_symbol_workspace(
+            cx,
+            serde_json::json!({
+                "Queue.java":"class Queue { void push(int count) { } void push(String name) { } }"
+            }),
+        )
+        .await;
+        let matches = cx
+            .update(|_, cx| {
+                search_symbols("Queue::push".into(), Default::default(), &workspace, cx)
+            })
+            .await;
+        assert_eq!(matches.len(), 2, "two declarations on one line");
+        assert!(matches.iter().all(|found| found.show_column));
+        let first = matches.first().expect("first");
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer(first.path().clone(), cx)
+            })
+            .await
+            .expect("queue");
+        settle_symbol_query(cx);
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let mut bodies = matches
+            .iter()
+            .map(|found| {
+                let range = found.excerpt_range(&snapshot).expect("exact declaration");
+                snapshot.text_for_range(range).collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        bodies.sort();
+        assert_eq!(
+            bodies,
+            ["void push(String name) { }", "void push(int count) { }"]
+        );
+        let positions = matches
+            .iter()
+            .map(SymbolMatch::position)
+            .collect::<Vec<_>>();
+        assert!(positions.is_sorted());
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(buffer.len()..buffer.len(), " ")], None, cx)
+        });
+        settle_symbol_query(cx);
+        let open = cx
+            .update(|_, cx| {
+                search_symbols("Queue::push".into(), Default::default(), &workspace, cx)
+            })
+            .await;
+        assert_eq!(
+            open.iter().map(SymbolMatch::position).collect::<Vec<_>>(),
+            positions,
+            "opening the file must not reorder overloads"
+        );
+        buffer.update(cx, |buffer, cx| {
+            buffer.set_text("class Queue { void push(String name) { } }", cx)
+        });
+        settle_symbol_query(cx);
+        project.read_with(cx, |project, cx| {
+            assert!(matches.iter().all(|found| !found.is_current(project, cx)))
+        });
+        let live = cx
+            .update(|_, cx| {
+                search_symbols("Queue::push".into(), Default::default(), &workspace, cx)
+            })
+            .await;
+        assert_eq!(live.len(), 1);
+        let found = live.first().expect("surviving method");
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let range = found.excerpt_range(&snapshot).expect("live method");
+        assert_eq!(
+            snapshot.text_for_range(range).collect::<String>(),
+            "void push(String name) { }"
+        );
+    }
+
+    #[gpui::test]
+    async fn agent_symbols_limit_only_extractable_items_while_navigation_keeps_headers(
+        cx: &mut TestAppContext,
+    ) {
+        use project::symbol_index::SymbolQuery;
+        use util::path;
+
+        let mut files = serde_json::Map::new();
+        for ordinal in 0..125 {
+            files.insert(format!("a{ordinal:03}.java"), "class Needle {".into());
+        }
+        files.insert("z.java".into(), "class Needle {}".into());
+        let (project, workspace, index, cx) = agent_symbol_workspace(cx, files.into()).await;
+        let query = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| search_symbols("Needle".into(), Default::default(), &workspace, cx))
+        };
+        let headers = index.read_with(cx, |index, _| {
+            index.snapshot().search(
+                SymbolQuery {
+                    text: "Needle",
+                    types: true,
+                    members: false,
+                    include_ignored: false,
+                    limit: 200,
+                    excluded: &Default::default(),
+                },
+                &AtomicBool::new(false),
+            )
+        });
+        assert_eq!(headers.len(), 126);
+        let matches = query(cx).await;
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches.first().expect("complete").path().path.as_unix_str(),
+            "z.java"
+        );
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/a000.java"), cx)
+            })
+            .await
+            .expect("open partial item");
+        buffer.update(cx, |buffer, cx| buffer.set_text("class Needle {\n", cx));
+        settle_symbol_query(cx);
+        assert_eq!(query(cx).await.len(), 1);
+        buffer.update(cx, |buffer, cx| buffer.set_text("class Needle {\n}", cx));
+        settle_symbol_query(cx);
+        let matches = query(cx).await;
+        assert_eq!(matches.len(), 2);
+        let restored = matches.first().expect("completed in editor");
+        assert_eq!(restored.path().path.as_unix_str(), "a000.java");
+        assert_eq!(restored.line_range(), 0..=1);
+    }
+
+    #[gpui::test]
+    async fn agent_symbols_check_approval_and_nested_ai_before_limiting(cx: &mut TestAppContext) {
+        use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
+        use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
+        use util::{path, rel_path::rel_path};
+        let hidden = (0..140)
+            .map(|number| format!("mod scope{number} {{ pub struct MatchPoint; }}\n"))
+            .collect::<String>();
+        let (project, workspace, index, cx) = agent_symbol_workspace(
+            cx,
+            serde_json::json!({
+                "aaa":{"blocked.rs":hidden},
+                "public.rs":"pub struct MatchPoint;"
+            }),
+        )
+        .await;
+        let root = index.read_with(cx, |index, _| {
+            index.roots().first().expect("root").worktree_id
+        });
+        let query = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                search_symbols("MatchPoint".into(), Default::default(), &workspace, cx)
+            })
+        };
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|settings, cx| {
+                settings
+                    .set_local_settings(
+                        root,
+                        LocalSettingsPath::InWorktree(rel_path("aaa").into()),
+                        LocalSettingsKind::Settings,
+                        Some(r#"{"disable_ai":true}"#),
+                        cx,
+                    )
+                    .expect("nested opt out");
+            })
+        });
+        settle_symbol_query(cx);
+        assert!(cx.read(|cx| project::DisableAiSettings::get_global(cx).disable_ai));
+        assert!(
+            query(cx).await.is_empty(),
+            "a project-wide opt-out blocks all candidates"
+        );
+        // Local opt-outs are ORed into the global switch. Test the nested
+        // filter independently, with the project-level policy still present.
+        cx.update(|_, cx| {
+            project::DisableAiSettings::override_global(
+                project::DisableAiSettings { disable_ai: false },
+                cx,
+            )
+        });
+        let matches = query(cx).await;
+        assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches.first().expect("visible").path().path.as_unix_str(),
+            "public.rs"
+        );
+        let (trust, store) = project.read_with(cx, |project, cx| {
+            (
+                TrustedWorktrees::try_get_global(cx).expect("trust"),
+                project.worktree_store(),
+            )
+        });
+        let change = |cx: &mut gpui::VisualTestContext, approve: bool| {
+            trust.update(cx, |trust, cx| {
+                let paths = [PathTrust::Worktree(root)].into_iter().collect();
+                if approve {
+                    trust.trust(&store, paths, cx);
+                } else {
+                    trust.restrict(store.downgrade(), paths, cx);
+                }
+            })
+        };
+        change(cx, false);
+        settle_symbol_query(cx);
+        assert!(query(cx).await.is_empty());
+        change(cx, true);
+        settle_symbol_query(cx);
+        project.read_with(cx, |project, cx| {
+            assert!(!matches.first().expect("prior").is_current(project, cx))
+        });
+        assert_eq!(query(cx).await.len(), 1);
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree(
+            path!("/second"),
+            serde_json::json!({"public.rs":"struct MatchPoint;"}),
+        )
+        .await;
+        let _other = project
+            .update(cx, |project, cx| {
+                project.create_worktree(path!("/second"), true, cx)
+            })
+            .await
+            .expect("second");
+        settle_symbol_query(cx);
+        assert!(query(cx).await.is_empty());
+    }
+
+    #[gpui::test]
+    async fn agent_symbols_wait_for_a_missing_declaration_without_blocking_available_results(
+        cx: &mut TestAppContext,
+    ) {
+        use util::path;
+        let (project, workspace, index, cx) = agent_symbol_workspace(
+            cx,
+            serde_json::json!({
+                "quick.rs":"pub struct AlreadyVisible;"
+            }),
+        )
+        .await;
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        let (release, gate) = futures::channel::oneshot::channel();
+        fs.before_load_bytes(
+            path!("/root/late.rs"),
+            Box::pin(async move {
+                gate.await.expect("resume pending read");
+            }),
+        );
+        fs.insert_file(
+            path!("/root/late.rs"),
+            b"pub struct DeferredDeclaration;".to_vec(),
+        )
+        .await;
+        settle_symbol_query(cx);
+        assert!(index.read_with(cx, |index, _| index.progress().building));
+        let query = |name: &str, cancelled: Arc<AtomicBool>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| search_symbols(name.into(), cancelled, &workspace, cx))
+        };
+        let waiting = query("DeferredDeclaration", Default::default(), cx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let obsolete = query("DeferredDeclaration", cancel.clone(), cx);
+        let ready = query("AlreadyVisible", Default::default(), cx).await;
+        assert_eq!(
+            ready.first().expect("ordinary match").name(),
+            "AlreadyVisible"
+        );
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        settle_symbol_query(cx);
+        settle_symbol_query(cx);
+        release.send(()).expect("blocked scan");
+        settle_symbol_query(cx);
+        assert!(obsolete.await.is_empty());
+        let found = waiting.await;
+        assert_eq!(
+            found
+                .first()
+                .expect("declaration that arrived during the query")
+                .name(),
+            "DeferredDeclaration"
+        );
+    }
+
+    #[gpui::test]
+    async fn agent_symbols_refuse_mismatched_and_overflowing_service_ranges(
+        cx: &mut TestAppContext,
+    ) {
+        use futures::StreamExt as _;
+        use util::path;
+        let (project, workspace, _index, cx) = agent_symbol_workspace(
+            cx,
+            serde_json::json!({
+                "queue.rs":"pub struct Adjacent;"
+            }),
+        )
+        .await;
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        let mut servers = languages.register_fake_lsp(
+            "Rust",
+            language::FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/queue.rs"), cx)
+            })
+            .await
+            .expect("source");
+        let _registration = project.update(cx, |project, cx| {
+            project.register_buffer_with_language_servers(&buffer, cx)
+        });
+        settle_symbol_query(cx);
+        let server = servers.next().await.expect("local server");
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async move {
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(
+                [
+                    ("DeliveryQueue", lsp::Position::new(0, 20)),
+                    ("OverflowQueue", lsp::Position::new(u32::MAX, 1)),
+                ]
+                .into_iter()
+                .map(|(name, end)| {
+                    #[allow(deprecated)]
+                    lsp::SymbolInformation {
+                        name: name.into(),
+                        kind: lsp::SymbolKind::STRUCT,
+                        location: lsp::Location {
+                            uri: lsp::Uri::from_file_path(path!("/root/queue.rs")).expect("uri"),
+                            range: lsp::Range::new(lsp::Position::new(0, 0), end),
+                        },
+                        tags: None,
+                        container_name: None,
+                        deprecated: None,
+                    }
+                })
+                .collect(),
+            )))
+        });
+        let matches = cx
+            .update(|_, cx| search_symbols("Queue".into(), Default::default(), &workspace, cx))
+            .await;
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let old = matches
+            .iter()
+            .find(|found| found.name() == "DeliveryQueue")
+            .expect("late server result needs validation");
+        assert!(
+            old.excerpt_range(&snapshot).is_err(),
+            "a stale service result must not attach Adjacent"
+        );
+        assert!(
+            matches.iter().all(|found| found.name() != "OverflowQueue"),
+            "invalid coordinates must be removed before forming a one-based link"
+        );
+        assert!(project.read_with(cx, |project, cx| old.is_current(project, cx)));
+        buffer.update(cx, |buffer, cx| buffer.set_language(None, cx));
+        let plain = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        assert!(!language::supports_declarations(
+            plain.language().map(AsRef::as_ref),
+            std::path::Path::new("queue.rs")
+        ));
+        assert!(
+            old.excerpt_range(&plain).is_err(),
+            "changing language must not bypass the declaration check"
+        );
+        assert!(!project.read_with(cx, |project, cx| old.is_current(project, cx)));
+    }
+
+    #[gpui::test]
+    async fn agent_symbols_keep_a_later_exact_service_result_alongside_local_prefixes(
+        cx: &mut TestAppContext,
+    ) {
+        use futures::{FutureExt as _, StreamExt as _};
+        use util::path;
+        let names = (0..140)
+            .map(|number| format!("Abacus{number}"))
+            .chain(std::iter::once("AccountBalance".to_owned()))
+            .collect::<Vec<_>>();
+        let (project, workspace, _index, cx) = agent_symbol_workspace(
+            cx,
+            serde_json::json!({
+                "queue.rs":"pub struct QueueEntry;",
+                "info.txt":format!("Queue\n{}",names.join("\n")),
+            }),
+        )
+        .await;
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        let mut servers = languages.register_fake_lsp(
+            "Rust",
+            language::FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/root/queue.rs"), cx)
+            })
+            .await
+            .expect("source");
+        let _registration = project.update(cx, |project, cx| {
+            project.register_buffer_with_language_servers(&buffer, cx)
+        });
+        settle_symbol_query(cx);
+        let server = servers.next().await.expect("local server");
+        let (send, release) = futures::channel::oneshot::channel::<()>();
+        let release = release.shared();
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |params, _| {
+            let release = release.clone();
+            let names = names.clone();
+            async move {
+                release.await.expect("resume service");
+                if params.query == "AB" {
+                    let rows = names
+                        .into_iter()
+                        .enumerate()
+                        .map(|(position, name)| {
+                            let row = u32::try_from(position + 1).expect("row");
+                            let end = u32::try_from(name.len()).expect("ASCII length");
+                            #[allow(deprecated)]
+                            lsp::SymbolInformation {
+                                name,
+                                kind: lsp::SymbolKind::CONSTANT,
+                                location: lsp::Location {
+                                    uri: lsp::Uri::from_file_path(path!("/root/info.txt"))
+                                        .expect("uri"),
+                                    range: lsp::Range::new(
+                                        lsp::Position::new(row, 0),
+                                        lsp::Position::new(row, end),
+                                    ),
+                                },
+                                tags: None,
+                                container_name: None,
+                                deprecated: None,
+                            }
+                        })
+                        .collect();
+                    return Ok(Some(lsp::WorkspaceSymbolResponse::Flat(rows)));
+                }
+                Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+                    #[allow(deprecated)]
+                    lsp::SymbolInformation {
+                        name: "Queue".into(),
+                        kind: lsp::SymbolKind::CONSTANT,
+                        location: lsp::Location {
+                            uri: lsp::Uri::from_file_path(path!("/root/info.txt")).expect("uri"),
+                            range: lsp::Range::new(
+                                lsp::Position::new(0, 0),
+                                lsp::Position::new(0, 5),
+                            ),
+                        },
+                        tags: None,
+                        container_name: None,
+                        deprecated: None,
+                    },
+                ])))
+            }
+        });
+        let query =
+            cx.update(|_, cx| search_symbols("Queue".into(), Default::default(), &workspace, cx));
+        cx.run_until_parked();
+        send.send(()).expect("waiting server");
+        cx.run_until_parked();
+        let matches = query.await;
+        assert_eq!(
+            matches.iter().map(SymbolMatch::name).collect::<Vec<_>>(),
+            ["Queue", "QueueEntry"]
+        );
+        let matches = cx
+            .update(|_, cx| search_symbols("AB".into(), Default::default(), &workspace, cx))
+            .await;
+        assert_eq!(matches.len(), 100);
+        assert_eq!(
+            matches.first().expect("best result").name(),
+            "AccountBalance"
+        );
+    }
+
+    #[gpui::test]
+    #[ignore = "requires an isolated Luma and IntelliJ source snapshot"]
+    async fn benchmark_agent_workspace_symbols(cx: &mut TestAppContext) {
+        use language::{Language, LanguageConfig, LanguageMatcher, tree_sitter_typescript};
+        use project::symbol_index::{RootIndexState, SymbolIndex};
+        use settings::SettingsStore;
+        use std::time::Instant;
+        use workspace::{AppState, MultiWorkspace};
+        let root =
+            PathBuf::from(std::env::var_os("LUMA_SYMBOL_BENCH_ROOT").expect("isolated fixture"));
+        assert!(
+            root.is_absolute()
+                && root
+                    .join("crates/project_panel/src/project_panel.rs")
+                    .is_file()
+                && root
+                    .join(
+                        "intellij-community/platform/core-api/src/com/intellij/psi/PsiElement.java"
+                    )
+                    .is_file()
+                && !root.join(".git").exists()
+        );
+        cx.update(|cx| {
+            let _state = AppState::test(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        cx.background_executor.allow_parking();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_depth = Some(0)
+            });
+        });
+        let fs = project::RealFs::new(None, cx.background_executor.clone());
+        let started = Instant::now();
+        let project = Project::test(fs, [root.as_path()], cx).await;
+        crate::message_editor::context::trust_for_test(&project, cx);
+        project.read_with(cx, |project, cx| {
+            project.languages().add(language::rust_lang());
+            for (name, suffix, grammar, outline) in [
+                (
+                    "TypeScript",
+                    "ts",
+                    tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+                    include_str!("../../grammars/src/typescript/outline.scm"),
+                ),
+                (
+                    "TSX",
+                    "tsx",
+                    tree_sitter_typescript::LANGUAGE_TSX,
+                    include_str!("../../grammars/src/tsx/outline.scm"),
+                ),
+            ] {
+                project.languages().add(Arc::new(
+                    Language::new(
+                        LanguageConfig {
+                            name: name.into(),
+                            matcher: Arc::new(LanguageMatcher {
+                                path_suffixes: vec![suffix.into()],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        Some(grammar.into()),
+                    )
+                    .with_outline_query(outline)
+                    .expect("grammar"),
+                ));
+            }
+            let count: usize = project
+                .visible_worktrees(cx)
+                .map(|tree| tree.read(cx).snapshot().files(false, 0).count())
+                .sum();
+            assert!(count > 10_000);
+            eprintln!(
+                "SYMBOL scan={:.2}ms files={count}",
+                started.elapsed().as_secs_f64() * 1000.
+            );
+        });
+        let index = cx.update(|cx| SymbolIndex::shared(project.clone(), cx));
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let query = |name: &str, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| search_symbols(name.to_owned(), Default::default(), &workspace, cx))
+        };
+        settle_symbol_query(cx);
+        let initial = index.read_with(cx, |index, _| index.roots());
+        let [status] = initial.as_slice() else {
+            panic!("single root")
+        };
+        assert_eq!(status.state, RootIndexState::Ready);
+        let progress = status.progress;
+        assert_eq!(progress.skipped, 0);
+        assert!(progress.declarations > 100_000);
+        eprintln!("SYMBOL index={progress:?}");
+        for (name, path) in [
+            ("ProjectPanel", "crates/project_panel/src/project_panel.rs"),
+            ("BufferSearchBar", "crates/search/src/buffer_search.rs"),
+            (
+                "com.intellij.psi.PsiElement",
+                "intellij-community/platform/core-api/src/com/intellij/psi/PsiElement.java",
+            ),
+        ] {
+            for round in 0..5 {
+                let start = Instant::now();
+                let hits = query(name, cx).await;
+                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                let first = hits.first().expect("authorized exact result");
+                assert_eq!(first.path().path.as_unix_str(), path);
+                assert!(
+                    project.read_with(cx, |project, cx| project.opened_buffers(cx).is_empty()
+                        && project.language_server_statuses(cx).next().is_none())
+                );
+                eprintln!(
+                    "SYMBOL agent_query={name} round={round} wall_ms={elapsed:.3} result_count={} first={path} buffers=0",
+                    hits.len()
+                );
+            }
+        }
+        let hits = query("BufferSearchBar", cx).await;
+        let chosen = hits.first().expect("exact hit");
+        let progress_before = index.read_with(cx, |index, _| index.roots());
+        assert_eq!(progress_before, initial);
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer(chosen.path().clone(), cx)
+            })
+            .await
+            .expect("open target");
+        settle_symbol_query(cx);
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let extent = chosen
+            .excerpt_range(&snapshot)
+            .expect("exact declaration range");
+        let target = snapshot.text_for_range(extent.clone()).collect::<String>();
+        assert!(target.contains("struct BufferSearchBar"));
+        let position = extent.start + target.find("BufferSearchBar").expect("declaration name");
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                [(
+                    position..position + "BufferSearchBar".len(),
+                    "LumaTemporarySearchDeclaration",
+                )],
+                None,
+                cx,
+            );
+        });
+        settle_symbol_query(cx);
+        let start = Instant::now();
+        let fresh = query("LumaTemporarySearchDeclaration", cx).await;
+        let elapsed = start.elapsed().as_secs_f64() * 1000.;
+        let hit = fresh.first().expect("unsaved declaration");
+        assert_eq!(hit.path(), chosen.path());
+        assert!(!project.read_with(cx, |project, cx| chosen.is_current(project, cx)));
+        assert!(
+            query("BufferSearchBar", cx)
+                .await
+                .iter()
+                .all(|hit| hit.path() != chosen.path() || hit.name() != "BufferSearchBar")
+        );
+        let current = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let range = hit
+            .excerpt_range(&current)
+            .expect("validated live declaration");
+        assert!(
+            current
+                .text_for_range(range)
+                .collect::<String>()
+                .contains("struct LumaTemporarySearchDeclaration")
+        );
+        buffer.update(cx, |buffer, cx| buffer.set_text("", cx));
+        settle_symbol_query(cx);
+        for name in ["LumaTemporarySearchDeclaration", "BufferSearchBar"] {
+            assert!(
+                query(name, cx)
+                    .await
+                    .iter()
+                    .all(|hit| hit.path() != chosen.path())
+            );
+        }
+        buffer.update(cx, |buffer, cx| buffer.set_text(snapshot.text(), cx));
+        settle_symbol_query(cx);
+        let restored = query("BufferSearchBar", cx).await;
+        assert_eq!(
+            restored.first().expect("restored name").path(),
+            chosen.path()
+        );
+        assert_eq!(index.read_with(cx, |index, _| index.roots()), initial);
+        assert_eq!(
+            cx.update(|_, cx| SymbolIndex::shared(project.clone(), cx)),
+            index
+        );
+        eprintln!("SYMBOL agent_overlay_ms={elapsed:.3} restored=true extra_scans=0 servers=0");
     }
 
     #[gpui::test]

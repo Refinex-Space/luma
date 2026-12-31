@@ -47,6 +47,18 @@ impl VimTestContext {
 
     pub async fn new_markdown_with_rust(cx: &mut gpui::TestAppContext) -> VimTestContext {
         Self::init(cx);
+        // Motions exercise the source editor. A preview-only document
+        // retains the buffer but does not send keystrokes to that editor.
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .markdown_preview
+                        .get_or_insert_default()
+                        .default_mode = Some(settings::MarkdownOpenMode::Source);
+                });
+            });
+        });
         Self::new_with_lsp(EditorLspTestContext::new_markdown_with_rust(cx).await, true)
     }
 

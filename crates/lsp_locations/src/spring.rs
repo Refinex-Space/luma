@@ -2,15 +2,13 @@ pub mod bean_explorer;
 pub mod configuration_explorer;
 pub mod endpoint_explorer;
 pub mod microservices;
+pub mod related;
 
 use std::{any::TypeId, collections::BTreeSet, path::PathBuf, sync::Arc};
 
 use editor::{
     Editor, SelectionEffects,
-    actions::{
-        FindSpringInjections, GoToSpringBean, RestartSpringLanguageServer,
-        SelectSpringLanguageServer, ShowSpringBeans,
-    },
+    actions::{FindSpringInjections, GoToSpringBean, SelectSpringLanguageServer, ShowSpringBeans},
     scroll::Autoscroll,
 };
 use fuzzy::StringMatchCandidate;
@@ -28,8 +26,8 @@ use project::{
 };
 use text::OffsetRangeExt as _;
 use ui::{ListItem, ListItemSpacing, Tooltip, prelude::*};
-use util::ResultExt as _;
-use workspace::Workspace;
+use util::{ResultExt as _, rel_path::RelPath};
+use workspace::{OpenProjectStructure, Workspace};
 
 pub(super) fn init(cx: &mut App) {
     bean_explorer::init(cx);
@@ -123,6 +121,7 @@ fn register_editor(editor: &mut Editor, _: Option<&mut Window>, _: &mut Context<
     if !editor.mode().is_full() {
         return;
     }
+    related::register(editor);
     editor
         .register_action_renderer(|editor, window, cx| {
             if !editor.lsp_data_enabled()
@@ -279,10 +278,91 @@ fn show(
 
 enum State {
     Message(&'static str),
-    Configure,
-    Failed,
+    Setup(SetupIssue),
     Stale,
     Indexed(Arc<BeanIndex>, bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetupIssue {
+    ImportFailed,
+    MissingTools,
+    ToolsFailed,
+}
+
+impl SetupIssue {
+    fn message(self) -> &'static str {
+        match self {
+            Self::ImportFailed => ui::t("Java project import failed"),
+            Self::MissingTools => ui::t("Choose a trusted Spring Tools JAR outside the workspace."),
+            Self::ToolsFailed => {
+                ui::t("Spring Tools failed. Check the JAR or review the JDK in Project Structure.")
+            }
+        }
+    }
+
+    fn actions(self) -> &'static [SetupAction] {
+        use SetupAction::{ProjectStructure, RestartTools, SelectJar};
+        match self {
+            Self::ImportFailed => &[ProjectStructure],
+            Self::MissingTools => &[SelectJar],
+            Self::ToolsFailed => &[RestartTools, SelectJar, ProjectStructure],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupAction {
+    SelectJar,
+    RestartTools,
+    ProjectStructure,
+}
+
+impl SetupAction {
+    fn run(self, project: &Entity<Project>, tree: WorktreeId, window: &mut Window, cx: &mut App) {
+        let owner = project.read(cx);
+        if !State::read(owner, Some(tree), cx).allows(self)
+            || TrustedWorktrees::try_get_global(cx)
+                .and_then(|trust| {
+                    trust
+                        .read(cx)
+                        .worktree_trust_version(&owner.worktree_store(), tree, cx)
+                })
+                .is_none()
+        {
+            return;
+        }
+        match self {
+            Self::SelectJar => window.dispatch_action(Box::new(SelectSpringLanguageServer), cx),
+            // The active editor may belong to another root when a picker or explorer has focus.
+            Self::RestartTools => {
+                project.update(cx, |project, cx| project.restart_spring_tools(tree, cx));
+            }
+            Self::ProjectStructure => window.dispatch_action(
+                Box::new(OpenProjectStructure {
+                    target: Some((tree, RelPath::empty_arc()).into()),
+                    ..Default::default()
+                }),
+                cx,
+            ),
+        }
+    }
+
+    fn caption(self) -> (&'static str, &'static str) {
+        match self {
+            Self::SelectJar => ("select-spring-tools", ui::t("Select Spring Tools JAR")),
+            Self::RestartTools => ("retry-spring-tools", ui::t("Restart service")),
+            Self::ProjectStructure => ("spring-project-structure", ui::t("Project Structure…")),
+        }
+    }
+
+    fn button(self, project: &Entity<Project>, tree: WorktreeId) -> Button {
+        let project = project.clone();
+        let (id, label) = self.caption();
+        Button::new(id, label)
+            .tab_index(0_isize)
+            .on_click(move |_, window, cx| self.run(&project, tree, window, cx))
+    }
 }
 
 impl State {
@@ -297,6 +377,7 @@ impl State {
             Some(JavaImportStatus::AwaitingBuildSync) => {
                 return Self::Message(ui::t("Waiting for Java build synchronization…"));
             }
+            Some(JavaImportStatus::Failed(_)) => return Self::Setup(SetupIssue::ImportFailed),
             Some(JavaImportStatus::Ready) => {}
             _ => return unavailable,
         }
@@ -307,10 +388,10 @@ impl State {
         match spring.status {
             SpringStatus::Importing => importing,
             SpringStatus::NoSpring => Self::Message(ui::t("No Spring modules detected")),
-            SpringStatus::NotConfigured => Self::Configure,
+            SpringStatus::NotConfigured => Self::Setup(SetupIssue::MissingTools),
             SpringStatus::Starting => Self::Message(ui::t("Starting Spring Tools…")),
             SpringStatus::Indexing => indexing,
-            SpringStatus::Failed(_) => Self::Failed,
+            SpringStatus::Failed(_) => Self::Setup(SetupIssue::ToolsFailed),
             SpringStatus::Ready | SpringStatus::Incomplete => {
                 if spring.has_unsaved_changes(cx) {
                     return Self::Message(ui::t("Save your changes to use Spring navigation"));
@@ -331,9 +412,37 @@ impl State {
                 Arc::ptr_eq(left, right) && partial == other_partial
             }
             (Self::Message(left), Self::Message(right)) => left == right,
-            (Self::Configure, Self::Configure) | (Self::Failed, Self::Failed) => true,
+            (Self::Setup(left), Self::Setup(right)) => left == right,
             _ => false,
         }
+    }
+
+    fn allows(&self, action: SetupAction) -> bool {
+        match self {
+            Self::Setup(issue) => issue.actions().contains(&action),
+            Self::Indexed(_, true) => action == SetupAction::RestartTools,
+            _ => false,
+        }
+    }
+
+    fn setup_controls(&self, project: &Entity<Project>, tree: Option<WorktreeId>) -> Option<Div> {
+        let Self::Setup(issue) = self else {
+            return None;
+        };
+        let tree = tree?;
+        Some(
+            h_flex()
+                .min_w_0()
+                .max_w_full()
+                .flex_wrap()
+                .justify_center()
+                .gap_1()
+                .children(issue.actions().iter().enumerate().map(|(index, action)| {
+                    action
+                        .button(project, tree)
+                        .when(index == 0, |button| button.style(ButtonStyle::Outlined))
+                })),
+        )
     }
 }
 
@@ -380,7 +489,10 @@ impl SpringPicker {
     }
 
     fn module(&self, cx: &App) -> Option<String> {
-        if matches!(self.state, State::Stale | State::Message(_)) {
+        if matches!(
+            self.state,
+            State::Stale | State::Message(_) | State::Setup(SetupIssue::ImportFailed)
+        ) {
             return None;
         }
         let spring = self.project.read(cx).spring_project(self.tree?)?;
@@ -650,8 +762,7 @@ impl PickerDelegate for SpringPicker {
     fn no_matches_text(&self, _: &mut Window, _: &mut App) -> Option<SharedString> {
         let message = match &self.state {
             State::Message(message) => *message,
-            State::Configure => ui::t("Set lsp.spring-boot.settings.server_jar or select a JAR"),
-            State::Failed => ui::t("Spring Tools failed"),
+            State::Setup(issue) => issue.message(),
             State::Stale => ui::t("Spring results are out of date"),
             State::Indexed(..) => match &self.results {
                 None => ui::t("Searching…"),
@@ -720,14 +831,10 @@ impl PickerDelegate for SpringPicker {
         if self.navigation.is_some() {
             return;
         }
-        match self.state {
-            State::Configure => {
-                return window.dispatch_action(Box::new(SelectSpringLanguageServer), cx);
-            }
-            State::Failed => {
-                return window.dispatch_action(Box::new(RestartSpringLanguageServer), cx);
-            }
-            _ => {}
+        if let (Some(tree), State::Setup(issue)) = (self.tree, &self.state)
+            && let Some(action) = issue.actions().first()
+        {
+            return action.run(&self.project, tree, window, cx);
         }
         let (Some(tree), State::Indexed(index, _), Some(row)) =
             (self.tree, &self.state, self.item(self.selected))
@@ -873,11 +980,11 @@ impl PickerDelegate for SpringPicker {
 
     fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
         let module = self.module(cx);
-        let configure = matches!(self.state, State::Configure | State::Failed);
-        let retry = matches!(self.state, State::Failed | State::Indexed(_, true));
+        let controls = self.state.setup_controls(&self.project, self.tree);
+        let partial = matches!(self.state, State::Indexed(_, true));
         if module.is_none()
-            && !configure
-            && !retry
+            && controls.is_none()
+            && !partial
             && !self.open_failed
             && self.navigation.is_none()
         {
@@ -887,6 +994,7 @@ impl PickerDelegate for SpringPicker {
             h_flex()
                 .w_full()
                 .min_w_0()
+                .flex_wrap()
                 .gap_2()
                 .py_1p5()
                 .px_2p5()
@@ -914,28 +1022,17 @@ impl PickerDelegate for SpringPicker {
                             .size(LabelSize::Small),
                     )
                 })
-                .when(matches!(self.state, State::Indexed(_, true)), |row| {
+                .when(partial, |row| {
                     row.child(
                         Label::new(ui::t("Partial Spring index"))
                             .color(Color::Warning)
                             .size(LabelSize::Small),
                     )
+                    .when_some(self.tree, |row, tree| {
+                        row.child(SetupAction::RestartTools.button(&self.project, tree))
+                    })
                 })
-                .when(configure, |row| {
-                    row.child(
-                        Button::new("select-spring-tools", ui::t("Select Spring Tools JAR"))
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(SelectSpringLanguageServer), cx)
-                            }),
-                    )
-                })
-                .when(retry, |row| {
-                    row.child(Button::new("retry-spring-tools", ui::t("Retry")).on_click(
-                        |_, window, cx| {
-                            window.dispatch_action(Box::new(RestartSpringLanguageServer), cx)
-                        },
-                    ))
-                })
+                .children(controls)
                 .into_any_element(),
         )
     }
@@ -947,6 +1044,37 @@ mod tests {
     use editor::test::editor_lsp_test_context::EditorLspTestContext;
     use gpui::TestAppContext;
     use language::{Language, LanguageConfig, LanguageMatcher};
+
+    #[test]
+    fn spring_setup_offers_recovery_for_the_affected_service() {
+        use SetupAction::{ProjectStructure, RestartTools, SelectJar};
+
+        assert_eq!(SetupIssue::MissingTools.actions(), &[SelectJar]);
+        assert_eq!(
+            SetupIssue::ToolsFailed.actions(),
+            &[RestartTools, SelectJar, ProjectStructure]
+        );
+        assert_eq!(SetupIssue::ImportFailed.actions(), &[ProjectStructure]);
+        assert!(
+            !State::Setup(SetupIssue::ImportFailed).matches(&State::Setup(SetupIssue::ToolsFailed))
+        );
+    }
+
+    #[test]
+    fn spring_setup_revalidates_recovery_after_an_index_change() {
+        let index = Arc::new(BeanIndex::default());
+        assert!(State::Indexed(index.clone(), true).allows(SetupAction::RestartTools));
+        for state in [
+            State::Indexed(index, false),
+            State::Message(ui::t("Starting Spring Tools…")),
+            State::Stale,
+        ] {
+            for action in SetupIssue::ToolsFailed.actions() {
+                assert!(!state.allows(*action));
+            }
+        }
+        assert!(!State::Setup(SetupIssue::ImportFailed).allows(SetupAction::RestartTools));
+    }
 
     #[gpui::test]
     async fn spring_picker_uses_selection_start_and_rejects_edits(cx: &mut TestAppContext) {

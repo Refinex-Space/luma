@@ -118,6 +118,36 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
         "Real JDT and Spring Tools discovered {} in {}",
         key.main, key.module
     );
+    let server_id = |cx: &TestAppContext| {
+        project.read_with(cx, |project, _| {
+            project
+                .spring_project(tree)
+                .and_then(|slot| slot.server_id())
+        })
+    };
+    let initial_server = server_id(cx).context("Missing Spring Tools process")?;
+    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |content| {
+            let settings = content.jdk.get_or_insert_default();
+            settings
+                .assign(
+                    &folder.join("independent-project"),
+                    None,
+                    "spring",
+                    None,
+                    Some(std::path::Path::new(
+                        spec["springJdk"].as_str().expect("second JDK"),
+                    )),
+                )
+                .expect("unrelated Spring JDK");
+        });
+    });
+    tick(cx).await;
+    ensure!(
+        server_id(cx) == Some(initial_server),
+        "Changing another project's Spring JDK restarted this server"
+    );
+    println!("Changing an unrelated project setting retained this Spring Tools process");
     let first = BootConfig {
         profiles: vec!["blue".into()],
         env: BTreeMap::from([("SERVICE_MESSAGE".into(), "blue-response".into())]),
@@ -161,17 +191,24 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
         "Environment value persisted"
     );
     let result = if spec["tools"] == true {
-        launchers(&project, &dashboard, &key, &first, &second, &root, cx).await
+        launchers(&project, &dashboard, &key, &first, &second, &root, cx)
+            .await
+            .map(|()| None)
     } else {
-        exercise(
-            &dashboard,
-            &key,
-            &other,
-            &first,
-            &second,
-            spec["actuator"] == true,
-            cx,
-        )
+        async {
+            verify_application_projection(&project, &dashboard, &key, &folder, cx).await?;
+            exercise(
+                &dashboard,
+                &key,
+                &other,
+                &first,
+                &second,
+                spec["actuator"] == true,
+                cx,
+            )
+            .await
+            .map(Some)
+        }
         .await
     };
     let jobs = dashboard.update(cx, |dashboard, cx| {
@@ -180,8 +217,9 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
             .values()
             .map(|run| run.reaped.clone())
             .collect::<Vec<_>>();
-        dashboard.stop(&key, cx);
-        dashboard.stop(&other, cx);
+        for active in dashboard.runs.keys().cloned().collect::<Vec<_>>() {
+            dashboard.stop(&active, cx);
+        }
         jobs
     });
     let deadline = Instant::now();
@@ -192,12 +230,16 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
         );
         tick(cx).await;
     }
-    if result.is_ok() {
-        dashboard.update(cx, |dashboard, cx| {
-            dashboard.start(&key, first.clone(), false, cx)
+    let nested = spec["actuator"] == true && spec["tools"] != true;
+    let running_debugger = if result.is_ok() {
+        let active = dashboard.update(cx, |dashboard, cx| {
+            dashboard.start(&key, first.clone(), nested, cx)
         })?;
         wait(&dashboard, &key, cx, live).await?;
-    }
+        active
+    } else {
+        None
+    };
     let before_revoke = dashboard.read_with(cx, |dashboard, _| {
         dashboard.runs.get(&key).map(|run| run.reaped.clone())
     });
@@ -207,6 +249,44 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
             TrustedWorktrees::try_get_global(cx).expect("trust"),
         )
     });
+    if let Some(active) = running_debugger {
+        ensure!(active.read_with(cx, |session, _| session.has_new_output(Default::default())));
+        let child = project
+            .update(cx, |project, cx| {
+                project.create_worktree(root.join("application/src"), true, cx)
+            })
+            .await?;
+        let child = child.read_with(cx, |tree, _| tree.id());
+        ensure!(child != tree);
+        trust.update(cx, |trusted, cx| {
+            trusted.restrict(
+                store.downgrade(),
+                [PathTrust::Worktree(child)].into_iter().collect(),
+                cx,
+            )
+        });
+        tick(cx).await;
+        ensure!(!dashboard.read_with(cx, |dashboard, _| dashboard.roots.contains_key(&tree)));
+        for session in std::iter::once(&active).chain(result.as_ref().ok().and_then(Option::as_ref))
+        {
+            session.update(cx, |session, cx| {
+                ensure!(
+                    session.output(Default::default()).0.next().is_none(),
+                    "Lost Spring root retained a debug console"
+                );
+                session.append_console_output(["late event".into()], cx);
+                ensure!(
+                    session.output(Default::default()).0.next().is_none(),
+                    "A late batch revived a revoked console"
+                );
+                anyhow::Ok(())
+            })?;
+        }
+        println!(
+            "Nested worktree restriction removed running and stopped Spring consoles and rejected late output"
+        );
+    }
+    let pending = dashboard.update(cx, |dashboard, cx| dashboard.remove(&other, cx));
     trust.update(cx, |trust, cx| {
         trust.restrict(
             store.downgrade(),
@@ -220,6 +300,22 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
             .is_err(),
         "Untrusted launch"
     );
+    ensure!(pending.await.is_err(), "A removal crossed revocation");
+    let preserved = config::load(&storage(), tree, &root, std::slice::from_ref(&root))?;
+    ensure!(
+        preserved
+            .entries
+            .get(&other)
+            .is_some_and(|config| config.env.values().all(String::is_empty))
+            && preserved
+                .required
+                .get(&other)
+                .is_some_and(|names| names == &["SERVICE_MESSAGE"]),
+        "Revocation changed a saved entry or restored temporary values"
+    );
+    println!(
+        "Pending removal rejected on revocation; the saved configuration still requires session input"
+    );
     let deadline = Instant::now();
     while before_revoke.as_ref().is_some_and(|job| !job.is_closed()) {
         ensure!(
@@ -232,7 +328,195 @@ async fn check(cx: &mut TestAppContext) -> Result<()> {
         shutdown.await.context("JDT did not shut down")?;
     }
     println!("Revoked trust, denied relaunch and closed the servers");
-    result
+    result.map(|_| ())
+}
+
+async fn verify_application_projection(
+    project: &Entity<Project>,
+    dashboard: &Entity<SpringDashboard>,
+    key: &BootKey,
+    folder: &std::path::Path,
+    cx: &mut TestAppContext,
+) -> Result<()> {
+    use serde_json::json;
+    let file = dashboard
+        .read_with(cx, |dashboard, cx| {
+            dashboard.apps(cx).into_iter().find(|app| app.key == *key)
+        })
+        .context("entry")?
+        .source;
+    let mut scenario = project
+        .update(cx, |project, cx| {
+            project.java_main_in_file(key.tree, file.clone(), cx)
+        })
+        .await?
+        .context("Java application")?;
+    // A project entry and an automatic local entry may share their visible name.
+    scenario.label = key.name.clone().into();
+    scenario.config["args"] = json!([
+        "--server.address=127.0.0.1",
+        "--server.port=0",
+        "--spring.application.name=orders"
+    ]);
+    scenario.config["vmArgs"] = json!([
+        "-Dspring.profiles.active=local,smoke",
+        "-Xmx256m",
+        "-Djava.awt.headless=true"
+    ]);
+    scenario.config["cwd"] = json!("application");
+    scenario.config["jdkVersion"] = json!(21);
+    let applications = project
+        .update(cx, |project, cx| {
+            project.load_java_applications(key.tree, cx)
+        })
+        .await?;
+    cx.update(|cx| applications.save(None, scenario.clone(), cx))
+        .await?;
+    let start = Instant::now();
+    let selected = loop {
+        if let Some(app) = dashboard.read_with(cx, |dashboard, cx| {
+            dashboard.for_application(key.tree, &scenario, cx)
+        }) {
+            break app;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(8),
+            "Missing saved Java application in Services"
+        );
+        tick(cx).await;
+    };
+    let binding = dashboard
+        .read_with(cx, |dashboard, cx| dashboard.target(&selected, cx))
+        .context("Service target")?;
+    ensure!(
+        selected.source == file
+            && selected.key.module == key.module
+            && selected.key.main == key.main
+    );
+    ensure!(
+        binding.module_directory() == folder.join("reactor/application")
+            && binding.application_name() == Some(key.name.as_str())
+    );
+    ensure!(selected.key.name == key.name && selected.key != *key);
+    let automatic = dashboard
+        .read_with(cx, |dashboard, cx| {
+            dashboard.for_source(key.tree, &file, cx)
+        })
+        .context("Ambiguous project and local service")?;
+    dashboard.read_with(cx, |dashboard, cx| {
+        for source in [None, Some(file.as_path())] {
+            let BootApp {
+                key: service,
+                state,
+                ..
+            } = dashboard
+                .for_module(key.tree, &key.module, source, cx)
+                .context("Missing unambiguous microservice target")?;
+            ensure!(service == *key && !state.active());
+        }
+        ensure!(
+            dashboard
+                .for_module(key.tree, "library", Some(&file), cx)
+                .is_none()
+        );
+        anyhow::Ok(())
+    })?;
+    ensure!(automatic.key == *key);
+    ensure!(
+        dashboard
+            .update(cx, |dashboard, cx| {
+                dashboard.save(&selected.key, key.name.clone(), selected.config.clone(), cx)
+            })
+            .await
+            .is_err(),
+        "A project entry overwrote a local service"
+    );
+    ensure!(
+        dashboard
+            .update(cx, |dashboard, cx| dashboard.remove(&selected.key, cx))
+            .await
+            .is_err(),
+        "Removed a project entry from local Services"
+    );
+    ensure!(
+        selected.config.port == Some(0)
+            && selected.config.profiles == ["local", "smoke"]
+            && selected.config.cwd.as_deref() == Some(std::path::Path::new("application"))
+    );
+    let home = selected.config.jdk.as_ref().context("Versioned JDK")?;
+    ensure!(java_runtime::inspect_jdk(home, &[folder.join("reactor")])?.major == 21);
+    let mut wrong = scenario.clone();
+    wrong.config["moduleDirectory"] = json!("library");
+    let mut invalid = scenario.clone();
+    invalid.config["jdkVersion"] = json!(99);
+    dashboard.read_with(cx, |dashboard, cx| {
+        let project = project.read(cx);
+        let model = project
+            .java_project(key.tree)
+            .and_then(|state| state.snapshot())
+            .context("Java model")?;
+        let owner = model.module(binding.module_directory()).context("module")?;
+        ensure!(
+            dashboard
+                .project_configuration(&wrong, model, owner, &key.main, cx)
+                .is_none()
+        );
+        ensure!(
+            dashboard
+                .project_configuration(&invalid, model, owner, &key.main, cx)
+                .is_none()
+        );
+        anyhow::Ok(())
+    })?;
+    dashboard.update(cx, |dashboard, cx| {
+        dashboard.start(&selected.key, selected.config.clone(), false, cx)
+    })?;
+    let app = wait(dashboard, &selected.key, cx, live).await?;
+    ensure!(
+        app.config == selected.config
+            && dashboard.read_with(cx, |dashboard, _| {
+                let lines = dashboard.logs(&selected.key);
+                lines.iter().any(|line| line.contains("21."))
+                    && lines
+                        .iter()
+                        .any(|line| line.contains("local") && line.contains("smoke"))
+            }),
+        "Wrong projected Spring configuration"
+    );
+    dashboard.update(cx, |dashboard, cx| dashboard.stop(&selected.key, cx));
+    wait(dashboard, &selected.key, cx, |app| {
+        app.state == BootState::Stopped
+    })
+    .await?;
+    let applications = project
+        .update(cx, |project, cx| {
+            project.load_java_applications(key.tree, cx)
+        })
+        .await?;
+    let mut replacement = scenario.clone();
+    replacement.config["vmArgs"] = json!(["-Dspring.profiles.active=qa"]);
+    cx.update(|cx| applications.save(Some(&scenario), replacement.clone(), cx))
+        .await?;
+    let start = Instant::now();
+    while !dashboard.read_with(cx, |dashboard, cx| {
+        dashboard
+            .for_application(key.tree, &replacement, cx)
+            .is_some()
+    }) {
+        ensure!(
+            start.elapsed() < Duration::from_secs(8),
+            "Changed configuration not reloaded"
+        );
+        tick(cx).await;
+    }
+    ensure!(
+        !dashboard.read_with(cx, |dashboard, cx| dashboard.is_current(&binding, cx)),
+        "A replaced definition remained valid"
+    );
+    println!(
+        "Saved Java configuration reached Services: exact module, JDK 21, profiles local/smoke, working directory, rejected replacement"
+    );
+    Ok(())
 }
 
 async fn exercise(
@@ -243,7 +527,7 @@ async fn exercise(
     second: &BootConfig,
     actuator: bool,
     cx: &mut TestAppContext,
-) -> Result<()> {
+) -> Result<Entity<Session>> {
     dashboard.update(cx, |dashboard, cx| {
         dashboard.start(key, first.clone(), false, cx)
     })?;
@@ -301,6 +585,52 @@ async fn exercise(
     };
     ensure!(health == expected, "Unexpected Actuator status: {health:?}");
     println!("Explicit Actuator check {health:?}, cross-service port rejected");
+    let target = dashboard
+        .read_with(cx, |dashboard, cx| dashboard.target(&blue, cx))
+        .context("Selected application")?;
+    let session = dashboard
+        .update(cx, |dashboard, cx| {
+            dashboard.restart(&target, blue.generation, cx)
+        })
+        .await?;
+    ensure!(session.is_none(), "Restart unexpectedly created a debugger");
+    let replacement = wait(dashboard, key, cx, live).await?;
+    ensure!(
+        replacement.generation > blue.generation
+            && replacement.config == blue.config
+            && replacement.pid != blue.pid
+            && !replacement.debug
+    );
+    verify_http(
+        *replacement
+            .ports
+            .first()
+            .context("Missing restart listener")?,
+        "blue-response",
+    )
+    .await?;
+    verify_http(second_port, "green-response").await?;
+    ensure!(
+        dashboard
+            .update(cx, |dashboard, cx| dashboard.restart(
+                &target,
+                blue.generation,
+                cx
+            ))
+            .await
+            .is_err(),
+        "An obsolete restart was applied to a new generation"
+    );
+    ensure!(
+        dashboard.read_with(cx, |dashboard, cx| dashboard.apps(cx).iter().any(|app| app
+            .key
+            == *key
+            && app.generation == replacement.generation
+            && app.pid == replacement.pid))
+    );
+    println!(
+        "Restart replaced only the selected JVM, preserved its settings and rejected an obsolete generation"
+    );
     dashboard.update(cx, |dashboard, cx| dashboard.stop(key, cx));
     wait(dashboard, key, cx, |app| app.state == BootState::Stopped).await?;
     verify_http(second_port, "green-response").await?;
@@ -349,6 +679,7 @@ async fn exercise(
     .await?;
     ensure!(
         debug.read_with(cx, |session, _| session.adapter_client().is_some()
+            && session.process_id() == relaunched.pid
             && !session.is_terminated()),
         "Debugger disconnected"
     );
@@ -356,6 +687,36 @@ async fn exercise(
         relaunched.debug && relaunched.generation > blue.generation && relaunched.config == *first,
         "Debug configuration drift"
     );
+    let deadline = Instant::now();
+    loop {
+        let delivered = dashboard.read_with(cx, |dashboard, cx| {
+            let Some(line) = dashboard
+                .logs(key)
+                .iter()
+                .find(|line| line.contains("Started DemoApplication"))
+            else {
+                return false;
+            };
+            let console = debug
+                .read(cx)
+                .output(Default::default())
+                .0
+                .map(|event| event.output.as_str())
+                .collect::<String>();
+            console.lines().filter(|text| *text == line).count() == 1
+                && !console.contains("green-response")
+                && !console.contains("blue-response")
+        });
+        if delivered {
+            break;
+        }
+        ensure!(
+            deadline.elapsed() < Duration::from_secs(4),
+            "Spring Boot startup output missing from the active debug session"
+        );
+        tick(cx).await;
+    }
+    println!("Spring Boot application output reached its own debug session once");
     println!(
         "Recovered after nonzero exit, authenticated Java debug reused the run configuration and HTTP response"
     );
@@ -373,7 +734,14 @@ async fn exercise(
         );
     }
     println!("Debug stop and explicit stop released listeners");
-    Ok(())
+    ensure!(
+        debug.read_with(cx, |session, _| session
+            .output(Default::default())
+            .0
+            .any(|event| event.output.contains("Started DemoApplication"))),
+        "An ordinary stop lost console history"
+    );
+    Ok(debug)
 }
 
 async fn launchers(

@@ -179,9 +179,9 @@ impl Selection {
             }
         }
         let mut result = self.locations(locations, cx).await?;
-        for page in &pages {
-            ensure!(cx.update(|cx| session.current(page, cx)), "stale");
-        }
+        let proof = session.proof(&pages).context("stale")?;
+        ensure!(cx.update(|cx| proof.current(cx)), "stale");
+        result.proof = Some(Proof::Index(proof));
         ensure!(
             result.data["status"] != "restricted" && result.data["status"] != "partial",
             "restricted"

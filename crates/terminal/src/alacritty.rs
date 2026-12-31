@@ -985,6 +985,26 @@ pub(super) fn content_text(term: &Term<ZedListener>) -> String {
     term.bounds_to_string(start, end)
 }
 
+pub(super) fn output_rows(term: &Term<ZedListener>, range: std::ops::Range<usize>) -> Vec<String> {
+    let top = term.topmost_line();
+    (range.start..range.end.min(used_lines(term)))
+        .map(|index| {
+            let line = top + index;
+            // Selection includes a wrapped wide character when its leading
+            // spacer is selected. The next physical row already renders it.
+            let mut last = term.last_column();
+            if last.0 > 0
+                && term.grid()[line][last]
+                    .flags
+                    .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                last -= 1;
+            }
+            term.bounds_to_string(AlacPoint::new(line, Column(0)), AlacPoint::new(line, last))
+        })
+        .collect()
+}
+
 pub(super) fn total_lines(term: &Term<ZedListener>) -> usize {
     term.total_lines()
 }

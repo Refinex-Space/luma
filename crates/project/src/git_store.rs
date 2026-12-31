@@ -3,6 +3,7 @@ pub mod diff_buffer_list;
 pub mod git_traversal;
 pub mod job_debug_queue;
 pub mod pending_op;
+pub mod timeline;
 
 use crate::{
     Project, ProjectEnvironment, ProjectItem, ProjectPath,
@@ -22,7 +23,7 @@ use collections::HashMap;
 pub use conflict_set::{ConflictRegion, ConflictSet, ConflictSetSnapshot, ConflictSetUpdate};
 use encoding_rs::{ISO_2022_JP, UTF_8, UTF_16BE, UTF_16LE};
 use file_content::{decode_text, encode_text};
-use fs::{Fs, RemoveOptions};
+use fs::{Fs, MTime, RemoveOptions};
 use futures::{
     FutureExt, SinkExt, Stream, StreamExt,
     channel::{
@@ -813,6 +814,7 @@ enum NextCommitDataRequest {
 
 pub struct InitialGitGraphData {
     fetch_task: Task<()>,
+    timeline_references: Option<timeline::References>,
     pub error: Option<SharedString>,
     pub commit_data: Vec<Arc<InitialGraphCommitData>>,
     pub commit_oid_to_index: HashMap<Oid, usize>,
@@ -833,9 +835,39 @@ pub enum UnshallowState {
     Unshallowed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CheckoutStamp {
+    head: (u64, MTime),
+    pub(crate) reflog: Option<(u64, MTime, u64)>,
+}
+
+impl CheckoutStamp {
+    pub(crate) async fn read(fs: &dyn Fs, directory: &Path) -> Result<Option<Self>> {
+        let head_path = directory.join("HEAD");
+        let log_path = directory.join("logs/HEAD");
+        let (head, reflog) =
+            future::try_join(fs.metadata(&head_path), fs.metadata(&log_path)).await?;
+        let Some(head) = head else {
+            return Ok(None);
+        };
+        // Only a regular, bounded HEAD can be read by a later local edit.
+        if head.is_dir || head.is_fifo || head.is_symlink || !(1..=4096).contains(&head.len) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            head: (head.inode, head.mtime),
+            reflog: reflog.map(|log| (log.inode, log.mtime, log.len)),
+        }))
+    }
+}
+
 pub struct Repository {
     this: WeakEntity<Self>,
     snapshot: RepositorySnapshot,
+    // A checkout followed by a switch back must still retire pending edits.
+    // Status scans and upstream tracking changes do not invalidate a preview.
+    pub(crate) checkout_revision: u64,
+    pub(crate) checkout_stamp: Option<CheckoutStamp>,
     unshallow_state: UnshallowState,
     commit_message_buffer: Option<Entity<Buffer>>,
     git_store: WeakEntity<GitStore>,
@@ -6223,6 +6255,20 @@ impl RepositoryId {
 }
 
 impl RepositorySnapshot {
+    fn checkout_changed(&self, branch: Option<&Branch>, head: Option<&CommitDetails>) -> bool {
+        fn branch_tip(branch: &Branch) -> (&str, Option<&str>) {
+            (
+                &branch.ref_name,
+                branch
+                    .most_recent_commit
+                    .as_ref()
+                    .map(|commit| commit.sha.as_ref()),
+            )
+        }
+        self.branch.as_ref().map(branch_tip) != branch.map(branch_tip)
+            || self.head_commit.as_ref().map(|commit| &commit.sha) != head.map(|commit| &commit.sha)
+    }
+
     fn empty(
         id: RepositoryId,
         work_directory_abs_path: Arc<Path>,
@@ -6669,11 +6715,16 @@ impl MergeDetails {
 
 impl Repository {
     pub fn is_trusted(&self) -> bool {
+        self.local_backend()
+            .is_some_and(|backend| backend.is_trusted())
+    }
+
+    pub(crate) fn local_backend(&self) -> Option<Arc<dyn GitRepository>> {
         // The worker awaits its own shared state. Poll this wrapper too, so
         // auto-fetch does not depend on a manual operation initializing it first.
         match self.repository_state.clone().now_or_never() {
-            Some(Ok(RepositoryState::Local(state))) => state.backend.is_trusted(),
-            _ => false,
+            Some(Ok(RepositoryState::Local(state))) => Some(state.backend),
+            _ => None,
         }
     }
 
@@ -6797,6 +6848,8 @@ impl Repository {
             git_store,
             object_read_limiter,
             snapshot,
+            checkout_revision: 0,
+            checkout_stamp: None,
             unshallow_state: UnshallowState::default(),
             pending_ops: Default::default(),
             repository_state: Task::ready(Err("not yet initialized".into())).shared(),
@@ -6849,6 +6902,8 @@ impl Repository {
         Self {
             this: cx.weak_entity(),
             snapshot,
+            checkout_revision: 0,
+            checkout_stamp: None,
             unshallow_state: UnshallowState::default(),
             commit_message_buffer: None,
             git_store,
@@ -7716,6 +7771,7 @@ impl Repository {
 
                 InitialGitGraphData {
                     fetch_task,
+                    timeline_references: None,
                     error: None,
                     commit_data: Vec::new(),
                     commit_oid_to_index: HashMap::default(),
@@ -7786,10 +7842,25 @@ impl Repository {
         let task = cx.background_executor().spawn({
             let log_source = log_source.clone();
             async move {
+                let before = if log_source == LogSource::All {
+                    timeline::References::read(backend.as_ref()).await
+                } else {
+                    None
+                };
                 backend
                     .initial_graph_data(log_source, log_order, request_tx)
                     .await
-                    .map_err(|err| SharedString::from(err.to_string()))
+                    .map_err(|err| SharedString::from(err.to_string()))?;
+                // Only a finished graph whose tips stayed stable can prove
+                // membership for an independent lookup by object id.
+                let references = if before.is_some()
+                    && before == timeline::References::read(backend.as_ref()).await
+                {
+                    before
+                } else {
+                    None
+                };
+                Ok::<_, SharedString>(references)
             }
         });
 
@@ -7805,7 +7876,14 @@ impl Repository {
             .await;
         }
 
-        task.await?;
+        if let Some(references) = task.await? {
+            this.update(cx, |repository, _| {
+                if let Some(graph) = repository.initial_graph_data.get_mut(&graph_data_key) {
+                    graph.timeline_references = Some(references);
+                }
+            })
+            .log_err();
+        }
         Ok(())
     }
 
@@ -8964,6 +9042,12 @@ impl Repository {
         let branch = branch_list.iter().find(|branch| branch.is_head).cloned();
         log::info!("head branch after scan is {branch:?}");
         let snapshot = this.update(cx, |this, cx| {
+            if this
+                .snapshot
+                .checkout_changed(branch.as_ref(), this.snapshot.head_commit.as_ref())
+            {
+                this.checkout_revision += 1;
+            }
             let head_changed = branch != this.snapshot.branch;
             let branch_list_changed = *branch_list != *this.snapshot.branch_list;
             let branch_list_error_changed = this.snapshot.branch_list_error != branch_list_error;
@@ -10474,10 +10558,10 @@ impl Repository {
                 let Some(this) = this.upgrade() else {
                     return Ok(());
                 };
-                let RepositoryState::Local(LocalRepositoryState { backend, .. }) = state else {
+                let RepositoryState::Local(LocalRepositoryState { backend, fs, .. }) = state else {
                     bail!("not a local repository")
                 };
-                let snapshot = compute_snapshot(this.clone(), backend.clone(), &mut cx).await;
+                let snapshot = compute_snapshot(this.clone(), backend, fs.as_ref(), &mut cx).await;
                 this.update(&mut cx, |this, cx| {
                     this.clear_pending_ops(cx);
                 });
@@ -12141,6 +12225,151 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
+    }
+
+    fn refactoring_revision(
+        project: &Entity<Project>,
+        cx: &TestAppContext,
+    ) -> crate::RefactoringRevision {
+        project.read_with(cx, |project, cx| {
+            let tree = project.worktrees(cx).next().expect("project root");
+            project
+                .refactoring_revision(tree.read(cx).id(), cx)
+                .expect("revision")
+        })
+    }
+
+    #[gpui::test]
+    async fn refactoring_rejects_a_coalesced_checkout_round_trip(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(util::path!("/project"));
+        let directory = root.join(".git");
+        fs.insert_tree(root, json!({".git": {"HEAD": "ref: refs/heads/main\n"}}))
+            .await;
+        fs.set_branch_name(&directory, Some("main"));
+        fs.set_head_for_repo(&directory, &[], "first");
+        let project = Project::test(fs.clone(), [root], cx).await;
+        cx.run_until_parked();
+        let revision = refactoring_revision(&project, cx);
+        fs.insert_file(root.join("ordinary.rs"), b"fn main() {}".to_vec())
+            .await;
+        fs.insert_file(directory.join("index"), Vec::new()).await;
+        cx.run_until_parked();
+        assert!(project.read_with(cx, |project, cx| revision.is_current(project, cx)));
+        revision
+            .verify_checkout(fs.as_ref())
+            .await
+            .expect("same branch");
+
+        fs.pause_events();
+        fs.set_head_for_repo(&directory, &[], "second");
+        assert!(revision.verify_checkout(fs.as_ref()).await.is_err());
+        fs.set_head_for_repo(&directory, &[], "first");
+        for name in ["topic", "main"] {
+            fs.set_branch_name(&directory, Some(name));
+            fs.insert_file(
+                directory.join("HEAD"),
+                format!("ref: refs/heads/{name}\n").into_bytes(),
+            )
+            .await;
+            assert!(revision.verify_checkout(fs.as_ref()).await.is_err());
+        }
+        assert!(project.read_with(cx, |project, cx| revision.is_current(project, cx)));
+        fs.unpause_events_and_flush();
+        cx.run_until_parked();
+        assert!(!project.read_with(cx, |project, cx| revision.is_current(project, cx)));
+    }
+
+    #[gpui::test]
+    async fn refactoring_verifies_only_the_linked_worktrees_head(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(util::path!("/linked"));
+        let common = Path::new(util::path!("/project/.git"));
+        fs.insert_tree(
+            common,
+            json!({
+                "HEAD": "ref: refs/heads/main\n",
+                "worktrees": {"linked": {
+                    "HEAD": "ref: refs/heads/topic\n",
+                    "logs": {"HEAD": "first\n"},
+                    "commondir": "../..\n"
+                }}
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            root,
+            json!({".git": "gitdir: ../project/.git/worktrees/linked\n"}),
+        )
+        .await;
+        fs.set_branch_name(&root.join(".git"), Some("topic"));
+        let project = Project::test(fs.clone(), [root], cx).await;
+        cx.run_until_parked();
+        let revision = refactoring_revision(&project, cx);
+        fs.pause_events();
+        fs.insert_file(common.join("HEAD"), b"ref: refs/heads/other\n".to_vec())
+            .await;
+        revision
+            .verify_checkout(fs.as_ref())
+            .await
+            .expect("unrelated main checkout");
+        fs.insert_file(
+            common.join("worktrees/linked/logs/HEAD"),
+            b"first\nsecond\n".to_vec(),
+        )
+        .await;
+        assert!(revision.verify_checkout(fs.as_ref()).await.is_err());
+        fs.unpause_events_and_flush();
+    }
+
+    #[gpui::test]
+    async fn refactoring_does_not_require_a_git_repository(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(util::path!("/plain"));
+        fs.insert_tree(root, json!({"Main.java": "class Main {}"}))
+            .await;
+        let project = Project::test(fs.clone(), [root], cx).await;
+        cx.run_until_parked();
+        refactoring_revision(&project, cx)
+            .verify_checkout(fs.as_ref())
+            .await
+            .expect("plain directory");
+    }
+
+    #[gpui::test]
+    async fn refactoring_handles_unborn_detached_and_missing_head(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(util::path!("/project"));
+        let directory = root.join(".git");
+        fs.insert_tree(root, json!({".git": {"HEAD": "ref: refs/heads/topic\n"}}))
+            .await;
+        fs.with_git_state(&directory, false, |state| state.refs.remove("HEAD"))
+            .expect("unborn branch");
+        let project = Project::test(fs.clone(), [root], cx).await;
+        cx.run_until_parked();
+        let unborn = refactoring_revision(&project, cx);
+        unborn.verify_checkout(fs.as_ref()).await.expect("unborn");
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        fs.set_head_for_repo(&directory, &[], commit);
+        fs.insert_file(directory.join("HEAD"), commit.as_bytes().to_vec())
+            .await;
+        cx.run_until_parked();
+        let detached = refactoring_revision(&project, cx);
+        assert_ne!(unborn, detached);
+        detached
+            .verify_checkout(fs.as_ref())
+            .await
+            .expect("detached");
+        fs.pause_events();
+        fs.remove_file(&directory.join("HEAD"), Default::default())
+            .await
+            .expect("remove HEAD");
+        assert!(detached.verify_checkout(fs.as_ref()).await.is_err());
+        fs.unpause_events_and_flush();
     }
 
     fn head_blame(ranges: &[(u8, std::ops::Range<u32>)]) -> Vec<git::blame::BlameEntry> {
@@ -14388,6 +14617,7 @@ mod tests {
 async fn compute_snapshot(
     this: Entity<Repository>,
     backend: Arc<dyn GitRepository>,
+    fs: &dyn Fs,
     cx: &mut AsyncApp,
 ) -> RepositorySnapshot {
     log::debug!("starting compute snapshot");
@@ -14413,8 +14643,16 @@ async fn compute_snapshot(
         let backend = backend.clone();
         async move { backend.worktrees().await.log_err().unwrap_or_default() }
     };
-    let (branches, head_commit, all_worktrees) =
-        futures::future::join3(branches_future, head_commit_future, worktrees_future).await;
+    // Reload jobs are coalesced. A switch back can leave the same ref and
+    // commit, but Git replaces the per-worktree HEAD and appends its reflog.
+    let (branches, head_commit, all_worktrees, checkout_stamp) = future::join4(
+        branches_future,
+        head_commit_future,
+        worktrees_future,
+        CheckoutStamp::read(fs, &prev_snapshot.repository_dir_abs_path),
+    )
+    .await;
+    let checkout_stamp = checkout_stamp.log_err().flatten();
     log::debug!("fetched branches, head commit, worktrees");
 
     let BranchesScanResult {
@@ -14437,8 +14675,18 @@ async fn compute_snapshot(
     log::debug!("fetched remotes");
 
     let snapshot = this.update(cx, |this, cx| {
-        let head_changed =
-            branch != this.snapshot.branch || head_commit != this.snapshot.head_commit;
+        let checkout_file_changed = this.checkout_stamp != checkout_stamp;
+        if checkout_file_changed
+            || this
+                .snapshot
+                .checkout_changed(branch.as_ref(), head_commit.as_ref())
+        {
+            this.checkout_revision += 1;
+        }
+        this.checkout_stamp = checkout_stamp;
+        let head_changed = checkout_file_changed
+            || branch != this.snapshot.branch
+            || head_commit != this.snapshot.head_commit;
         let branch_list_changed = *branch_list != *this.snapshot.branch_list;
         let branch_list_error_changed = branch_list_error != this.snapshot.branch_list_error;
         let worktrees_changed = *linked_worktrees != *this.snapshot.linked_worktrees;

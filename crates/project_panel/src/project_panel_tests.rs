@@ -241,6 +241,108 @@ async fn test_opening_file_with_project_panel_previews_disabled(cx: &mut gpui::T
     });
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn empty_editor_project_link_and_shortcut_focus_the_same_tool_window(
+    cx: &mut TestAppContext,
+) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    let workspace = panel.read_with(&cx, |panel, _| {
+        panel.workspace.upgrade().expect("workspace")
+    });
+    let pane = workspace.read_with(&cx, |workspace, _| workspace.active_pane().clone());
+    for from_keyboard in [false, true] {
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.close_panel::<ProjectPanel>(window, cx);
+            window.focus(&pane.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        if from_keyboard {
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-1"
+            } else {
+                "alt-1"
+            });
+        } else {
+            let row = cx.debug_bounds("idle-project").expect("Project link");
+            cx.simulate_click(row.center(), Modifiers::none());
+        }
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(panel.focus_handle(cx).contains_focused(window, cx));
+            assert!(workspace.read(cx).active_item(cx).is_none());
+        });
+    }
+}
+
+#[gpui::test]
+async fn local_history_uses_the_selected_tree_path_with_no_open_editor(cx: &mut TestAppContext) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    cx.simulate_accessibility_activation();
+    cx.simulate_resize(size(px(1200.), px(1050.)));
+    select_path(&panel, "root/src", &mut cx);
+    cx.dispatch_action(OpenContextMenu);
+    cx.run_until_parked();
+    assert!(panel_has_accessible_item(
+        "MenuItem",
+        ui::t("Local History"),
+        &mut cx
+    ));
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    let workspace = panel.read_with(&cx, |panel, _| {
+        panel.workspace.upgrade().expect("workspace")
+    });
+    for (path, expected) in [
+        ("root/src", "src"),
+        ("root/src/lib.rs", "src/lib.rs"),
+        ("root", ""),
+    ] {
+        select_path(&panel, path, &mut cx);
+        cx.dispatch_action(editor::actions::ShowLocalHistory);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            assert!(workspace.active_item(cx).is_none());
+            let view = editor::local_history::snapshot(workspace, cx).expect("history from tree");
+            assert_eq!(view.scope.path.as_unix_str(), expected);
+            assert!(view.focus.is_focused(window));
+            assert!(view.error.is_some() && !view.ready);
+        });
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(panel.focus_handle(cx).is_focused(window)));
+    }
+    select_path(&panel, "root/src/lib.rs", &mut cx);
+    cx.simulate_keystrokes("alt-shift-c");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let view = editor::local_history::snapshot(workspace.read(cx), cx).expect("recent changes");
+        assert!(view.scope.path.is_empty());
+        assert!(view.focus.is_focused(window));
+    });
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-right");
+    cx.run_until_parked();
+    cx.dispatch_action(OpenContextMenu);
+    cx.run_until_parked();
+    assert!(panel_has_accessible_item(
+        "MenuItem",
+        ui::t("Local History"),
+        &mut cx
+    ));
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    cx.dispatch_action(editor::actions::ShowLocalHistory);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let snapshot =
+            editor::local_history::snapshot(workspace.read(cx), cx).expect("module history");
+        assert_eq!(snapshot.scope.path.as_unix_str(), "src/lib.rs");
+    });
+}
+
 #[gpui::test]
 async fn test_file_history_action_uses_focused_project_panel_selection(
     cx: &mut gpui::TestAppContext,
@@ -4561,6 +4663,39 @@ async fn test_collapse_selected_entry_does_not_scroll_visible_parent(cx: &mut Te
             offset_before,
             "collapsing the already-visible src must not scroll the list"
         );
+    });
+}
+
+#[gpui::test]
+async fn project_panel_refresh_preserves_the_latest_selection_while_expanding(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({"source": {"lib.rs": ""}, "sibling.rs": ""}),
+        size(px(800.), px(600.)),
+        cx,
+    )
+    .await;
+    let directory = find_project_entry(&panel, "root/source", &mut cx).expect("directory");
+    let sibling = find_project_entry(&panel, "root/sibling.rs", &mut cx).expect("sibling");
+    select_path(&panel, "root/sibling.rs", &mut cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.toggle_expanded(directory, window, cx);
+        panel.update_visible_entries(None, false, false, window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, _| {
+        assert_eq!(panel.selection.map(|entry| entry.entry_id), Some(directory))
+    });
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.toggle_expanded(directory, window, cx);
+        panel.select_last(&SelectLast, window, cx);
+        assert_eq!(panel.selection.map(|entry| entry.entry_id), Some(sibling));
+    });
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, _| {
+        assert_eq!(panel.selection.map(|entry| entry.entry_id), Some(sibling))
     });
 }
 
@@ -8935,6 +9070,56 @@ async fn test_compact_directories_live_switch_preserves_selected_component(
 }
 
 #[gpui::test]
+async fn project_panel_toolbar_keeps_actions_reachable_in_a_narrow_dock(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({ "src": { "main": { "lib.rs": "" } } }),
+        size(px(900.), px(600.)),
+        cx,
+    )
+    .await;
+    let workspace = panel.read_with(&cx, |panel, _| {
+        panel.workspace.upgrade().expect("workspace")
+    });
+    let dock = workspace.read_with(&cx, |workspace, _| workspace.left_dock().clone());
+    dock.update(&mut cx, |dock, cx| {
+        assert!(dock.set_panel_size_state(
+            &panel,
+            workspace::dock::PanelSizeState {
+                size: Some(px(134.)),
+                flex: None
+            },
+            cx
+        ));
+    });
+    cx.run_until_parked();
+    let options = cx.debug_bounds("ICON-Ellipsis").expect("view menu");
+    let hide = cx.debug_bounds("ICON-Dash").expect("hide tool window");
+    let tree = cx.debug_bounds("project-panel-entries").expect("file list");
+    assert!(tree.size.width < px(180.), "narrow tree {tree:?}");
+    assert!(hide.right() <= tree.right() && options.right() <= hide.left());
+    cx.simulate_click(options.center(), Modifiers::none());
+    for _ in 0..2 {
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+    assert!(cx.debug_bounds("MENU_ITEM-Collapse All").is_some());
+    assert!(
+        cx.debug_bounds("MENU_ITEM-Show Each Directory Level")
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds("MENU_ITEM-Compact Empty Middle Directories")
+            .is_some()
+    );
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    cx.simulate_click(hide.center(), Modifiers::none());
+    cx.run_until_parked();
+    dock.read_with(&cx, |dock, _| assert!(!dock.is_open()));
+}
+
+#[gpui::test]
 async fn test_compact_directories_menu_keyboard_selection(cx: &mut TestAppContext) {
     init_test(cx);
     let (panel, mut cx) = open_panel_with_tree(
@@ -11316,6 +11501,22 @@ async fn test_compare_selected_files(cx: &mut gpui::TestAppContext) {
             "Marked entries should persist after focusing back on the project panel"
         );
     });
+
+    let other = find_project_entry(&panel, "root/dir1/file3.txt", cx).expect("other file");
+    panel.update(cx, |panel, cx| {
+        panel.project.update(cx, |_, cx| {
+            cx.emit(project::Event::RevealInProjectPanel(other));
+        });
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| {
+        let revealed = SelectedEntry {
+            worktree_id,
+            entry_id: other,
+        };
+        assert_eq!(panel.selection, Some(revealed));
+        assert_eq!(panel.marked_entries, [revealed]);
+    });
 }
 
 #[gpui::test]
@@ -11498,6 +11699,7 @@ async fn test_quick_look_keybindings(cx: &mut TestAppContext) {
     select_path(&panel, "root/file.txt", cx);
     assert_eq!(shortcut(&QuickLook, cx).as_deref(), Some("Command-Y"));
     assert_eq!(shortcut(&Open, cx).as_deref(), Some("Space"));
+    assert_eq!(shortcut(&OpenPermanent, cx).as_deref(), Some("Enter"));
     cx.simulate_keystrokes("cmd-y");
     assert_eq!(
         previewed_file(cx),
@@ -12799,6 +13001,72 @@ async fn test_context_menu_opens_at_mouse_position(cx: &mut gpui::TestAppContext
 }
 
 #[gpui::test]
+async fn new_element_shortcut_chooses_a_sibling_without_writing_on_cancel(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            cx,
+        )
+        .expect("default shortcuts");
+        cx.bind_keys(bindings);
+    });
+    let (panel, mut cx) =
+        open_panel_with_tree(json!({"src":{"init.rs":""}}), size(px(710.), px(500.)), cx).await;
+    let shortcut = if cfg!(target_os = "macos") {
+        "cmd-n"
+    } else {
+        "alt-insert"
+    };
+    select_path(&panel, "root/src/init.rs", &mut cx);
+    panel.update_in(&mut cx, |panel, window, cx| {
+        window.focus(&panel.focus_handle, cx)
+    });
+    cx.run_until_parked();
+    let selected = panel.read_with(&cx, |panel, _| panel.selection);
+    cx.simulate_keystrokes(shortcut);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ITEM-New File").is_some());
+    assert!(cx.debug_bounds("MENU_ITEM-New Folder").is_some());
+    assert!(cx.debug_bounds("MENU_ITEM-Delete").is_none());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    panel.update_in(&mut cx, |panel, window, _| {
+        assert!(panel.context_menu.is_none());
+        assert!(panel.focus_handle.is_focused(window));
+        assert!(panel.state.edit_state.is_none());
+        assert_eq!(panel.selection, selected);
+    });
+    cx.simulate_keystrokes(shortcut);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    let create = panel.update_in(&mut cx, |panel, window, cx| {
+        assert!(panel.filename_editor.read(cx).is_focused(window));
+        panel
+            .filename_editor
+            .update(cx, |editor, cx| editor.set_text("model", window, cx));
+        panel.confirm_edit(true, window, cx).expect("new folder")
+    });
+    create.await.expect("create sibling");
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, cx| {
+        let root = panel
+            .project
+            .read(cx)
+            .worktrees(cx)
+            .next()
+            .expect("worktree");
+        let tree = root.read(cx);
+        assert!(
+            tree.entry_for_path(rel_path("src/model"))
+                .is_some_and(|entry| entry.is_dir())
+        );
+        assert!(tree.entry_for_path(rel_path("src/init.rs")).is_some());
+    });
+}
+
+#[gpui::test]
 async fn test_context_menu_for_entry_in_upper_half_opens_downwards(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     let (panel, mut cx) = open_panel_with_files(3, DockSide::Left, cx).await;
@@ -13474,7 +13742,7 @@ pub(crate) fn init_test(cx: &mut TestAppContext) {
     });
 }
 
-fn init_test_with_editor(cx: &mut TestAppContext) {
+pub(super) fn init_test_with_editor(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let app_state = AppState::test(cx);
         theme_settings::init(theme::LoadThemes::JustBase, cx);
@@ -14396,6 +14664,52 @@ async fn test_file_drag_state_clears_on_render_after_drag_stops(cx: &mut TestApp
     .expect("window is open");
 }
 
+struct PanelHitTarget {
+    selector: &'static str,
+    bounds: Option<Bounds<Pixels>>,
+}
+
+impl gpui::Global for PanelHitTarget {}
+
+// GPUI disables debug selectors in optimized builds. Measure the actual
+// child in the requested frame so hit tests exercise the same layout in both.
+pub(super) fn observe_target(container: Div, selector: impl FnOnce() -> String, cx: &App) -> Div {
+    if !cx
+        .try_global::<PanelHitTarget>()
+        .is_some_and(|target| target.selector == selector())
+    {
+        return container;
+    }
+    container.on_children_prepainted(|bounds, _, cx| {
+        if cx.try_global::<PanelHitTarget>().is_some() {
+            cx.global_mut::<PanelHitTarget>().bounds = bounds.first().copied();
+        }
+    })
+}
+
+fn panel_hit_point(selector: &'static str, cx: &mut VisualTestContext) -> Point<Pixels> {
+    let bounds = cx
+        .update(|window, cx| {
+            cx.set_global(PanelHitTarget {
+                selector,
+                bounds: None,
+            });
+            window.refresh();
+            window.draw(cx).clear(cx);
+            cx.remove_global::<PanelHitTarget>().bounds
+        })
+        .unwrap_or_else(|| panic!("missing layout for {selector}"));
+    assert!(bounds.size.width > px(0.) && bounds.size.height > px(0.));
+    if cfg!(debug_assertions) {
+        assert!(
+            cx.debug_bounds(selector)
+                .expect("debug selector")
+                .contains(&bounds.center())
+        );
+    }
+    bounds.center()
+}
+
 #[gpui::test]
 async fn test_drop_external_files_on_folded_directory_components(cx: &mut TestAppContext) {
     init_test_with_editor(cx);
@@ -14438,10 +14752,7 @@ async fn test_drop_external_files_on_folded_directory_components(cx: &mut TestAp
         ("project_panel_path_component_b", &middle_drop_path),
         ("project_panel_path_component_a", &topmost_drop_path),
     ] {
-        let position = cx
-            .debug_bounds(selector)
-            .expect("folded path component is rendered")
-            .center();
+        let position = panel_hit_point(selector, cx);
         cx.simulate_event(FileDropEvent::Entered {
             position,
             paths: ExternalPaths([drop_path.clone()].into_iter().collect()),
@@ -14601,4 +14912,480 @@ fn entry_row_bounds(panel: &ProjectPanel, entry_id: ProjectEntryId) -> Bounds<Pi
         point(viewport.left(), row_top),
         size(viewport.size.width, row_height),
     )
+}
+
+pub(super) async fn project_view_panel(
+    cx: &mut TestAppContext,
+) -> (Entity<ProjectPanel>, VisualTestContext) {
+    init_test_with_editor(cx);
+    cx.update(|cx| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            cx,
+        )
+        .expect("platform keymap");
+        cx.bind_keys(bindings);
+    });
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({
+            "Cargo.toml": "[package]\nname='inventory'\nversion='0.1.0'",
+            "src": { "lib.rs": "pub struct Record;" }
+        }),
+        size(px(900.), px(600.)),
+        cx,
+    )
+    .await;
+    let project = panel.read_with(&cx, |panel, _| panel.project.clone());
+    cx.update(|_, cx| {
+        use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+        if TrustedWorktrees::try_get_global(cx).is_none() {
+            trusted_worktrees::init(Default::default(), cx);
+        }
+        let store = project.read(cx).worktree_store();
+        let trees = project
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|tree| PathTrust::Worktree(tree.read(cx).id()))
+            .collect();
+        TrustedWorktrees::try_get_global(cx)
+            .expect("store")
+            .update(cx, |trusted, cx| {
+                trusted.trust(&store, trees, cx);
+            });
+    });
+    cx.run_until_parked();
+    panel.update_in(&mut cx, |panel, window, cx| {
+        window.focus(&panel.focus_handle, cx)
+    });
+    cx.run_until_parked();
+    (panel, cx)
+}
+
+fn panel_has_accessible_item(role: &str, label: &str, cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let json = window
+            .debug_a11y_tree_json()
+            .expect("active accessibility tree");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("tree data");
+        tree["nodes"]
+            .as_object()
+            .expect("nodes")
+            .values()
+            .any(|node| node["aria"]["role"] == role && node["aria"]["label"] == label)
+    })
+}
+
+fn open_project_view_menu(cx: &mut VisualTestContext) {
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    assert!(panel_has_accessible_item(
+        "ComboBox",
+        ui::t("Project view"),
+        cx
+    ));
+    let point = panel_hit_point("project-view-selector", cx);
+    cx.simulate_click(point, Modifiers::none());
+    for _ in 0..2 {
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+    for (label, selector) in [
+        ("Project", "MENU_ITEM-Project"),
+        ("Modules", "MENU_ITEM-Modules"),
+        ("Packages", "MENU_ITEM-Packages"),
+    ] {
+        assert!(
+            panel_has_accessible_item("MenuItemCheckBox", label, cx),
+            "{selector}"
+        );
+        if cfg!(debug_assertions) {
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+    }
+}
+
+#[gpui::test]
+async fn project_view_selector_lists_modules_and_packages_without_replacing_file_actions(
+    cx: &mut TestAppContext,
+) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    open_project_view_menu(&mut cx);
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, _| {
+        assert!(panel.views.active.is_none());
+        assert!(panel.rendered_entries_len > 0);
+    });
+    if cfg!(debug_assertions) {
+        assert!(cx.debug_bounds("project-panel-entries").is_some());
+    }
+}
+
+#[gpui::test]
+async fn project_view_confirm_and_keyboard_keep_the_actual_file_and_tree_focus(
+    cx: &mut TestAppContext,
+) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    select_path(&panel, "root/src/lib.rs", &mut cx);
+    open_project_view_menu(&mut cx);
+    cx.dispatch_action(SelectFirst);
+    cx.dispatch_action(SelectNext);
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    let check = |view, cx: &mut VisualTestContext| {
+        panel.update_in(cx, |panel, window, cx| {
+            assert_eq!(panel.views.active, view);
+            assert!(panel.focus_handle.is_focused(window));
+            let target = panel
+                .selected_entry_project_path(cx)
+                .expect("selected file");
+            assert_eq!(target.path.as_unix_str(), "src/lib.rs");
+        });
+    };
+    check(Some(project::project_view::View::Modules), &mut cx);
+    cx.simulate_keystrokes("alt-right");
+    cx.run_until_parked();
+    check(Some(project::project_view::View::Packages), &mut cx);
+    cx.simulate_keystrokes("alt-right");
+    cx.run_until_parked();
+    check(None, &mut cx);
+    cx.simulate_keystrokes("alt-left");
+    cx.run_until_parked();
+    check(Some(project::project_view::View::Packages), &mut cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, cx| {
+        assert!(panel.state.edit_state.is_none());
+        let workspace = panel.workspace.upgrade().expect("workspace");
+        let path = workspace.read(cx).active_project_path(cx).expect("opened");
+        assert_eq!(path.path.as_unix_str(), "src/lib.rs");
+    });
+}
+
+#[gpui::test]
+async fn project_view_virtual_root_cannot_use_old_marks_or_fallback_for_writes(
+    cx: &mut TestAppContext,
+) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    select_path(&panel, "root/src/lib.rs", &mut cx);
+    let (project, id) = panel.update_in(&mut cx, |panel, window, cx| {
+        let item = panel.selection.expect("physical selection");
+        panel.marked_entries = vec![item];
+        panel.choose_view(Some(project::project_view::View::Modules), window, cx);
+        (panel.project.clone(), item.entry_id)
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(SelectFirst);
+    cx.run_until_parked();
+    panel.update_in(&mut cx, |panel, window, cx| {
+        assert!(panel.views.active.is_some());
+        assert!(panel.selected_entry_project_path(cx).is_none());
+        assert!(panel.effective_entries().is_empty());
+        assert!(panel.marked_entries.is_empty());
+        panel.add_entry(false, window, cx);
+        panel.paste(&Paste, window, cx);
+        panel.rename(&Rename, window, cx);
+        panel.delete(&Delete { skip_prompt: true }, window, cx);
+        panel.duplicate(&Duplicate, window, cx);
+        assert!(panel.state.edit_state.is_none());
+    });
+    cx.dispatch_action(Rename);
+    cx.dispatch_action(Duplicate);
+    cx.dispatch_action(Delete { skip_prompt: true });
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    panel.read_with(&cx, |panel, cx| {
+        assert!(panel.state.edit_state.is_none());
+        assert!(panel.selected_entry_project_path(cx).is_none());
+        assert_eq!(
+            project
+                .read(cx)
+                .path_for_entry(id, cx)
+                .expect("intact")
+                .path
+                .as_unix_str(),
+            "src/lib.rs"
+        );
+        let tree = project.read(cx).worktree_for_entry(id, cx).expect("root");
+        assert_eq!(tree.read(cx).child_entries(rel_path("src")).count(), 1);
+    });
+}
+
+#[gpui::test]
+async fn project_view_external_drop_rechecks_the_confirmed_target_after_permission_change(
+    cx: &mut TestAppContext,
+) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    let project = panel.read_with(&cx, |panel, _| panel.project.clone());
+    let fs = project.read_with(&cx, |project, _| project.fs().as_fake());
+    let directory = tempfile::tempdir().expect("drop fixture");
+    let path = directory.path().join("lib.rs");
+    std::fs::write(&path, "// replacement").expect("external sample");
+    fs.insert_tree_from_real_fs(directory.path(), directory.path())
+        .await;
+    select_path(&panel, "root/src", &mut cx);
+    let selected = panel.update_in(&mut cx, |panel, window, cx| {
+        let selected = panel.selection.expect("destination");
+        panel.drop_external_files(&[path], selected.entry_id, window, cx);
+        selected
+    });
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.update(|_, cx| {
+        cx.update_global::<SettingsStore, _>(|settings, cx| {
+            settings
+                .set_local_settings(
+                    selected.worktree_id,
+                    settings::LocalSettingsPath::InWorktree(rel_path("src").into()),
+                    settings::LocalSettingsKind::Settings,
+                    Some(r#"{"read_only_files":["**/lib.rs"]}"#),
+                    cx,
+                )
+                .expect("read only");
+        });
+    });
+    cx.simulate_prompt_answer("Replace");
+    cx.run_until_parked();
+    assert_eq!(
+        fs.load(path!("/root/src/lib.rs").as_ref())
+            .await
+            .expect("original"),
+        "pub struct Record;"
+    );
+}
+
+#[gpui::test]
+async fn project_view_enter_promotes_the_preview_and_focuses_the_file(cx: &mut TestAppContext) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    let workspace = panel.read_with(&cx, |panel, _| {
+        panel.workspace.upgrade().expect("workspace")
+    });
+    let pane = workspace.read_with(&cx, |workspace, _| workspace.active_pane().clone());
+    toggle_expand_dir(&panel, "root/src", &mut cx);
+    select_path(&panel, "root/src/lib.rs", &mut cx);
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    ensure_single_file_is_opened(&workspace, "src/lib.rs", &mut cx);
+    let preview = pane.read_with(&cx, |pane, _| pane.preview_item_id().expect("preview"));
+    cx.update(|window, cx| assert!(panel.read(cx).focus_handle.is_focused(window)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    ensure_single_file_is_opened(&workspace, "src/lib.rs", &mut cx);
+    cx.update(|window, cx| {
+        let pane = pane.read(cx);
+        let item = pane.active_item().expect("active file");
+        assert_eq!(pane.items_len(), 1);
+        assert_eq!(item.item_id(), preview);
+        assert_eq!(pane.preview_item_id(), None);
+        assert!(item.item_focus_handle(cx).contains_focused(window, cx));
+    });
+}
+
+#[gpui::test]
+async fn project_view_filename_edit_keeps_its_cursor_then_escape_restores_tree_focus(
+    cx: &mut TestAppContext,
+) {
+    let (panel, mut cx) = project_view_panel(cx).await;
+    toggle_expand_dir(&panel, "root/src", &mut cx);
+    select_path(&panel, "root/src/lib.rs", &mut cx);
+    cx.simulate_keystrokes("shift-f6");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("alt-right");
+    cx.run_until_parked();
+    panel.update_in(&mut cx, |panel, window, cx| {
+        assert!(panel.views.active.is_none());
+        assert!(panel.state.edit_state.is_some());
+        assert!(panel.filename_editor.focus_handle(cx).is_focused(window));
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    panel.update_in(&mut cx, |panel, window, cx| {
+        assert!(panel.views.active.is_none());
+        assert!(panel.state.edit_state.is_none());
+        assert!(panel.focus_handle.is_focused(window));
+        assert_eq!(
+            panel
+                .selected_entry_project_path(cx)
+                .expect("original")
+                .path
+                .as_unix_str(),
+            "src/lib.rs"
+        );
+    });
+}
+
+#[gpui::test]
+async fn project_view_dropping_a_directory_protects_removed_and_incoming_descendants(
+    cx: &mut TestAppContext,
+) {
+    init_test_with_editor(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({
+            "data":{"existing":{"keep.lock":"unchanged"},"incoming":{"before.txt":"old"}}
+        }),
+        size(px(900.), px(600.)),
+        cx,
+    )
+    .await;
+    let fs = panel.read_with(&cx, |panel, cx| panel.project.read(cx).fs().as_fake());
+    let directory = tempfile::tempdir().expect("external payload");
+    for name in ["existing", "incoming"] {
+        std::fs::create_dir(directory.path().join(name)).expect("fixture");
+    }
+    std::fs::write(directory.path().join("existing/new.txt"), "new").expect("sample");
+    std::fs::write(directory.path().join("incoming/new.lock"), "replacement").expect("sample");
+    fs.insert_tree_from_real_fs(directory.path(), directory.path())
+        .await;
+    cx.update(|_, cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store
+                .set_user_settings(r#"{"read_only_files":["**/*.lock"]}"#, cx)
+                .expect("policy");
+        })
+    });
+    cx.run_until_parked();
+    select_path(&panel, "root/data", &mut cx);
+    let id = panel.read_with(&cx, |panel, _| panel.selection.expect("data").entry_id);
+    for name in ["existing", "incoming"] {
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.drop_external_files(&[directory.path().join(name)], id, window, cx);
+        });
+        cx.run_until_parked();
+        if cx.has_pending_prompt() {
+            cx.simulate_prompt_answer("Replace");
+            cx.run_until_parked();
+        }
+    }
+    assert_eq!(
+        fs.load(path!("/root/data/existing/keep.lock").as_ref())
+            .await
+            .ok()
+            .as_deref(),
+        Some("unchanged")
+    );
+    assert_eq!(
+        fs.load(path!("/root/data/incoming/before.txt").as_ref())
+            .await
+            .ok()
+            .as_deref(),
+        Some("old")
+    );
+    assert!(
+        !fs.is_file(path!("/root/data/incoming/new.lock").as_ref())
+            .await
+    );
+}
+
+#[gpui::test]
+async fn project_view_restriction_retires_visible_rows_and_reloads_only_after_trust(
+    cx: &mut TestAppContext,
+) {
+    use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
+    let (panel, mut cx) = project_view_panel(cx).await;
+    cx.simulate_accessibility_activation();
+    select_path(&panel, "root/src/lib.rs", &mut cx);
+    cx.simulate_keystrokes("alt-right");
+    cx.run_until_parked();
+    assert!(panel_has_accessible_item("Tree", ui::t("Modules"), &mut cx));
+    if cfg!(debug_assertions) {
+        assert!(cx.debug_bounds("project-view-tree").is_some());
+    }
+    let (project, id) = panel.read_with(&cx, |panel, cx| {
+        let target = panel.selected_entry_project_path(cx).expect("actual file");
+        (panel.project.clone(), target.worktree_id)
+    });
+    let toggle = |allow: bool, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let store = project.read(cx).worktree_store();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("store")
+                .update(cx, |trusted, cx| {
+                    let roots = [PathTrust::Worktree(id)].into_iter().collect();
+                    if allow {
+                        trusted.trust(&store, roots, cx);
+                    } else {
+                        trusted.restrict(store.downgrade(), roots, cx);
+                    }
+                });
+        });
+        cx.run_until_parked();
+    };
+    toggle(false, &mut cx);
+    assert!(!panel_has_accessible_item(
+        "Tree",
+        ui::t("Modules"),
+        &mut cx
+    ));
+    assert!(
+        cx.debug_bounds("project-view-tree").is_none(),
+        "restricted rows still shown"
+    );
+    panel.read_with(&cx, |panel, cx| {
+        assert!(panel.selected_entry_project_path(cx).is_none())
+    });
+    toggle(true, &mut cx);
+    assert!(panel_has_accessible_item("Tree", ui::t("Modules"), &mut cx));
+    if cfg!(debug_assertions) {
+        assert!(cx.debug_bounds("project-view-tree").is_some());
+    }
+    project.update(&mut cx, |project, cx| project.remove_worktree(id, cx));
+    cx.run_until_parked();
+    panel.read_with(&cx, |panel, _| {
+        assert!(panel.views.active.is_none(), "no directory remains")
+    });
+}
+
+#[gpui::test]
+async fn project_view_external_drop_cannot_overwrite_unlisted_destinations(
+    cx: &mut TestAppContext,
+) {
+    init_test_with_editor(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({"folder":{"keep.lock":"retained"}}),
+        size(px(900.), px(600.)),
+        cx,
+    )
+    .await;
+    let fs = panel.read_with(&cx, |panel, cx| panel.project.read(cx).fs().as_fake());
+    let directory = tempfile::tempdir().expect("payload");
+    let source = directory.path().join("folder");
+    std::fs::create_dir(&source).expect("test folder");
+    std::fs::write(source.join("new.txt"), "unconfirmed").expect("new file");
+    fs.insert_tree_from_real_fs(directory.path(), directory.path())
+        .await;
+    for settings in [
+        r#"{"file_scan_exclusions":["folder"],"read_only_files":["**/*.lock"]}"#,
+        r#"{"file_scan_exclusions":["folder"],"read_only_files":[]}"#,
+    ] {
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.set_user_settings(settings, cx).expect("policy");
+            })
+        });
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let tree = panel
+                .project
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .expect("worktree");
+            assert!(tree.read(cx).entry_for_path(rel_path("folder")).is_none());
+            let id = tree.read(cx).root_entry().expect("root").id;
+            panel.drop_external_files(std::slice::from_ref(&source), id, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(
+            fs.load(path!("/root/folder/keep.lock").as_ref())
+                .await
+                .ok()
+                .as_deref(),
+            Some("retained"),
+            "unconfirmed replacement for {settings}"
+        );
+        assert!(!fs.is_file(path!("/root/folder/new.txt").as_ref()).await);
+    }
 }

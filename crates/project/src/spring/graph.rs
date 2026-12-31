@@ -559,19 +559,29 @@ impl BeanGraph {
         self.inputs.get(node).map(Vec::as_slice).unwrap_or_default()
     }
 
+    pub(super) fn beans_at(&self, path: &Path, position: Position) -> impl Iterator<Item = usize> {
+        let mut hits = self
+            .locations
+            .get(path)
+            .into_iter()
+            .flatten()
+            .filter_map(move |item| {
+                (item.range.start == position
+                    || (item.range.start..item.range.end).contains(&position))
+                .then_some(item.bean)
+            });
+        let first = hits.next().or_else(|| self.factory_at(path, position));
+        first.into_iter().chain(hits)
+    }
+
     pub fn at(&self, path: &Path, position: Position) -> Option<usize> {
-        let mut hit = None;
-        for item in self.locations.get(path)? {
-            if item.range.start == position
-                || (item.range.start..item.range.end).contains(&position)
-            {
-                if hit.is_some_and(|existing| existing != item.bean) {
-                    return None;
-                }
-                hit = Some(item.bean);
-            }
+        let mut hits = self.beans_at(path, position);
+        let first = hits.next()?;
+        if hits.all(|hit| hit == first) {
+            Some(first)
+        } else {
+            None
         }
-        hit.or_else(|| self.factory_at(path, position))
     }
 
     pub fn search(&self, query: &str, filter: Filter) -> Vec<usize> {

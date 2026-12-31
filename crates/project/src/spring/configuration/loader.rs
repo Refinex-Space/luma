@@ -162,31 +162,26 @@ impl Input {
     fn candidates(&self) -> Result<BTreeMap<PathBuf, (String, Role)>> {
         let mut paths = BTreeMap::new();
         let mut extras = Vec::new();
-        for bean in self.index.beans.iter().filter(|b| !b.test && !b.factory) {
-            let mut relevant = bean.injections.iter().any(|p| p.value);
-            for annotation in &bean.annotations {
-                if matches!(
-                    annotation.ty.as_str(),
-                    "org.springframework.boot.context.properties.ConfigurationProperties"
-                        | "org.springframework.boot.context.properties.EnableConfigurationProperties"
-                        | "org.springframework.context.annotation.PropertySource"
-                        | "org.springframework.context.annotation.PropertySources"
-                ) {
-                    relevant = true;
-                    if annotation.ty == "org.springframework.context.annotation.PropertySource" {
-                        for name in annotation
-                            .attributes
-                            .get("value")
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|v| property_source(&v.name))
-                        {
-                            extras.push((bean.module.as_str(), name));
-                        }
-                    }
+        for bean in self
+            .index
+            .beans
+            .iter()
+            .filter(|bean| bean.has_configuration_bindings())
+        {
+            for annotation in bean.annotations.iter().filter(|annotation| {
+                annotation.ty == "org.springframework.context.annotation.PropertySource"
+            }) {
+                for name in annotation
+                    .attributes
+                    .get("value")
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| property_source(&v.name))
+                {
+                    extras.push((bean.module.as_str(), name));
                 }
             }
-            if relevant && self.eligible(&bean.location.path) {
+            if self.eligible(&bean.location.path) {
                 paths.insert(
                     bean.location.path.clone(),
                     (bean.module.clone(), Role::Java),

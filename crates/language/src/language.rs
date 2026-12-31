@@ -19,10 +19,12 @@ pub mod modeline;
 mod outline;
 pub mod proto;
 mod runnable;
+pub mod structural;
 mod syntax_map;
 mod task_context;
 mod text_diff;
 mod toolchain;
+pub mod value_flow;
 
 #[cfg(test)]
 pub mod buffer_tests;
@@ -111,7 +113,8 @@ pub use available_languages::AvailableLanguage;
 pub use buffer::Operation;
 pub use buffer::*;
 pub use declarations::{
-    Declaration, buffer_declarations, declarations, is_type_declaration, supports_declarations,
+    Declaration, buffer_declarations, declaration_at, declarations, is_type_declaration,
+    java_annotation_names, java_declaration_fingerprint, supports_declarations,
 };
 pub use diagnostic::{
     Diagnostic, DiagnosticMessage, DiagnosticSourceKind, RelatedInformation, RelatedLocation,
@@ -146,7 +149,11 @@ pub fn with_parser<F, R>(func: F) -> R
 where
     F: FnOnce(&mut Parser) -> R,
 {
-    let mut parser = PARSERS.lock().pop().unwrap_or_else(|| {
+    with_parser_from_pool(&PARSERS, func)
+}
+
+fn with_parser_from_pool<R>(pool: &Mutex<Vec<Parser>>, func: impl FnOnce(&mut Parser) -> R) -> R {
+    let mut parser = pool.lock().pop().unwrap_or_else(|| {
         let mut parser = Parser::new();
         parser
             .set_wasm_store(WasmStore::new(&WASM_ENGINE).unwrap())
@@ -161,7 +168,7 @@ where
     parser.reset();
     parser.set_included_ranges(&[]).unwrap();
     let result = func(&mut parser);
-    PARSERS.lock().push(parser);
+    pool.lock().push(parser);
     result
 }
 
@@ -1592,6 +1599,16 @@ impl CodeLabelExt for CodeLabel {
         let runs = highlight_id
             .map(|highlight_id| vec![(0..label_length, highlight_id)])
             .unwrap_or_default();
+        let java = language.is_some_and(|language| language.name().as_ref() == "Java");
+        if java && let Some(text) = java_completion_label(item) {
+            // JDT searches the whole signature, but only the identifier is the
+            // fixed name column. The provider filter stays on CompletionSource.
+            return CodeLabel {
+                text,
+                runs,
+                filter_range: 0..label_length,
+            };
+        }
         let text = if let Some(detail) = item.detail.as_deref().filter(|detail| detail != label) {
             format!("{label} {detail}")
         } else if let Some(description) = item
@@ -1614,6 +1631,43 @@ impl CodeLabelExt for CodeLabel {
             runs,
             filter_range,
         }
+    }
+}
+
+fn java_completion_label(item: &lsp::CompletionItem) -> Option<String> {
+    let details = item.label_details.as_ref()?;
+    let label = &item.label;
+    let detail = item.detail.as_deref()?;
+    match item.kind? {
+        lsp::CompletionItemKind::METHOD | lsp::CompletionItemKind::CONSTRUCTOR => {
+            let parameters = details.detail.as_deref()?;
+            if !parameters.starts_with('(') || !parameters.ends_with(')') {
+                return None;
+            }
+            let (qualified, tail) = detail.split_once(parameters)?;
+            let (owner, name) = qualified.rsplit_once('.')?;
+            if name != label || owner.is_empty() {
+                return None;
+            }
+            let mut text = format!("{name}{parameters}{tail}");
+            let return_type = details
+                .description
+                .as_deref()
+                .map(|ty| ty.split_once('<').map_or(ty, |(generic, _)| generic));
+            if Some(owner) != return_type {
+                text.push_str("  ");
+                text.push_str(owner);
+            }
+            Some(text)
+        }
+        lsp::CompletionItemKind::CLASS
+        | lsp::CompletionItemKind::INTERFACE
+        | lsp::CompletionItemKind::ENUM => {
+            let package = details.description.as_deref()?;
+            (detail.rsplit_once('.') == Some((package, label.as_str())))
+                .then(|| format!("{label}  {package}"))
+        }
+        _ => None,
     }
 }
 
@@ -1804,6 +1858,12 @@ pub fn rust_lang() -> Arc<Language> {
 #[cfg(any(test, feature = "test-support"))]
 pub fn json_lang() -> Arc<Language> {
     test_language("json", tree_sitter_json::LANGUAGE.into())
+}
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
+pub fn keybinding_context_lang() -> Arc<Language> {
+    test_language("zed-keybind-context", tree_sitter_rust::LANGUAGE.into())
 }
 
 #[doc(hidden)]
@@ -2052,10 +2112,9 @@ mod tests {
 
         let rust_language: TsLanguage = tree_sitter_rust::LANGUAGE.into();
 
-        // Drain the shared pool so this test sees a deterministic LIFO order:
-        // the parser we push at the end of the first `with_parser` call is the
-        // one we pop at the start of the second call.
-        PARSERS.lock().clear();
+        // A parallel parse can return a different grammar between these two
+        // checkouts. A private pool guarantees that we reuse the cancelled parser.
+        let pool = Mutex::new(Vec::new());
 
         // Large enough that tree-sitter invokes the progress callback before
         // the parse completes; otherwise the cancellation never fires.
@@ -2067,7 +2126,7 @@ mod tests {
         // and/or non-empty parse stack), and the next call to
         // `parse_with_options` will *resume* that parse unless the parser is
         // reset first.
-        let cancelled = with_parser(|parser| {
+        let cancelled = with_parser_from_pool(&pool, |parser| {
             parser.set_language(&rust_language).unwrap();
             let bytes = large_input.as_bytes();
             let mut break_immediately = |_: &_| ControlFlow::Break(());
@@ -2095,7 +2154,9 @@ mod tests {
         // would mask the very bug we're checking for. Instead we rely on the
         // language being preserved across `parser.reset()` (it is) and verify
         // that `with_parser` itself produces a clean parser for the next user.
-        let tree = with_parser(|parser| {
+        assert_eq!(pool.lock().len(), 1);
+        let tree = with_parser_from_pool(&pool, |parser| {
+            assert!(pool.lock().is_empty());
             let bytes = small_input.as_bytes();
             parser
                 .parse_with_options(
@@ -2332,6 +2393,71 @@ mod tests {
             format!("{error:#}"),
             r#"Error loading overrides.scm: language LanguageName("Rust") has overrides in config not in query: "string""#
         );
+    }
+
+    #[test]
+    fn java_completion_labels_preserve_the_filter_signature_and_owner() {
+        let java = Language::new(
+            LanguageConfig {
+                name: "Java".into(),
+                ..Default::default()
+            },
+            None,
+        );
+        for (kind, name, detail, parameters, description, expected) in [
+            (
+                lsp::CompletionItemKind::METHOD,
+                "valueOf",
+                "String.valueOf(long l) : String",
+                Some("(long l)"),
+                "String",
+                "valueOf(long l) : String",
+            ),
+            (
+                lsp::CompletionItemKind::METHOD,
+                "get",
+                "List.get(int index) : String",
+                Some("(int index)"),
+                "String",
+                "get(int index) : String  List",
+            ),
+            (
+                lsp::CompletionItemKind::METHOD,
+                "of",
+                "List.of(E e1, E e2) : List<E>",
+                Some("(E e1, E e2)"),
+                "List<E>",
+                "of(E e1, E e2) : List<E>",
+            ),
+            (
+                lsp::CompletionItemKind::CLASS,
+                "Date",
+                "java.util.Date",
+                None,
+                "java.util",
+                "Date  java.util",
+            ),
+        ] {
+            let item = lsp::CompletionItem {
+                kind: Some(kind),
+                label: name.into(),
+                // Captured JDT proposals include the entire signature in filterText.
+                filter_text: parameters.map(|args| format!("{name}{args} : {description}")),
+                detail: Some(detail.into()),
+                label_details: Some(lsp::CompletionItemLabelDetails {
+                    detail: parameters.map(str::to_owned),
+                    description: Some(description.into()),
+                }),
+                ..Default::default()
+            };
+            let label = CodeLabel::fallback_for_completion(&item, Some(&java));
+            assert_eq!(label.text, expected);
+            assert_eq!(label.filter_range, 0..name.len());
+            assert_eq!(
+                CodeLabel::fallback_for_completion(&item, None).text,
+                format!("{name} {detail}")
+            );
+        }
     }
 
     #[gpui::test]

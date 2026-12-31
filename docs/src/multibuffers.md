@@ -1,11 +1,11 @@
 ---
-title: Multibuffers - Edit Multiple Files at Once in Zed
-description: Edit multiple files simultaneously in Zed using multibuffers. Combine with multi-cursor for fast cross-file refactoring.
+title: Multibuffers - Edit Multiple Files at Once in Luma
+description: Edit multiple files simultaneously in Luma using multibuffers. Combine with multi-cursor for fast cross-file refactoring.
 ---
 
 # Multibuffers
 
-One of the superpowers Zed gives you is the ability to edit multiple files simultaneously. When combined with multiple cursors, this makes wide-ranging refactors significantly faster.
+A multibuffer shows excerpts from several files in one tab. Edits to an excerpt change the corresponding source file.
 
 ## Editing in a multibuffer
 
@@ -18,11 +18,11 @@ One of the superpowers Zed gives you is the ability to edit multiple files simul
   ></iframe>
 </div>
 
-Editing a multibuffer is the same as editing a normal file. Changes you make will be reflected in the open copies of that file in the rest of the editor, and you can save all files with {#action workspace::Save} (bound to `cmd-s` on macOS, `ctrl-s` on Windows/Linux, or `:w` in Vim mode).
+Changes in a multibuffer also appear in the open source files. Press {#kb workspace::SaveAll} to save all modified files. In Vim mode, `:w` saves the current buffer.
 
-When in a multibuffer, it is often useful to use multiple cursors to edit every file simultaneously. If you want to edit a few instances, you can select them with the mouse (`option-click` on macOS, `alt-click` on Windows/Linux) or the keyboard. `cmd-d` on macOS, `ctrl-d` on Windows/Linux, or `gl` in Vim mode will select the next match of the word under the cursor.
+To select the next occurrence of the word under the caret, press {#kb editor::SelectNext} (`g l` in Vim mode). To add cursors with the mouse, use `Option+Click` on macOS or `Alt+Click` on Windows and Linux.
 
-When you want to edit all matches you can select them by running the {#action editor::SelectAllMatches} command (`cmd-shift-l` on macOS, `ctrl-shift-l` on Windows/Linux, or `g a` in Vim mode).
+Press {#kb editor::SelectAllMatches} (`g a` in Vim mode) to select all matches.
 
 ## Navigating to the Source File
 
@@ -32,14 +32,14 @@ Additionally, if you prefer to use the mouse and would like to double-click on a
 
 ## Project search
 
-To start a search run the {#action pane::DeploySearch} command (`cmd-shift-f` on macOS, `ctrl-shift-f` on Windows/Linux, or `g/` in Vim mode). After the search has completed, the results will be shown in a new multibuffer. There will be one excerpt for each matching line across the whole project.
+Press {#kb search::FindInFiles} and enter your query. Choose **Open Results in Editor** to review a read-only tab, or press {#kb search::OpenResults} to keep results in the Find panel. To edit matching excerpts in a project search multibuffer, run {#action pane::DeploySearch} (`g /` in Vim mode).
 
 ## Diagnostics
 
-If you have a language server installed, the diagnostics pane can show you all errors across your project. You can open it by clicking on the icon in the status bar, or running the {#action diagnostics::Deploy} command (`cmd-shift-m` on macOS, `ctrl-shift-m` on Windows/Linux, or `:clist` in Vim mode).
+Run {#action diagnostics::Deploy} (`:clist` in Vim mode) to review project diagnostics in a multibuffer. To navigate a list of reports by file, press {#kb diagnostics::ToggleProblems} to open [Problems](./diagnostics.md#problems).
 
 ## Find References
 
-If you have a language server installed, you can find all references to the symbol under the cursor with the {#action editor::FindAllReferences} command (`cmd-click` on macOS, `ctrl-click` on Windows/Linux, or `g A` in Vim mode).
+With a language server available, press {#kb editor::FindAllReferences} (`g A` in Vim mode) to find references to the symbol under the caret.
 
 Depending on your language server, commands like {#action editor::GoToDefinition} and {#action editor::GoToTypeDefinition} will also open a multibuffer if there are multiple possible definitions.

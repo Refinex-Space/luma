@@ -1,19 +1,19 @@
 ---
 title: All Settings
-description: "Complete reference for all Zed settings."
+description: "Find Luma preferences, their defaults and file formats."
 ---
 
 # All Settings
 
-This is the complete reference for all Zed settings.
+Use this reference to look up settings, defaults and accepted values in Luma.
 
 You may also want to change your [theme](../themes.md), configure your [key bindings](../key-bindings.md), set up [tasks](../tasks.md), or install [extensions](../extensions.md).
 
 # Settings
 
-The sections below document supported Zed settings.
-Open the Settings Editor with {#action zed::OpenSettings} and search for a setting, or add the JSON configuration to your `settings.json`.
-Defaults shown here are the top-level defaults; language, platform, and release-channel overrides can change them.
+Open [Settings](../configuring-zed.md) with {#kb zed::OpenSettings}. Select the scope, search for a setting, then choose **Apply** to save or **OK** to save and close. The examples show the corresponding `settings.json` entries.
+
+Language, platform and release-channel overrides can change these defaults.
 
 ## Accessible Mode {#accessible-mode}
 
@@ -542,86 +542,6 @@ Note that a save will be triggered when an unsaved tab is closed, even if this i
 
 `boolean` values
 
-## Base Keymap
-
-- Description: Base key bindings scheme. Base keymaps can be overridden with user keymaps.
-- Setting: `base_keymap`
-- Default: `Zed`
-
-**Options**
-
-1. Zed
-
-```json [settings]
-{
-  "base_keymap": "Zed"
-}
-```
-
-2. VS Code
-
-```json [settings]
-{
-  "base_keymap": "VSCode"
-}
-```
-
-3. Atom
-
-```json [settings]
-{
-  "base_keymap": "Atom"
-}
-```
-
-4. JetBrains
-
-```json [settings]
-{
-  "base_keymap": "JetBrains"
-}
-```
-
-5. Sublime Text
-
-```json [settings]
-{
-  "base_keymap": "SublimeText"
-}
-```
-
-6. TextMate
-
-```json [settings]
-{
-  "base_keymap": "TextMate"
-}
-```
-
-7. Emacs
-
-```json [settings]
-{
-  "base_keymap": "Emacs"
-}
-```
-
-8. Cursor
-
-```json [settings]
-{
-  "base_keymap": "Cursor"
-}
-```
-
-9. None
-
-```json [settings]
-{
-  "base_keymap": "None"
-}
-```
-
 ## Buffer Font Family
 
 - Description: The name of a font to use for rendering text in the editor.
@@ -775,11 +695,11 @@ Search for **Code Lens** in the Settings Editor. By default, supported language 
 }
 ```
 
-## Command Palette
+## Find Action {#command-palette}
 
 ### Use Command History
 
-- Description: Whether to use command history ranking for sorting in the command palette.
+- Description: Show recently run actions first when you open **Find Action**. This setting also controls history ranking for Vim commands.
 - Setting: `command_palette.use_command_history`
 - Default: `true`
 
@@ -3596,7 +3516,7 @@ Numbers from `6` to `100` pixels, inclusive.
 ## Hidden Files {#hidden-files}
 
 - Setting: `hidden_files`
-- Description: Treat files and folders matching these glob patterns as hidden, including files inside matching folders. To [hide these entries](../project-panel.md#hiding-files), run `project panel: toggle hide hidden` from the command palette or set `project_panel.hide_hidden` to `true`.
+- Description: Treat files and folders matching these glob patterns as hidden, including files inside matching folders. To [hide these entries](../project-panel.md#hiding-files), run `project panel: toggle hide hidden` from **Find Action** or set `project_panel.hide_hidden` to `true`.
 - Default:
 
 ```json [settings]
@@ -3801,7 +3721,7 @@ Inherited patterns are inserted at `"..."`, and duplicates keep their first occu
 
 **Options**
 
-Run the {#action icon_theme_selector::Toggle} action in the command palette to see a current list of valid icon theme names.
+Run the {#action icon_theme_selector::Toggle} action in **Find Action** to see a current list of valid icon theme names.
 
 ### Light
 
@@ -3811,7 +3731,7 @@ Run the {#action icon_theme_selector::Toggle} action in the command palette to s
 
 **Options**
 
-Run the {#action icon_theme_selector::Toggle} action in the command palette to see a current list of valid icon theme names.
+Run the {#action icon_theme_selector::Toggle} action in **Find Action** to see a current list of valid icon theme names.
 
 ## Image Viewer
 
@@ -6047,28 +5967,9 @@ See Buffer Font Features
 
 ## Terminal: Detect Virtual Environments {#terminal-detect_venv}
 
-- Description: Activate the [Python Virtual Environment](https://docs.python.org/3/library/venv.html), if one is found, in the terminal's working directory (as resolved by the `working_directory` setting), automatically activating the virtual environment.
-- Setting: `detect_venv`
-- Default:
+Use **Terminal → Detect Virtual Environment** to control activation of the active Python toolchain when opening a terminal. See [Python virtual environment detection](../terminal.md#python-virtual-environment-detection).
 
-```json [settings]
-{
-  "terminal": {
-    "detect_venv": {
-      "on": {
-        // Default directories to search for virtual environments, relative
-        // to the current working directory. We recommend overriding this
-        // in your project's settings, rather than globally.
-        "directories": [".env", "env", ".venv", "venv"],
-        // Can also be `csh`, `fish`, and `nushell`
-        "activate_script": "default"
-      }
-    }
-  }
-}
-```
-
-Disable with:
+The default is on. `detect_venv.on.conda_manager` accepts `"auto"`, `"conda"`, `"mamba"` and `"micromamba"`. To disable automatic activation, use the following setting.
 
 ```json [settings]
 {
@@ -6077,8 +5978,6 @@ Disable with:
   }
 }
 ```
-
-`detect_venv.on.conda_manager` selects the Conda manager: `"auto"` (default), `"conda"`, `"mamba"`, or `"micromamba"`.
 
 ### Terminal: Scroll Multiplier
 
@@ -6426,7 +6325,7 @@ Where subpixel rendering is unavailable, Zed renders text in grayscale.
 
 **Options**
 
-Run the {#action theme_selector::Toggle} action in the command palette to see a current list of valid theme names.
+Run the {#action theme_selector::Toggle} action in **Find Action** to see a current list of valid theme names.
 
 ### Light
 
@@ -6436,7 +6335,7 @@ Run the {#action theme_selector::Toggle} action in the command palette to see a 
 
 **Options**
 
-Run the {#action theme_selector::Toggle} action in the command palette to see a current list of valid theme names.
+Run the {#action theme_selector::Toggle} action in **Find Action** to see a current list of valid theme names.
 
 ## Title Bar
 
@@ -7605,7 +7504,7 @@ Example:
 }
 ```
 
-To preview and enable a settings profile, open the command palette via {#kb command_palette::Toggle} and search for {#action settings_profile_selector::Toggle}.
+To preview and enable a settings profile, press {#kb search::FindAction} and run {#action settings_profile_selector::Toggle}.
 
 ## Platform and Release-Channel Overrides {#platform-and-release-channel-overrides}
 
@@ -7614,7 +7513,7 @@ Apply settings only on a specific operating system or release channel by nesting
 - `stable` or `preview`: applies only to that release channel.
 - `linux`, `macos`, or `windows`: applies only to that operating system.
 
-When the same setting is set in several places, Zed applies them in this order, with later layers taking precedence:
+Luma applies the following layers in order. A later layer can override an earlier one.
 
 1. Top-level user settings
 2. The block for the current release channel
@@ -7638,7 +7537,7 @@ The [Per-Release Channel Overrides](../configuring-zed.md#per-release-channel-ov
 ## An example configuration:
 
 ```json [settings]
-// ~/.config/zed/settings.json
+// ~/.config/luma/settings.json
 {
   "theme": "cave-light",
   "tab_size": 2,

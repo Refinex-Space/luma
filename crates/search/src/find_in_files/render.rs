@@ -16,6 +16,7 @@ impl ContextLabel for SearchContext {
     fn label(self) -> &'static str {
         match self {
             Self::Anywhere => ui::t("Anywhere"),
+            Self::Structural => ui::t("Structural Search"),
             Self::Code => ui::t("Except comments and strings"),
             Self::Comments => ui::t("In comments"),
             Self::Strings => ui::t("In string literals"),
@@ -67,6 +68,9 @@ fn field_body(field: &Entity<Editor>, cx: &App) -> Div {
 
 impl FindDialog {
     fn toggle(&mut self, option: SearchOptions, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context == SearchContext::Structural {
+            return;
+        }
         self.options.toggle(option);
         self.schedule(window, cx);
     }
@@ -90,11 +94,7 @@ impl FindDialog {
     }
 
     fn render_header(&self, compact: bool, window: &Window, cx: &mut Context<Self>) -> Div {
-        let title = if self.replace {
-            ui::t("Replace in Files")
-        } else {
-            ui::t("Find in Files")
-        };
+        let title = self.title();
         let waiting = matches!(self.phase, Phase::Waiting | Phase::Scanning);
         let matches = self.results.hits.len();
         let status = if waiting && matches == 0 {
@@ -200,6 +200,7 @@ impl FindDialog {
                     };
                     for context in [
                         SearchContext::Anywhere,
+                        SearchContext::Structural,
                         SearchContext::Code,
                         SearchContext::Comments,
                         SearchContext::Strings,
@@ -215,6 +216,17 @@ impl FindDialog {
                             move |window, cx| {
                                 dialog.update(cx, |this, cx| {
                                     this.context = context;
+                                    this.query.update(cx, |editor, cx| {
+                                        editor.set_placeholder_text(
+                                            if context == SearchContext::Structural {
+                                                ui::t("Code pattern · call($value$)")
+                                            } else {
+                                                ui::t("Find")
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    });
                                     this.schedule(window, cx);
                                 });
                             },
@@ -359,41 +371,70 @@ impl FindDialog {
                     }
                 }),
             )
-            .when(!replace, |row| {
-                row.children(
-                    [
-                        SearchOption::CaseSensitive,
-                        SearchOption::WholeWord,
-                        SearchOption::Regex,
-                    ]
-                    .map(|option| {
-                        let flag = option.as_options();
-                        icon_button(option.label(), option.icon(), option.label())
-                            .toggle_state(self.options.contains(flag))
-                            .tooltip(move |_, cx| {
-                                Tooltip::for_action(option.label(), option.to_toggle_action(), cx)
-                            })
-                            .on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.toggle(flag, window, cx)
-                                }),
+            .when(
+                !replace && self.context == SearchContext::Structural,
+                |row| {
+                    let name = self
+                        .current
+                        .as_ref()
+                        .and_then(|buffer| buffer.read(cx).language())
+                        .map(|language| language.name().to_string())
+                        .unwrap_or_else(|| ui::t("No language").to_owned());
+                    row.child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Icon::new(IconName::Code)
+                                    .size(IconSize::Small)
+                                    .color(Color::Accent),
                             )
-                    }),
-                )
-            })
-            .when(replace, |row| {
-                row.child(
-                    Checkbox::new("preserve-case", self.preserve_case.into())
-                        .label(ui::t("Preserve case"))
-                        .label_size(LabelSize::Small)
-                        .disabled(self.options.contains(SearchOptions::REGEX))
-                        .on_click(cx.listener(|this, checked: &ToggleState, _, cx| {
-                            this.preserve_case = checked.selected();
-                            this.cancel_confirmation(cx);
-                            this.update_replacement_preview(cx);
-                        })),
-                )
-            })
+                            .child(Label::new(name).size(LabelSize::Small).color(Color::Accent)),
+                    )
+                },
+            )
+            .when(
+                !replace && self.context != SearchContext::Structural,
+                |row| {
+                    row.children(
+                        [
+                            SearchOption::CaseSensitive,
+                            SearchOption::WholeWord,
+                            SearchOption::Regex,
+                        ]
+                        .map(|option| {
+                            let flag = option.as_options();
+                            icon_button(option.label(), option.icon(), option.label())
+                                .toggle_state(self.options.contains(flag))
+                                .tooltip(move |_, cx| {
+                                    Tooltip::for_action(
+                                        option.label(),
+                                        option.to_toggle_action(),
+                                        cx,
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle(flag, window, cx)
+                                }))
+                        }),
+                    )
+                },
+            )
+            .when(
+                replace && self.context != SearchContext::Structural,
+                |row| {
+                    row.child(
+                        Checkbox::new("preserve-case", self.preserve_case.into())
+                            .label(ui::t("Preserve case"))
+                            .label_size(LabelSize::Small)
+                            .disabled(self.options.contains(SearchOptions::REGEX))
+                            .on_click(cx.listener(|this, checked: &ToggleState, _, cx| {
+                                this.preserve_case = checked.selected();
+                                this.cancel_confirmation(cx);
+                                this.update_replacement_preview(cx);
+                            })),
+                    )
+                },
+            )
     }
 
     fn render_scopes(&self, compact: bool, cx: &Context<Self>) -> Div {
@@ -448,7 +489,11 @@ impl FindDialog {
                             IconName::FileIgnored,
                             ui::t("Include Ignored"),
                         )
-                        .toggle_state(self.options.contains(SearchOptions::INCLUDE_IGNORED))
+                        .disabled(self.context == SearchContext::Structural)
+                        .toggle_state(
+                            self.context != SearchContext::Structural
+                                && self.options.contains(SearchOptions::INCLUDE_IGNORED),
+                        )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle(SearchOptions::INCLUDE_IGNORED, window, cx)
                         })),
@@ -620,10 +665,11 @@ impl FindDialog {
                 .when(self.replace, |el| {
                     el.child(
                         Checkbox::new(("find-include", index), (!hit.excluded).into())
+                            .disabled(self.phase == Phase::Invalid)
                             .tooltip(Tooltip::text(ui::t("Include in replacement")))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.toggle_excluded(first, cx);
+                                this.toggle_excluded(first, window, cx);
                                 this.select(first, window, cx);
                             })),
                     )
@@ -677,6 +723,37 @@ impl FindDialog {
 
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.results.hits.is_empty() {
+            if self.problem_in_results()
+                && let Some(reason) = self.message(cx)
+            {
+                return v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .p_3()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Warning)
+                            .size(IconSize::XLarge)
+                            .color(Color::Warning),
+                    )
+                    .child(
+                        div()
+                            .id("find-empty-problem")
+                            .debug_selector(|| "find-empty-problem".into())
+                            .role(Role::Alert)
+                            .aria_label(reason.clone())
+                            .min_h_0()
+                            .max_h(rems(7.))
+                            .max_w_full()
+                            .overflow_y_scroll()
+                            .whitespace_normal()
+                            .child(Label::new(reason).text_center()),
+                    )
+                    .into_any_element();
+            }
             let (icon, message) = match self.phase {
                 Phase::Waiting | Phase::Scanning => {
                     (IconName::MagnifyingGlass, ui::t("Searching…"))
@@ -726,15 +803,30 @@ impl FindDialog {
         .into_any_element()
     }
 
+    fn problem_in_results(&self) -> bool {
+        self.results.hits.is_empty()
+            && matches!(
+                self.phase,
+                Phase::Invalid | Phase::Incomplete | Phase::Cancelled
+            )
+    }
+
     fn render_footer(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let colors = cx.theme().colors();
-        let selected = self.results.selected();
+        let selected = self
+            .results
+            .selected()
+            .filter(|_| self.phase != Phase::Invalid);
         let count = self
             .results
             .hits
             .len()
             .saturating_sub(self.results.excluded);
-        let warning = self.message(cx);
+        let warning = if self.problem_in_results() {
+            None
+        } else {
+            self.message(cx)
+        };
         let expanded = self.confirming;
         v_flex()
             .flex_none()
@@ -776,6 +868,7 @@ impl FindDialog {
                         .child(
                             Button::new("find-confirm-all", ui::t("Replace all"))
                                 .style(ButtonStyle::Tinted(TintColor::Accent))
+                                .disabled(!self.can_run(Operation::All, cx))
                                 .end_icon(Icon::new(IconName::Return).size(IconSize::Small))
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.confirm_all(window, cx)),
@@ -805,33 +898,42 @@ impl FindDialog {
                             h_flex()
                                 .min_w_0()
                                 .gap_1()
-                                .child(
-                                    icon_button(
-                                        "find-pin",
-                                        IconName::Pin,
-                                        ui::t("Show in Find Window"),
-                                    )
-                                    .disabled(!self.can_run(Operation::Open, cx))
-                                    .tooltip(|_, cx| {
-                                        Tooltip::for_action(
-                                            ui::t("Show in Find Window"),
-                                            &OpenResults,
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| this.pin_results(window, cx),
-                                    )),
-                                )
-                                .when(!compact, |row| {
+                                .when(self.context != SearchContext::Structural, |row| {
                                     row.child(
-                                        Button::new("find-pin-label", ui::t("Show in Find Window"))
+                                        icon_button(
+                                            "find-pin",
+                                            IconName::Pin,
+                                            ui::t("Show in Find Window"),
+                                        )
+                                        .disabled(!self.can_run(Operation::Open, cx))
+                                        .tooltip(|_, cx| {
+                                            Tooltip::for_action(
+                                                ui::t("Show in Find Window"),
+                                                &OpenResults,
+                                                cx,
+                                            )
+                                        })
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.pin_results(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .when(!compact, |row| {
+                                        row.child(
+                                            Button::new(
+                                                "find-pin-label",
+                                                ui::t("Show in Find Window"),
+                                            )
                                             .label_size(LabelSize::Small)
                                             .disabled(!self.can_run(Operation::Open, cx))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.pin_results(window, cx)
-                                            })),
-                                    )
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.pin_results(window, cx)
+                                                }),
+                                            ),
+                                        )
+                                    })
                                 })
                                 .child(
                                     icon_button(
@@ -844,6 +946,24 @@ impl FindDialog {
                                         |this, _, window, cx| this.run(Operation::Open, window, cx),
                                     )),
                                 )
+                                .when(
+                                    self.context == SearchContext::Structural && !compact,
+                                    |row| {
+                                        row.child(
+                                            Button::new(
+                                                "open-structural-results",
+                                                ui::t("Open Results in Editor"),
+                                            )
+                                            .label_size(LabelSize::Small)
+                                            .disabled(!self.can_run(Operation::Open, cx))
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.run(Operation::Open, window, cx)
+                                                }),
+                                            ),
+                                        )
+                                    },
+                                )
                                 .when(self.replace && self.results.excluded > 0, |row| {
                                     row.child(
                                         Button::new(
@@ -853,6 +973,7 @@ impl FindDialog {
                                         )
                                         .label_size(LabelSize::Small)
                                         .tooltip(Tooltip::text(ui::t("Include all")))
+                                        .disabled(self.phase == Phase::Invalid)
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.cancel_confirmation(cx);
@@ -941,6 +1062,7 @@ impl Render for FindDialog {
             + if self.message(cx).is_some() { 1.5 } else { 0. };
         let preview_height = (height * 0.32).min(height - window.rem_size() * reserved);
         let preview = self.show_preview
+            && self.phase != Phase::Invalid
             && !self.results.hits.is_empty()
             && preview_height >= window.rem_size() * 4.;
         let layout = (
@@ -960,11 +1082,7 @@ impl Render for FindDialog {
         v_flex()
             .id("find-in-files")
             .role(Role::Dialog)
-            .aria_label(if self.replace {
-                ui::t("Replace in Files")
-            } else {
-                ui::t("Find in Files")
-            })
+            .aria_label(self.title())
             .debug_selector(|| "find-in-files".into())
             .elevation_3(cx)
             .w(width)
@@ -1011,8 +1129,8 @@ impl Render for FindDialog {
                     this.run(Operation::All, window, cx)
                 }),
             )
-            .on_action(cx.listener(|this, _: &ToggleExcluded, _, cx| {
-                this.toggle_excluded(this.results.selected, cx)
+            .on_action(cx.listener(|this, _: &ToggleExcluded, window, cx| {
+                this.toggle_excluded(this.results.selected, window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &ResetFilters, window, cx| this.reset_filters(window, cx)),

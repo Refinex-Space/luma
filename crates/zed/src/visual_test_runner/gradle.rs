@@ -77,7 +77,13 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
             && paths::data_dir().starts_with(&home),
         "Expected isolated UI settings and storage"
     );
-    ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+    ui::i18n::init(
+        if root.join("app/build.gradle").is_file() && output.ends_with("wide") {
+            ui::i18n::Locale::English
+        } else {
+            ui::i18n::Locale::SimplifiedChinese
+        },
+    );
     run_visual_tests(root, false)
 }
 
@@ -97,10 +103,25 @@ pub(super) fn preview(
     cx.update_global::<settings::SettingsStore, _>(|store, cx| {
         store.set_user_settings(&settings.to_string(), cx).result()
     })?;
+    let composite = root.join("app/build.gradle").is_file();
     let project = cx.update(|cx| {
         trusted_worktrees::init(Default::default(), cx);
         debugger_ui::init(cx);
-        Project::local(
+        if composite {
+            cx.clear_key_bindings();
+            for asset in [
+                settings::DEFAULT_KEYMAP_PATH,
+                settings::SPECIFIC_OVERRIDES_KEYMAP_PATH,
+            ] {
+                let mut bindings =
+                    settings::KeymapFile::load_asset_allow_partial_failure(asset, cx)?;
+                for binding in &mut bindings {
+                    binding.set_meta(settings::KeybindSource::Default.meta());
+                }
+                cx.bind_keys(bindings);
+            }
+        }
+        anyhow::Ok(Project::local(
             app_state.client.clone(),
             app_state.managed_resources.clone(),
             app_state.user_store.clone(),
@@ -112,12 +133,17 @@ pub(super) fn preview(
                 watch_global_configs: false,
             },
             cx,
-        )
-    });
+        ))
+    })?;
     let project = add_visual_worktree(project, root, cx)?;
+    let anchor = if composite {
+        "app/build.gradle"
+    } else {
+        "app/build.gradle.kts"
+    };
     let (tree, store, trust) = wait_for(cx, 10, "the Gradle worktree", |cx| {
         let project = project.read(cx);
-        let Some(path) = project.find_project_path(root.join("app/build.gradle.kts"), cx) else {
+        let Some(path) = project.find_project_path(root.join(anchor), cx) else {
             return Ok(None);
         };
         Ok(project.entry_for_path(&path, cx).map(|_| {
@@ -138,7 +164,15 @@ pub(super) fn preview(
             )
         });
     let model = project.update(cx, |project, cx| {
-        project.set_gradle_project_for_test(tree, root.to_owned(), &report, cx)
+        if composite {
+            project.replay_gradle_composite_for_test(
+                root.to_owned(),
+                root.parent().context("Report directory")?,
+                cx,
+            )
+        } else {
+            project.set_gradle_project_for_test(tree, root.to_owned(), &report, cx)
+        }
     })?;
     let compact = output.ends_with("compact");
     let width = if compact { 560. } else { 1280. };
@@ -169,7 +203,12 @@ pub(super) fn preview(
         compact,
         output,
     };
-    if let Err(error) = probe.exercise(cx) {
+    let result = if composite {
+        probe.composite(cx)
+    } else {
+        probe.exercise(cx)
+    };
+    if let Err(error) = result {
         probe.capture("failed", cx)?;
         return Err(error);
     }
@@ -186,7 +225,14 @@ struct Probe<'a> {
 
 impl Probe<'_> {
     fn capture(&self, name: &str, cx: &mut VisualTestAppContext) -> Result<()> {
-        cx.update_window(self.handle.into(), |_, window, _| window.refresh())?;
+        cx.update_window(self.handle.into(), |_, window, _| {
+            ensure!(
+                !window.is_window_active(),
+                "Unexpected activation at {name}"
+            );
+            window.refresh();
+            anyhow::Ok(())
+        })??;
         cx.run_until_parked();
         let image = cx.capture_screenshot(self.handle.into())?;
         let width = if self.compact { 560 } else { 1280 };
@@ -238,6 +284,101 @@ impl Probe<'_> {
     fn clear(&self, cx: &mut VisualTestAppContext) {
         cx.simulate_keystrokes(self.handle.into(), "escape escape");
         cx.run_until_parked();
+    }
+
+    fn composite(&self, cx: &mut VisualTestAppContext) -> Result<()> {
+        let model = &self.model;
+        ensure!(model.included_builds.len() == 3 && model.modules.len() == 9 && !model.incomplete);
+        let keys = |input: &str, cx: &mut VisualTestAppContext| {
+            cx.simulate_keystrokes(self.handle.into(), input);
+            cx.run_until_parked();
+        };
+        cx.capture_screenshot(self.handle.into())?;
+        cx.dispatch_action(self.handle.into(), ShowGradleProjects);
+        wait_for(cx, 10, "the composite build", |cx| {
+            Ok(view::ready(self.workspace.read(cx), cx))
+        })?;
+        cx.capture_screenshot(self.handle.into())?;
+        keys("right right", cx);
+        self.check(9, None, cx)?;
+        self.capture("01-modules", cx)?;
+        keys("tab", cx);
+        cx.capture_screenshot(self.handle.into())?;
+        let keystroke = gpui::Keystroke::parse("enter")?;
+        cx.dispatch_keystroke(self.handle.into(), keystroke.clone());
+        cx.simulate_event(self.handle.into(), gpui::KeyUpEvent { keystroke });
+        cx.run_until_parked();
+        // PopoverMenu takes focus only once its deferred element has been drawn.
+        for _ in 0..3 {
+            self.handle.update(cx, |_, window, cx| {
+                window.simulate_next_frame(cx);
+                window.refresh();
+            })?;
+            cx.run_until_parked();
+            cx.capture_screenshot(self.handle.into())?;
+        }
+        self.capture("02-builds", cx)?;
+        ensure!(
+            self.handle
+                .update(cx, |_, window, cx| view::build_menu_focused(
+                    self.workspace.read(cx),
+                    window,
+                    cx
+                ))?,
+            "Tab did not reach the build selector"
+        );
+        keys("end enter", cx);
+        self.check(2, None, cx)?;
+        self.capture("03-south", cx)?;
+        keys("right", cx);
+        self.check(2, None, cx)?;
+        self.capture("04-source-sets", cx)?;
+        keys("right right right", cx);
+        self.search(":south:core:stamp", 1, cx)?;
+        keys("down", cx);
+        self.check(1, Some(":south:core:stamp"), cx)?;
+        self.capture("05-qualified-task", cx)?;
+        self.clear(cx);
+        keys("escape right", cx);
+        self.check(model.test_tasks.len(), None, cx)?;
+        self.capture("06-test-tasks", cx)?;
+        keys("left left", cx);
+        let query = "dev.north:core:1";
+        let direct = model
+            .modules
+            .iter()
+            .flat_map(|module| &module.dependencies)
+            .filter(|edge| edge.requested == query)
+            .count();
+        ensure!(direct > 0);
+        self.search(query, direct, cx)?;
+        self.capture("07-replacement", cx)?;
+        keys("enter", cx);
+        wait_for(cx, 10, "north module", |cx| {
+            Ok(view::ready(self.workspace.read(cx), cx))
+        })?;
+        self.capture("08-target-module", cx)?;
+        keys("right", cx);
+        self.check(1, None, cx)?;
+        self.capture("09-subproject-script", cx)?;
+        keys("enter", cx);
+        let target = model.root.join("tools/alpha/core/build.gradle");
+        wait_for(cx, 10, "the north build script", |cx| {
+            Ok(selected(
+                self.workspace.read(cx),
+                &target,
+                lsp::Position::new(0, 0),
+                "",
+                cx,
+            )
+            .map(|_| ()))
+        })?;
+        self.capture("10-build-editor", cx)?;
+        ensure!(
+            !model.root.join("tools/beta/core/stamp.txt").exists(),
+            "Task selection changed the project"
+        );
+        Ok(())
     }
 
     fn exercise(&self, cx: &mut VisualTestAppContext) -> Result<()> {
@@ -327,6 +468,24 @@ impl Probe<'_> {
         self.search(":assets:noSuchTask", 0, cx)?;
         self.capture("11-no-results", cx)?;
         self.clear(cx);
+        if model
+            .test_tasks
+            .iter()
+            .any(|binding| binding.task == ":app:test")
+        {
+            cx.simulate_keystrokes(self.handle.into(), "right");
+            self.check(model.test_tasks.len(), None, cx)?;
+            self.search(":app:test", 1, cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "down enter");
+            self.check(3, None, cx)?;
+            self.capture("11a-test-targets", cx)?;
+            self.search("usesFallbackRecipient", 1, cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "down");
+            self.capture("11b-method-selection", cx)?;
+            self.clear(cx);
+            cx.simulate_keystrokes(self.handle.into(), "escape left");
+            self.check(tasks, None, cx)?;
+        }
         cx.simulate_keystrokes(self.handle.into(), "left left left left left");
         self.check(build_files, None, cx)?;
         let file = "app/build.gradle.kts";

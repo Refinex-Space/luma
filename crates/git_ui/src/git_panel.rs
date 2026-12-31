@@ -1,6 +1,7 @@
 mod branch_mode;
 mod changelists;
 mod commit_actions;
+mod commit_checks;
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
@@ -112,7 +113,7 @@ use util::{ResultExt, TryFutureExt, markdown::MarkdownInlineCode, maybe, rel_pat
 use workspace::SERIALIZATION_THROTTLE_TIME;
 use workspace::{
     DraggedSelection, Item, ModalView, SelectedEntry, Workspace,
-    dock::{DockPosition, Panel, PanelEvent},
+    dock::{DockPosition, Panel, PanelActivity, PanelCount, PanelEvent, PanelStatus},
     notifications::{DetachAndPromptErr, NotificationId, NotifyResultExt, NotifyTaskExt},
 };
 use zed_actions::{
@@ -1365,7 +1366,7 @@ pub struct GitPanel {
     changes_count: usize,
     diff_stat_total: DiffStat,
     new_staged_count: usize,
-    pending_commit: Option<Task<()>>,
+    pending_commit: Option<(gpui::EntityId, Task<()>)>,
     pending_amend_load: Option<Task<()>>,
     pending_remote_operation: Option<RemoteOperationKind>,
     pending_file_preview: Option<Task<()>>,
@@ -1375,6 +1376,7 @@ pub struct GitPanel {
     signoff_enabled: bool,
     skip_hooks_enabled: bool,
     check_staged_changes: bool,
+    commit_checks: commit_checks::Checks,
     pending_serialization: Task<()>,
     pub(crate) project: Entity<Project>,
     scroll_handle: UniformListScrollHandle,
@@ -1694,6 +1696,7 @@ impl GitPanel {
 
             // just to let us render a placeholder editor.
             // Once the active git repo is set, this buffer will be replaced.
+            Self::watch_checks(&project, cx);
             let temporary_buffer = cx.new(|cx| Buffer::local(initial_commit_message, cx));
             let commit_editor = cx.new(|cx| {
                 commit_message_editor(temporary_buffer, None, project.clone(), true, window, cx)
@@ -1725,13 +1728,14 @@ impl GitPanel {
 
             if let Some(trust) = project::trusted_worktrees::TrustedWorktrees::try_get_global(cx) {
                 let store = project.read(cx).worktree_store().downgrade();
-                cx.subscribe(&trust, move |_, _, event, cx| {
+                cx.subscribe(&trust, move |panel, _, event, cx| {
                     use project::trusted_worktrees::TrustedWorktreesEvent;
                     match event {
                         TrustedWorktreesEvent::Restricted(owner, _)
                         | TrustedWorktreesEvent::Trusted(owner, _)
                             if *owner == store =>
                         {
+                            panel.invalidate_checks(cx);
                             cx.notify()
                         }
                         _ => {}
@@ -1752,9 +1756,11 @@ impl GitPanel {
                     | GitStoreEvent::RepositoryAdded
                     | GitStoreEvent::RepositoryRemoved(_)
                     | GitStoreEvent::ActiveRepositoryChanged(_) => {
+                        this.invalidate_checks(cx);
                         this.schedule_update(window, cx);
                     }
                     GitStoreEvent::GlobalConfigurationUpdated => {
+                        this.invalidate_checks(cx);
                         this.reset_git_access();
                         this.schedule_update(window, cx);
                     }
@@ -1852,6 +1858,7 @@ impl GitPanel {
                 signoff_enabled,
                 skip_hooks_enabled: false,
                 check_staged_changes: false,
+                commit_checks: commit_checks::Checks::default(),
                 pending_serialization: Task::ready(()),
                 single_staged_entry: None,
                 single_tracked_entry: None,
@@ -4791,6 +4798,15 @@ impl GitPanel {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.pending_commit.take();
+                if this.active_repository.as_ref().map(Entity::entity_id) == Some(repository_id) {
+                    this.invalidate_checks(cx);
+                    this.commit_checks.last_commit_ok = result.is_ok();
+                    this.commit_checks.outcome = if result.is_ok() {
+                        PanelActivity::Completed
+                    } else {
+                        PanelActivity::Failed
+                    };
+                }
                 cx.notify();
 
                 match result {
@@ -4837,15 +4853,28 @@ impl GitPanel {
             .ok();
         });
 
-        self.pending_commit = Some(task);
+        self.pending_commit = Some((repository_id, task));
         cx.notify();
         true
     }
 
     pub(crate) fn uncommit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(repo) = self.active_repository.clone() else {
+        if self.pending_commit.is_some() {
+            return;
+        }
+        let Some(target) = changelists::RepositoryTarget::capture(self, cx) else {
             return;
         };
+        let repo = target.repository.clone();
+        let repository_id = repo.entity_id();
+        let message_buffer = self.commit_message_buffer(cx);
+        let message_version = message_buffer.read(cx).version();
+        let can_restore_message = self.commit_editor_repository == Some(repository_id)
+            && (message_buffer.read(cx).is_empty()
+                || self
+                    .commit_template
+                    .as_ref()
+                    .is_some_and(|template| template.template == message_buffer.read(cx).text()));
         telemetry::event!("Git Uncommitted");
 
         let confirmation = self.check_for_pushed_commits(window, cx);
@@ -4853,9 +4882,15 @@ impl GitPanel {
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = maybe!(async {
-                if let Ok(true) = confirmation.await {
+                if confirmation.await? {
                     let prior_head = prior_head.await?;
 
+                    this.read_with(cx, |panel, cx| {
+                        if panel.project.read(cx).is_local() {
+                            target.validate_repository(panel, cx)?;
+                        }
+                        anyhow::Ok(())
+                    })??;
                     repo.update(cx, |repo, cx| {
                         repo.reset("HEAD^".to_string(), ResetMode::Soft, cx)
                     })
@@ -4870,9 +4905,30 @@ impl GitPanel {
 
             this.update_in(cx, |this, window, cx| {
                 this.pending_commit.take();
+                cx.notify();
+                if this.active_repository.as_ref() != Some(&repo)
+                    || this.project.read(cx).active_repository(cx).as_ref() != Some(&repo)
+                {
+                    if let Err(error) = result {
+                        this.show_error_toast("reset", error, cx);
+                    }
+                    return;
+                }
+                this.commit_checks.outcome = match &result {
+                    Ok(None) => PanelActivity::Stopped,
+                    Ok(Some(_)) => PanelActivity::Completed,
+                    Err(_) => PanelActivity::Failed,
+                };
                 match result {
                     Ok(None) => {}
                     Ok(Some(prior_commit)) => {
+                        if !can_restore_message
+                            || this.commit_editor_repository != Some(repository_id)
+                            || this.commit_message_buffer(cx) != message_buffer
+                            || message_buffer.read(cx).version() != message_version
+                        {
+                            return;
+                        }
                         this.commit_editor.update(cx, |editor, cx| {
                             editor.set_text(prior_commit.message, window, cx)
                         });
@@ -4883,7 +4939,8 @@ impl GitPanel {
             .ok();
         });
 
-        self.pending_commit = Some(task);
+        self.pending_commit = Some((repository_id, task));
+        cx.notify();
     }
 
     fn check_for_pushed_commits(
@@ -6309,9 +6366,13 @@ impl GitPanel {
             != new_active_repository.as_ref().map(Entity::entity_id);
         if active_repository_changed {
             self.pending_file_preview.take();
+            // The debounced file list still belongs to the previous checkout.
+            self.changes_count = 0;
+            cx.notify();
             self.clear_marks();
             self.set_skip_hooks_enabled(false, cx);
             self.check_staged_changes = false;
+            self.commit_checks.reset();
             if self.amend_pending {
                 // Leaving a repository with a pending amend: undo it so the amend
                 // state doesn't carry over to the newly active repository. The
@@ -6385,6 +6446,9 @@ impl GitPanel {
                     return Ok(());
                 };
                 git_panel.update_in(cx, |git_panel, window, cx| {
+                    if git_panel.commit_editor_repository != Some(repository_id) {
+                        git_panel.commit_template = None;
+                    }
                     git_panel.commit_editor_repository = Some(repository_id);
                     if git_panel
                         .commit_editor
@@ -6487,6 +6551,7 @@ impl GitPanel {
         if active_repository != self.active_repository {
             self.active_repository = active_repository;
             self.check_staged_changes = false;
+            self.commit_checks.reset();
             self.sync_changelists(cx);
             self.reset_git_access();
             self.clear_marks();
@@ -7528,7 +7593,10 @@ impl GitPanel {
                     .icon_size(IconSize::Small)
                     .icon_color(if self.skip_hooks_enabled {
                         Color::Warning
-                    } else if self.signoff_enabled || self.check_staged_changes {
+                    } else if self.signoff_enabled
+                        || self.check_staged_changes
+                        || self.strict_commit_checks()
+                    {
                         Color::Accent
                     } else {
                         Color::Muted
@@ -7546,6 +7614,7 @@ impl GitPanel {
                 let skip_hooks = self.skip_hooks_enabled;
                 let check_staged = self.check_staged_changes;
                 let can_check = self.can_check_staged_changes(cx);
+                let checks_menu = self.checks_menu(cx);
                 let can_uncommit = !amend
                     && self
                         .active_repository
@@ -7625,6 +7694,7 @@ impl GitPanel {
                                     }
                                 }),
                             )
+                            .map(|menu| checks_menu(menu, git_panel.clone()))
                             .separator()
                             .when(can_uncommit, |menu| {
                                 let git_panel = git_panel.clone();
@@ -8336,6 +8406,7 @@ impl GitPanel {
             .when(self.amend_pending, |footer| {
                 footer.child(self.render_pending_amend(cx))
             })
+            .children(self.render_commit_checks(cx))
             .child(
                 div()
                     .id("commit-footer")
@@ -11391,12 +11462,28 @@ impl Panel for GitPanel {
         Some(ui::t("Git Panel"))
     }
 
-    fn icon_label(&self, _: &Window, cx: &App) -> Option<String> {
-        if !GitPanelSettings::get_global(cx).show_count_badge {
-            return None;
+    fn button_status(&self, cx: &App) -> PanelStatus {
+        let Some(repository) = &self.active_repository else {
+            return PanelStatus::default();
+        };
+        if self.project.read(cx).active_repository(cx).as_ref() != Some(repository) {
+            return PanelStatus::default();
         }
-        let total = self.changes_count;
-        (total > 0).then(|| total.to_string())
+        let committing = self
+            .pending_commit
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == repository.entity_id());
+        let activity = if committing {
+            PanelActivity::Running
+        } else {
+            self.commit_checks.activity()
+        };
+        PanelStatus {
+            activity,
+            count: (GitPanelSettings::get_global(cx).show_count_badge && self.changes_count > 0)
+                .then_some(PanelCount::Changes(self.changes_count)),
+            ..Default::default()
+        }
     }
 
     fn toggle_action(&self) -> Box<dyn Action> {
@@ -12830,6 +12917,64 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn git_panel_badge_follows_count_preference_independently_of_commit(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "one": "edited", "two": "edited"}),
+            &[("one", StatusCode::Modified), ("two", StatusCode::Modified)],
+        )
+        .await;
+        for show_count in [true, false] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().show_count_badge = Some(show_count);
+                });
+            });
+            panel.read_with(&cx, |panel, cx| {
+                assert_eq!(
+                    panel.button_status(cx).count,
+                    show_count.then_some(PanelCount::Changes(2))
+                );
+                assert_eq!(panel.button_status(cx).activity, PanelActivity::Idle);
+            });
+        }
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel
+                .commit_message_buffer(cx)
+                .update(cx, |buffer, cx| buffer.set_text("Local change", cx));
+            assert!(panel.commit_changes(panel.commit_options(), window, cx));
+            assert_eq!(panel.button_status(cx).activity, PanelActivity::Running);
+            assert_eq!(panel.button_status(cx).count, None);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.button_status(cx).activity, PanelActivity::Completed);
+            assert_eq!(panel.button_status(cx).count, None);
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert!(
+                !panel
+                    .active_repository()
+                    .expect("repository")
+                    .read(cx)
+                    .is_trusted()
+            );
+            panel.uncommit(window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.button_status(cx).activity, PanelActivity::Failed);
+        });
+        fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+            assert_eq!(state.commit_history.len(), 1);
+        })
+        .expect("the untrusted repository cannot be reset");
+    }
+
+    #[gpui::test]
     async fn test_commit_rejects_reentry_and_preserves_next_draft(cx: &mut TestAppContext) {
         init_test(cx);
         let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
@@ -12941,8 +13086,9 @@ mod tests {
         });
         cx.run_until_parked();
 
-        panel.read_with(&cx, |panel, _| {
+        panel.read_with(&cx, |panel, cx| {
             assert!(panel.skip_hooks_enabled());
+            assert_eq!(panel.button_status(cx).activity, PanelActivity::Failed);
         });
         let commit_count = fs
             .with_git_state(path!("/project/.git").as_ref(), false, |state| {

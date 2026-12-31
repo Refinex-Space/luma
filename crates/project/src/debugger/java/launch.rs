@@ -1,11 +1,20 @@
+mod application;
+pub use application::PreparedJavaApplication;
+
 use super::tests_run::TestFork;
 use super::*;
 use crate::debugger::session::{Session, SessionEndReason};
+use crate::java_context::TestRelation;
+use crate::java_project::{JavaProjectKind, JavaSourceRoot};
 use dap::{adapters::DebugAdapterBinary, client::JavaConnection};
 use futures::channel::oneshot;
 use futures::{AsyncRead, AsyncReadExt as _, FutureExt as _, channel::mpsc::UnboundedSender};
 use gpui::TaskExt as _;
-use std::{collections::BTreeMap, process::Stdio};
+use std::{
+    collections::{BTreeMap, HashSet},
+    ffi::OsString,
+    process::Stdio,
+};
 use util::process::Child;
 
 #[derive(Default, Deserialize)]
@@ -14,6 +23,8 @@ struct Configuration {
     request: String,
     main_class: Option<String>,
     project_name: Option<String>,
+    module_directory: Option<PathBuf>,
+    jdk_version: Option<u32>,
     host_name: Option<String>,
     port: Option<u16>,
     stop_on_entry: bool,
@@ -59,10 +70,26 @@ impl Configuration {
                     && config.vm_args.is_empty()
                     && config.env.is_empty()
                     && config.cwd.is_none()
+                    && config.module_directory.is_none()
+                    && config.jdk_version.is_none()
                     && !config.stop_on_entry,
                 "Attach and Maven test configurations need a project without application arguments"
             );
         }
+        if let Some(directory) = &config.module_directory {
+            ensure!(
+                !directory.as_os_str().is_empty()
+                    && directory.components().all(|part| matches!(
+                        part,
+                        std::path::Component::Normal(_) | std::path::Component::CurDir
+                    )),
+                "Choose a module inside the Java project"
+            );
+        }
+        ensure!(
+            config.jdk_version.is_none_or(|version| version >= 8),
+            "Choose JDK 8 or newer"
+        );
         if let Some(name) = &config.main_class {
             ensure!(catalog::class_name(name), "Invalid Java main class");
         }
@@ -110,6 +137,15 @@ impl Configuration {
     }
 }
 
+pub fn is_application(scenario: &DebugScenario) -> bool {
+    scenario.adapter.as_ref() == dap::JAVA_JDT
+        && scenario.config["request"] == "launch"
+        && scenario.config["mainClass"].is_string()
+        && scenario.config["test"].is_null()
+        && scenario.tcp_connection.is_none()
+        && scenario.build.is_none()
+}
+
 pub fn validate_scenario(scenario: &DebugScenario) -> Result<Option<u16>> {
     ensure!(
         scenario.build.is_none() && scenario.tcp_connection.is_none(),
@@ -119,12 +155,47 @@ pub fn validate_scenario(scenario: &DebugScenario) -> Result<Option<u16>> {
     Ok(config.port)
 }
 
+struct ApplicationPaths {
+    classpath: Classpath,
+    module_name: Option<String>,
+    sources: Vec<PathBuf>,
+}
+
+impl ApplicationPaths {
+    fn entry_point(&self, main: &str) -> String {
+        self.module_name
+            .as_ref()
+            .map_or_else(|| main.to_owned(), |name| format!("{name}/{main}"))
+    }
+
+    fn arguments(&self, main: &str) -> Result<Vec<OsString>> {
+        let mut args = Vec::new();
+        if !self.classpath.modulepaths.is_empty() {
+            args.extend([
+                "--module-path".into(),
+                std::env::join_paths(&self.classpath.modulepaths)?,
+            ]);
+        }
+        if !self.classpath.classpaths.is_empty() {
+            args.extend([
+                "-cp".into(),
+                std::env::join_paths(&self.classpath.classpaths)?,
+            ]);
+        }
+        if self.module_name.is_some() {
+            args.push("--module".into());
+        }
+        args.push(self.entry_point(main).into());
+        Ok(args)
+    }
+}
+
 struct Program {
     executable: PathBuf,
     cwd: PathBuf,
     main: String,
     module: String,
-    paths: Classpath,
+    runtime: ApplicationPaths,
     args: Vec<String>,
     vm_args: Vec<String>,
     env: BTreeMap<String, String>,
@@ -164,8 +235,23 @@ impl Program {
         Ok(agent)
     }
 
+    fn debug_arguments(&self, stop_on_entry: bool) -> Value {
+        json!({
+            "type": "java", "request": "launch",
+            "projectName": self.module, "mainClass": self.runtime.entry_point(&self.main),
+            "javaExec": self.executable, "cwd": self.cwd,
+            "classPaths": self.runtime.classpath.classpaths,
+            "modulePaths": self.runtime.classpath.modulepaths,
+            "sourcePaths": self.runtime.sources, "console": "integratedTerminal",
+            "stopOnEntry": stop_on_entry, "shortenCommandLine": "none"
+        })
+    }
+
     fn command(&self, request: &Value) -> Result<std::process::Command> {
-        let agent = self.listener(request)?;
+        self.jvm_command(Some(self.listener(request)?))
+    }
+
+    fn jvm_command(&self, agent: Option<&str>) -> Result<std::process::Command> {
         let mut command = util::command::new_std_command(&self.executable);
         command.current_dir(&self.cwd).envs(&self.env);
         for key in [
@@ -183,23 +269,17 @@ impl Program {
                 .and_then(Path::parent)
                 .context("Missing JDK home")?,
         );
-        command.arg(agent).args(&self.vm_args);
-        if !self.paths.modulepaths.is_empty() {
-            command
-                .arg("--module-path")
-                .arg(std::env::join_paths(&self.paths.modulepaths)?);
-        }
-        if !self.paths.classpaths.is_empty() {
-            command
-                .arg("-cp")
-                .arg(std::env::join_paths(&self.paths.classpaths)?);
-        }
-        command.arg(&self.main).args(&self.args);
+        command
+            .args(agent)
+            .args(&self.vm_args)
+            .args(self.runtime.arguments(&self.main)?)
+            .args(&self.args);
         Ok(command)
     }
 }
 
 pub(crate) struct BootDebug {
+    pub stop_on_entry: bool,
     pub launch: Option<oneshot::Sender<(String, oneshot::Sender<Result<u32>>)>>,
     pub stop: async_channel::Sender<()>,
     pub reaped: async_channel::Receiver<()>,
@@ -210,13 +290,93 @@ pub(crate) struct BootRuntime {
     module: String,
     main: String,
     source: PathBuf,
+    source_root: PathBuf,
 }
 
-enum BuildWorkspace {}
-impl lsp::request::Request for BuildWorkspace {
-    type Params = Vec<bool>;
-    type Result = i32;
-    const METHOD: &'static str = "java/buildWorkspace";
+fn production_source<'a>(
+    model: &'a JavaProjectSnapshot,
+    path: &Path,
+) -> Option<(&'a JavaModule, &'a JavaSourceRoot)> {
+    let (owner, root) = model.source_ownership(path)?;
+    let root = root?;
+    (owner.kind != JavaProjectKind::Container
+        && owner.directory.starts_with(&model.root)
+        && root.path.starts_with(&owner.directory)
+        && !root.test
+        && root.generated.is_none()
+        && matches!(root.source_set.as_deref(), None | Some("main")))
+    .then_some((owner, root))
+}
+
+fn boot_main_root(
+    model: &JavaProjectSnapshot,
+    module: &str,
+    main: &str,
+    source: &Path,
+) -> Result<PathBuf> {
+    let package = main.rsplit_once('.').map_or("", |(package, _)| package);
+    let (_, root) = production_source(model, source)
+        .filter(|(owner, _)| {
+            owner.name.as_deref() == Some(module)
+                && source
+                    .extension()
+                    .is_some_and(|extension| extension == "java")
+                && source
+                    .parent()
+                    .and_then(|path| model.package_for_directory(path))
+                    .as_deref()
+                    == Some(package)
+        })
+        .context(i18n::t("Main class not found in the selected module."))?;
+    Ok(root.path.clone())
+}
+
+impl ApplicationPaths {
+    fn for_builder(
+        model: &JavaProjectSnapshot,
+        roots: &[PathBuf],
+        selected: PathBuf,
+        classpath: Classpath,
+    ) -> Result<Self> {
+        // The adapter needs source paths before it can ask Maven or Gradle to
+        // launch, so the selected output may not have been built yet.
+        let outputs = classpath
+            .classpaths
+            .iter()
+            .chain(&classpath.modulepaths)
+            .collect::<HashSet<_>>();
+        let mut sources = vec![selected];
+        let mut seen = HashSet::new();
+        for module in model.modules() {
+            for root in &module.roots {
+                if let Some((owner, root)) = production_source(model, &root.path)
+                    && root
+                        .output
+                        .as_ref()
+                        .or(owner.output.as_ref())
+                        .is_some_and(|output| outputs.contains(output))
+                    && sources.first() != Some(&root.path)
+                    && seen.insert(&root.path)
+                {
+                    sources.push(root.path.clone());
+                }
+            }
+        }
+        crate::spring::validate_boot_paths(
+            &model.root,
+            roots,
+            classpath
+                .classpaths
+                .iter()
+                .chain(&classpath.modulepaths)
+                .chain(&sources),
+        )?;
+        Ok(Self {
+            classpath,
+            module_name: None,
+            sources,
+        })
+    }
 }
 
 impl BootRuntime {
@@ -232,34 +392,18 @@ impl BootRuntime {
         let binding = Binding::for_launch(project, tree, debug, cx)?;
         ensure!(catalog::class_name(main), "Invalid Spring Boot main class");
         binding.module(module)?;
+        let source_root = boot_main_root(&binding.snapshot, module, main, source)?;
         Ok(Self {
             binding,
             module: module.to_owned(),
             main: main.to_owned(),
             source: source.to_owned(),
+            source_root,
         })
     }
 
-    async fn paths(&self, compile: bool, cx: &mut AsyncApp) -> Result<Classpath> {
-        self.binding.source(&self.module, &self.source, false, cx)?;
-        if compile {
-            if self.binding.require_tools {
-                self.binding.build(&self.main, &self.module, cx).await?;
-            } else {
-                let status = self
-                    .binding
-                    .server(cx)?
-                    .request::<BuildWorkspace>(vec![false], Duration::from_secs(90))
-                    .await
-                    .into_response()
-                    .map_err(|_| anyhow::anyhow!("JDT LS could not build the application"))?;
-                ensure!(
-                    status == 1,
-                    "Spring Boot build failed. Check Java diagnostics"
-                );
-            }
-        }
-        let paths = self
+    async fn builder_paths(&self, cx: &mut AsyncApp) -> Result<ApplicationPaths> {
+        let classpath = self
             .binding
             .classpath(&self.module, &self.source, false, cx)
             .await?;
@@ -267,34 +411,22 @@ impl BootRuntime {
             .binding
             .project
             .read_with(cx, |project, cx| project.local_java_roots(cx))?;
-        let root = self.binding.snapshot.root.clone();
+        let model = self.binding.snapshot.clone();
+        let selected = self.source_root.clone();
         cx.background_spawn(async move {
-            crate::spring::validate_boot_paths(
-                &root,
-                &roots,
-                paths.classpaths.iter().chain(&paths.modulepaths),
-            )?;
-            Ok(paths)
+            ApplicationPaths::for_builder(&model, &roots, selected, classpath)
         })
         .await
     }
 
-    pub(crate) async fn java_args(&self, cx: &mut AsyncApp) -> Result<Vec<std::ffi::OsString>> {
-        Self::arguments(&self.paths(true, cx).await?)
+    async fn java_paths(&self, cx: &mut AsyncApp) -> Result<ApplicationPaths> {
+        self.binding
+            .build_application(&self.module, &self.source, &self.main, cx)
+            .await
     }
 
-    fn arguments(paths: &Classpath) -> Result<Vec<std::ffi::OsString>> {
-        let mut args = Vec::new();
-        if !paths.modulepaths.is_empty() {
-            args.extend([
-                "--module-path".into(),
-                std::env::join_paths(&paths.modulepaths)?,
-            ]);
-        }
-        if !paths.classpaths.is_empty() {
-            args.extend(["-cp".into(), std::env::join_paths(&paths.classpaths)?]);
-        }
-        Ok(args)
+    pub(crate) async fn java_args(&self, cx: &mut AsyncApp) -> Result<Vec<OsString>> {
+        self.java_paths(cx).await?.arguments(&self.main)
     }
 
     pub(crate) async fn debug(
@@ -305,14 +437,27 @@ impl BootRuntime {
         compile: bool,
         dashboard: BootDebug,
         cx: &mut AsyncApp,
-    ) -> Result<(Task<Result<()>>, Vec<std::ffi::OsString>)> {
-        let paths = self.paths(compile, cx).await?;
-        // The adapter only supplies the ephemeral JDWP option. Keep exactly
-        // the same classpath for the actual JVM and the adapter's source map.
-        let arguments = Self::arguments(&paths)?;
+    ) -> Result<(Task<Result<()>>, Vec<OsString>)> {
+        let (runtime, arguments) = if compile {
+            // The adapter supplies only the ephemeral JDWP option. Use the
+            // same verified paths and entry point for DAP and the actual JVM.
+            let runtime = self.java_paths(cx).await?;
+            let arguments = runtime.arguments(&self.main)?;
+            (runtime, arguments)
+        } else {
+            (self.builder_paths(cx).await?, Vec::new())
+        };
         let binding = self.binding;
-        let main = self.main;
-        let module = self.module;
+        let program = Program {
+            executable,
+            cwd,
+            main: self.main,
+            module: self.module,
+            runtime,
+            args: Vec::new(),
+            vm_args: Vec::new(),
+            env: Default::default(),
+        };
         let descriptor: Value = binding
             .command(
                 "vscode.java.startDebugSession",
@@ -321,19 +466,7 @@ impl BootRuntime {
             )
             .await?;
         let connection = JavaConnection::parse(descriptor)?;
-        let sources = binding
-            .snapshot
-            .modules()
-            .flat_map(|module| &module.roots)
-            .filter(|root| root.path.starts_with(&binding.snapshot.root))
-            .map(|root| &root.path)
-            .collect::<Vec<_>>();
-        let configuration = json!({
-            "type":"java","request":"launch","projectName":module,"mainClass":main,
-            "javaExec":executable, "cwd":cwd, "classPaths":paths.classpaths,
-            "modulePaths":paths.modulepaths, "sourcePaths":sources, "console":"integratedTerminal",
-            "shortenCommandLine":"none",
-        });
+        let configuration = program.debug_arguments(dashboard.stop_on_entry);
         let binary = DebugAdapterBinary {
             command: None,
             arguments: Vec::new(),
@@ -354,25 +487,18 @@ impl BootRuntime {
         let worktree = worktree.context("Spring Boot worktree closed")?;
         let java = JavaSession {
             scenario: scenario(
-                main.clone(),
-                json!({"request":"launch","mainClass":main,"projectName":module}),
+                program.main.clone(),
+                json!({"request":"launch","mainClass":program.main,"projectName":program.module}),
             ),
             binding,
-            program: Some(Program {
-                executable,
-                cwd,
-                main,
-                module,
-                paths,
-                args: Vec::new(),
-                vm_args: Vec::new(),
-                env: Default::default(),
-            }),
+            application: None,
+            dashboard: Some((dashboard, Box::new(program))),
             test: None,
+            test_relation: None,
             child: None,
+            finishing_child: false,
             reaped: None,
             connection: Some(connection),
-            dashboard: Some(dashboard),
         };
         session.update(cx, |session, cx| {
             ensure!(
@@ -389,12 +515,14 @@ impl BootRuntime {
 }
 
 pub(crate) struct JavaSession {
-    dashboard: Option<BootDebug>,
+    dashboard: Option<(BootDebug, Box<Program>)>,
     scenario: DebugScenario,
     binding: Binding,
-    program: Option<Program>,
+    application: Option<PreparedJavaApplication>,
     test: Option<TestFork>,
+    test_relation: Option<TestRelation>,
     child: Option<async_channel::Sender<()>>,
+    finishing_child: bool,
     reaped: Option<async_channel::Receiver<()>>,
     pub(super) connection: Option<JavaConnection>,
 }
@@ -405,8 +533,19 @@ impl JavaSession {
     }
 
     pub(crate) fn current(&self, cx: &mut App) -> Result<()> {
+        if self.child.is_none()
+            && let Some(application) = &self.application
+        {
+            return application.before_launch(cx);
+        }
         self.binding.project.update(cx, |project, cx| {
             self.binding.check(project, cx)?;
+            ensure!(
+                self.test_relation
+                    .as_ref()
+                    .is_none_or(|relation| relation.is_current(project, cx)),
+                "The related test has changed. Analyze the method again"
+            );
             if let Some(fork) = &self.test {
                 ensure!(
                     project
@@ -448,14 +587,9 @@ impl JavaSession {
         request: &Value,
         cx: &App,
     ) -> Option<Task<Result<u32>>> {
-        let dashboard = self.dashboard.as_mut()?;
+        let (dashboard, program) = self.dashboard.as_mut()?;
         let pending = dashboard.launch.take();
-        let listener = self
-            .program
-            .as_ref()
-            .context("Spring Boot launch ended")
-            .and_then(|program| program.listener(request))
-            .map(str::to_owned);
+        let listener = program.listener(request).map(str::to_owned);
         Some(cx.background_spawn(async move {
             let (respond, pid) = oneshot::channel();
             pending
@@ -466,9 +600,24 @@ impl JavaSession {
         }))
     }
 
+    /// JDT can disconnect while the JVM is still flushing stderr and shutdown
+    /// hooks. Only the owner of a direct child can wait for its real exit code.
+    pub(crate) fn finish_owned_process(&mut self) -> bool {
+        let Some(child) = &self.child else {
+            return false;
+        };
+        if !self.finishing_child {
+            self.finishing_child = true;
+            if child.try_send(()).is_err() {
+                log::debug!("The Java process has already finished");
+            }
+        }
+        true
+    }
+
     pub(crate) fn end(&mut self) -> Option<async_channel::Receiver<()>> {
-        self.program = None;
-        if let Some(dashboard) = self.dashboard.as_mut() {
+        self.application = None;
+        if let Some((dashboard, _)) = self.dashboard.as_mut() {
             dashboard.launch.take();
             dashboard.stop.close();
             return Some(dashboard.reaped.clone());
@@ -480,8 +629,13 @@ impl JavaSession {
         self.reaped.take().or(test)
     }
 
+    pub(crate) fn application(&self) -> Option<&PreparedJavaApplication> {
+        self.application.as_ref()
+    }
+
     pub(crate) fn launch(
         &mut self,
+        checked: &PreparedJavaApplication,
         request: &Value,
         console: UnboundedSender<String>,
         session: WeakEntity<Session>,
@@ -489,11 +643,15 @@ impl JavaSession {
     ) -> Result<u32> {
         self.current(cx)?;
         ensure!(self.child.is_none(), "Java target is already running");
-        let program = self
-            .program
+        let application = self
+            .application
             .as_ref()
             .context("Java attach cannot launch a process")?;
-        let command = program.command(request)?;
+        ensure!(
+            Arc::ptr_eq(application.program(), checked.program()),
+            "Java debug session changed during launch"
+        );
+        let command = checked.program().command(request)?;
         let (mut child, pid) = spawn(command)?;
         let (cancel, stop) = async_channel::bounded(1);
         self.child = Some(cancel);
@@ -513,8 +671,9 @@ impl JavaSession {
         let (done, wait) = async_channel::bounded::<()>(1);
         self.reaped = Some(wait);
         let child = OwnedJvm(child);
+        let executor = cx.background_executor().clone();
         let status = cx.background_spawn(async move {
-            let result = reap(child, stop).await;
+            let result = reap(child, stop, executor).await;
             done.close();
             result
         });
@@ -522,12 +681,12 @@ impl JavaSession {
             let result = status.await;
             if let Some(session) = session.upgrade() {
                 session.update(cx, |session, cx| {
+                    if let Ok(Some(status)) = &result
+                        && let Some(code) = status.code()
+                    {
+                        session.record_process_exit(i64::from(code), cx);
+                    }
                     if !session.is_terminated() {
-                        if let Ok(Some(status)) = &result {
-                            console
-                                .unbounded_send(format!("Java exited ({status})\n"))
-                                .log_err();
-                        }
                         session
                             .end_session(SessionEndReason::AdapterTerminated, cx)
                             .detach();
@@ -564,17 +723,28 @@ impl Drop for OwnedJvm {
 async fn reap(
     mut owned: OwnedJvm,
     stop: async_channel::Receiver<()>,
+    executor: gpui::BackgroundExecutor,
 ) -> Result<Option<std::process::ExitStatus>> {
     let child = &mut owned.0;
-    let exit = futures::select_biased! {
-        exit=child.status().fuse()=>Some(exit?),
-        _=stop.recv().fuse()=>None,
+    let disconnected = futures::select_biased! {
+        exit = child.status().fuse() => return Ok(Some(exit?)),
+        message = stop.recv().fuse() => message.is_ok(),
     };
-    if exit.is_none() && child.try_status()?.is_none() {
-        child.kill()?;
-        child.status().await?;
+    if disconnected {
+        // An explicit Stop or owner release closes the channel, interrupting
+        // the grace period even if the adapter has already disconnected.
+        futures::select_biased! {
+            exit = child.status().fuse() => return Ok(Some(exit?)),
+            _ = stop.recv().fuse() => {},
+            _ = executor.timer(Duration::from_secs(2)).fuse() => {},
+        }
     }
-    Ok(exit)
+    if let Some(exit) = child.try_status()? {
+        return Ok(Some(exit));
+    }
+    child.kill()?;
+    child.status().await?;
+    Ok(None)
 }
 
 async fn send_output(
@@ -582,15 +752,36 @@ async fn send_output(
     console: UnboundedSender<String>,
 ) -> Result<()> {
     let mut chunk = [0u8; 8192];
+    let mut carried = 0;
     loop {
-        let n = pipe.read(&mut chunk).await?;
-        if n == 0
-            || console
-                .unbounded_send(String::from_utf8_lossy(&chunk[..n]).into_owned())
+        let read = pipe.read(&mut chunk[carried..]).await?;
+        let filled = carried + read;
+        if filled == 0 {
+            return Ok(());
+        }
+        // Pipe boundaries need not coincide with a UTF-8 scalar or a line.
+        // Keep only a potential partial suffix. A malformed byte elsewhere
+        // cannot prevent delivery or cause the rest of the stream to grow.
+        let bytes = &chunk[..filled];
+        let complete = bytes
+            .iter()
+            .rposition(|byte| byte & 0xc0 != 0x80)
+            .filter(|&start| {
+                read > 0
+                    && filled - start <= 3
+                    && std::str::from_utf8(&bytes[start..])
+                        .is_err_and(|error| error.error_len().is_none())
+            })
+            .unwrap_or(filled);
+        if complete > 0
+            && console
+                .unbounded_send(String::from_utf8_lossy(&bytes[..complete]).into_owned())
                 .is_err()
         {
             return Ok(());
         }
+        carried = filled - complete;
+        chunk.copy_within(complete..filled, 0);
     }
 }
 
@@ -617,80 +808,61 @@ pub(crate) async fn prepare(
     tree: WorktreeId,
     label: String,
     binary: &mut DebugAdapterBinary,
+    test_relation: Option<TestRelation>,
     cx: &mut AsyncApp,
 ) -> Result<JavaSession> {
     let binding = project.update(cx, |project, cx| Binding::new(project, tree, cx))?;
     let scenario = scenario(label.clone(), binary.request_args.configuration.clone());
     let config = Configuration::parse(binary.request_args.configuration.take())?;
-    let mut program = None;
-    let mut test = None;
-    let source_paths = binding
-        .snapshot
-        .modules()
-        .flat_map(|module| &module.roots)
-        .filter(|root| root.path.starts_with(&binding.snapshot.root))
-        .map(|root| &root.path)
-        .collect::<Vec<_>>();
-    let configuration = if let Some(main) = config.main_class {
-        let mains = binding.mains(cx).await?;
-        let mut matching = mains.iter().filter(|item| {
-            item.main_class == main
-                && config
-                    .project_name
-                    .as_ref()
-                    .is_none_or(|name| name == &item.module)
-        });
-        let entry = matching
-            .next()
-            .context("Main class not found in the selected JDT project")?;
+    if let Some(relation) = &test_relation {
         ensure!(
-            matching.next().is_none(),
-            "Specify projectName for the ambiguous Java main class"
+            config
+                .project_name
+                .as_deref()
+                .zip(config.test.as_ref())
+                .is_some_and(|(module, spec)| {
+                    relation.matches_selection(binding.version, module, spec)
+                })
+                && project.read_with(cx, |project, cx| relation.is_current(project, cx)),
+            "The related test has changed. Analyze the method again"
         );
-        let module = binding.module(&entry.module)?;
-        let executable = binding.runtime(&entry.module, &label, cx).await?;
-        binding.build(&main, &entry.module, cx).await?;
-        let paths = binding
-            .classpath(&entry.module, &entry.path, false, cx)
-            .await?;
-        let cwd = config
-            .cwd
-            .map(|path| binding.snapshot.root.join(path))
-            .unwrap_or_else(|| module.directory.clone());
-        let root = binding.snapshot.root.clone();
-        let cwd = cx
-            .background_spawn(async move {
-                let path = cwd.canonicalize()?;
-                ensure!(
-                    path.is_dir() && path.starts_with(root.canonicalize()?),
-                    "Working directory must be inside this worktree"
-                );
-                anyhow::Ok(path)
-            })
-            .await?;
-        let request = json!({"type":"java","request":"launch","projectName":entry.module,"mainClass":main,"javaExec":executable,
-            "classPaths":paths.classpaths,"modulePaths":paths.modulepaths,"sourcePaths":source_paths,"cwd":cwd,
-            "console":"integratedTerminal","stopOnEntry":config.stop_on_entry,"shortenCommandLine":"none"});
-        program = Some(Program {
-            executable,
-            cwd,
-            main,
-            module: entry.module.clone(),
-            paths,
-            args: config.args,
-            vm_args: config.vm_args,
-            env: config.env,
-        });
+    }
+    let mut application = None;
+    let mut test = None;
+    let configuration = if config.main_class.is_some() {
+        let stop_on_entry = config.stop_on_entry;
+        let prepared = application::prepare_application(&binding, label, config, cx).await?;
+        let request = prepared.program().debug_arguments(stop_on_entry);
+        application = Some(prepared);
         request
     } else {
+        let source_paths = binding
+            .snapshot
+            .modules()
+            .flat_map(|module| &module.roots)
+            .filter(|root| root.path.starts_with(&binding.snapshot.root))
+            .map(|root| &root.path)
+            .collect::<Vec<_>>();
         let module = config.project_name.context("Missing Java project")?;
         binding.module(&module)?;
         let port = if let Some(spec) = config.test {
             let catalog = JavaCatalog::discover(binding.clone(), cx).await?;
-            let mut fork = catalog
-                .start(module.clone(), spec, label, true, cx)
-                .await?
-                .context("Missing test process")?;
+            let mut fork = match &test_relation {
+                Some(relation) => {
+                    catalog
+                        .start_with_relation(
+                            module.clone(),
+                            spec,
+                            label,
+                            true,
+                            Some(relation.clone()),
+                            cx,
+                        )
+                        .await?
+                }
+                None => catalog.start(module.clone(), spec, label, true, cx).await?,
+            }
+            .context("Missing test process")?;
             let endpoint = futures::select_biased! {
                 port=fork.ready.recv().fuse()=>port.context("Maven did not start a test debugger. Check Maven Console")?,
                 _=cx.background_executor().timer(Duration::from_secs(180)).fuse()=>anyhow::bail!("Timed out waiting for the test JVM"),
@@ -718,9 +890,11 @@ pub(crate) async fn prepare(
         dashboard: None,
         scenario,
         binding,
-        program,
+        application,
         test,
+        test_relation,
         child: None,
+        finishing_child: false,
         reaped: None,
         connection: Some(connection),
     })
@@ -734,6 +908,10 @@ impl dap::requests::Request for Redefine {
 }
 
 impl Session {
+    pub fn java_test_relation(&self) -> Option<&TestRelation> {
+        self.java_session.as_ref()?.test_relation.as_ref()
+    }
+
     pub fn java_scenario(&self) -> Option<&DebugScenario> {
         self.java_session
             .as_ref()
@@ -745,7 +923,17 @@ impl Session {
         let Some(session) = &self.java_session else {
             return Task::ready(Err(anyhow::anyhow!("Start a local Java session first")));
         };
-        let Some(program) = &session.program else {
+        let program = session
+            .application
+            .as_ref()
+            .map(|application| application.program().as_ref())
+            .or_else(|| {
+                session
+                    .dashboard
+                    .as_ref()
+                    .map(|(_, program)| program.as_ref())
+            });
+        let Some(program) = program else {
             return Task::ready(Err(anyhow::anyhow!(
                 "Hot replacement is disabled for attached JVMs"
             )));
@@ -775,6 +963,111 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_console_output_preserves_utf8_across_pipe_boundaries() -> Result<()> {
+        use futures::StreamExt as _;
+        smol::block_on(async {
+            let expected = format!("{}界\n\n结果  \n", "x".repeat(8191));
+            let (sender, receiver) = futures::channel::mpsc::unbounded();
+            send_output(futures::io::Cursor::new(expected.as_bytes()), sender).await?;
+            let actual = receiver.collect::<Vec<_>>().await.concat();
+            ensure!(actual == expected, "UTF-8 was split at the read boundary");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn spring_boot_builder_debug_prefers_the_selected_production_source_before_build() -> Result<()>
+    {
+        use crate::java_project::{JavaOrigin, JavaRootKind};
+
+        let temporary = tempfile::tempdir()?;
+        let directory =
+            util::paths::SanitizedPath::new(&temporary.path().canonicalize()?).join("project");
+        std::fs::create_dir(&directory)?;
+        let root = |name: &str| JavaSourceRoot {
+            path: directory.join(name),
+            kind: JavaRootKind::Source,
+            kind_origin: JavaOrigin::Build,
+            test: name == "test",
+            source_set: Some(if name == "custom" { "other" } else { "main" }.to_owned()),
+            generated: (name == "generated").then_some(JavaOrigin::Build),
+            output: None,
+        };
+        let module = JavaModule {
+            directory: directory.clone(),
+            name: Some("app".into()),
+            kind: JavaProjectKind::Gradle,
+            roots: ["another", "test", "custom", "generated", "main"]
+                .map(root)
+                .into(),
+            output: Some(directory.join("classes")),
+            libraries: Vec::new(),
+            dependencies: Vec::new(),
+            compiler: Default::default(),
+            unresolved_entries: 0,
+        };
+        let model = JavaProjectSnapshot::index(
+            1,
+            directory.as_path().into(),
+            None,
+            BTreeMap::from([(directory.clone(), Arc::new(module))]),
+        );
+        for name in ["test", "custom", "generated"] {
+            let source = directory.join(name).join("p/App.java");
+            assert!(boot_main_root(&model, "app", "p.App", &source).is_err());
+        }
+        let source = directory.join("main/p/App.java");
+        assert!(boot_main_root(&model, "other", "p.App", &source).is_err());
+        assert!(boot_main_root(&model, "app", "q.App", &source).is_err());
+        let selected = boot_main_root(&model, "app", "p.App", &source)?;
+        let classpath = Classpath {
+            project_root: lsp::Uri::from_file_path(&directory).ok().context("uri")?,
+            classpaths: vec![directory.join("classes")],
+            modulepaths: Vec::new(),
+        };
+        let runtime = ApplicationPaths::for_builder(&model, &[], selected, classpath)?;
+        assert_eq!(
+            runtime.sources,
+            [directory.join("main"), directory.join("another")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn java_application_version_is_portable_and_only_for_launch() {
+        for request in [
+            json!({"request":"launch","mainClass":"p.App","jdkVersion":7}),
+            json!({"request":"launch","mainClass":"p.App","jdkVersion":"/repo/java"}),
+            json!({"request":"launch","mainClass":"p.App","moduleDirectory":"../other"}),
+            json!({"request":"attach","projectName":"p","port":5005,"jdkVersion":17}),
+        ] {
+            assert!(Configuration::parse(request).is_err());
+        }
+        let config = Configuration::parse(json!({
+            "request":"launch","mainClass":"p.App","moduleDirectory":".","jdkVersion":21
+        }))
+        .expect("versioned runtime");
+        assert_eq!(config.jdk_version, Some(21));
+    }
+
+    #[test]
+    fn java_debug_test_configuration_cannot_supply_review_evidence() {
+        let original = json!({
+            "request":"launch", "projectName":"orders",
+            "test":{"scope":"method","names":["shop.OrderTest#direct"]}
+        });
+        assert!(validate_scenario(&scenario("test".into(), original.clone())).is_ok());
+        for key in ["testRelation", "relation", "proof"] {
+            let mut forged = original.clone();
+            forged[key] = json!({"module":"orders"});
+            assert!(validate_scenario(&scenario("test".into(), forged)).is_err());
+            let mut forged = original.clone();
+            forged["test"][key] = json!({"module":"orders"});
+            assert!(validate_scenario(&scenario("test".into(), forged)).is_err());
+        }
+    }
 
     #[test]
     fn java_configuration_requires_explicit_local_attachment_and_no_shell() {
@@ -827,11 +1120,34 @@ mod tests {
             executable: executable.clone(),
             main: "p.App".into(),
             module: "p".into(),
-            paths,
+            runtime: ApplicationPaths {
+                module_name: None,
+                classpath: paths,
+                sources: Vec::new(),
+            },
             args: vec!["two words".into()],
             vm_args: Vec::new(),
             env: Default::default(),
         };
+        let normal = program.jvm_command(None)?;
+        assert_eq!(
+            program.runtime.arguments(&program.main)?,
+            [
+                OsString::from("-cp"),
+                root.join("classes").into_os_string(),
+                "p.App".into(),
+            ]
+        );
+        let arguments = normal.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            arguments.last().copied(),
+            Some(std::ffi::OsStr::new("two words"))
+        );
+        assert!(
+            !arguments
+                .iter()
+                .any(|arg| arg.to_string_lossy().contains("jdwp"))
+        );
         let mut request = json!({"kind":"integrated","cwd":root,"args":[executable,"-agentlib:jdwp=transport=dt_socket,server=n,suspend=y,address=127.0.0.1:5050","-jar","other.jar"],"env":{"UNEXPECTED":"data"}});
         let command = program.command(&request)?;
         let args = command

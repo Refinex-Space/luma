@@ -1,6 +1,6 @@
 use super::{
     MavenModel, model,
-    test_run::{TestReport, TestRequest},
+    test_run::{TestReport, TestRequest, junit::Bridge},
 };
 use crate::java_runtime::{
     JdkInstallation, JdkRole, check_compatibility, inspect_jdk, resolve_jdk,
@@ -61,9 +61,12 @@ pub(super) enum Output {
     Java(String),
     Line(String),
     Usage(Arc<super::usage::UsageReport>),
-    ValidateTests(Sender<()>),
+    ValidateTests(Sender<Result<()>>),
     TestReady((u32, u16)),
-    Finished(Result<Completion>),
+    Finished(
+        Result<Completion>,
+        Option<Box<crate::build_snapshot::Publication>>,
+    ),
 }
 
 pub(super) struct Request {
@@ -580,17 +583,42 @@ impl Request {
         }
         if let Operation::Tests { request, module } = &self.operation {
             let reports = request.prepare(&mut command, module, &self)?;
-            // Loading the worktree environment and checking the SDK can outlive
-            // the import or permission that authorized the original selection.
-            let (validate, validated) = async_channel::bounded(1);
-            output
-                .send(Output::ValidateTests(validate))
-                .await
-                .map_err(|_| anyhow!("Maven console closed"))?;
-            validated
-                .recv()
-                .await
-                .map_err(|_| anyhow!("Maven operation cancelled"))?;
+            let precise = request.retry().is_some();
+            let bridge = if request.platform.is_some() {
+                let prepare = Bridge::prepare(request, &self.excluded_roots, |compiler| {
+                    run(
+                        compiler,
+                        output,
+                        cancelled,
+                        executor,
+                        Duration::from_secs(45),
+                    )
+                });
+                match prepare.await {
+                    Ok(bridge) => Some(bridge),
+                    Err(_) if cancelled.is_closed() => bail!("Maven operation cancelled"),
+                    Err(_) if precise => {
+                        bail!("Cannot prepare the JUnit Platform runner. Run the method again.")
+                    }
+                    Err(_) => {
+                        log::debug!(
+                            "JUnit node capture unavailable; retaining Maven method coverage"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(bridge) = &bridge
+                && !precise
+            {
+                let mut option = OsString::from("-Dmaven.test.additionalClasspath=");
+                option.push(bridge.directory());
+                command.arg(option);
+            }
+            // Environment, tool validation and preparation may outlive the original grant.
+            validate_tests(output).await?;
             let status = run_collecting(
                 command,
                 output,
@@ -605,7 +633,43 @@ impl Request {
                 status?;
                 bail!("Maven operation cancelled");
             }
-            return Ok(Completion::Tests(reports.finish(status)));
+            if precise {
+                status?;
+                let bridge = bridge.context("Missing JUnit Platform runner")?;
+                let mut command = bridge.launch(request, &self.excluded_roots)?;
+                command.envs(&environment);
+                let home = request
+                    .java
+                    .ancestors()
+                    .nth(2)
+                    .context("Missing test JDK")?;
+                command.env("JAVA_HOME", home);
+                validate_tests(output).await?;
+                let result = run(
+                    command,
+                    output,
+                    cancelled,
+                    executor,
+                    Duration::from_secs(3600),
+                )
+                .await;
+                ensure!(!cancelled.is_closed(), "Maven operation cancelled");
+                result.context("JUnit Platform could not complete the selected invocations.")?;
+                return Ok(Completion::Tests(bridge.selected_report(request)?));
+            }
+            let mut report = reports.finish(status);
+            if report.complete
+                && report.outcome() == super::test_run::TestOutcome::Failed
+                && let Some(bridge) = bridge
+            {
+                match bridge.observe(request, &report, &self.excluded_roots) {
+                    Ok(retry) => report.retry = retry,
+                    Err(_) => {
+                        log::debug!("JUnit identities could not be matched to this Maven run")
+                    }
+                }
+            }
+            return Ok(Completion::Tests(report));
         }
         if let Operation::Run { module, goals } = &self.operation {
             if self.config.skip_tests == Some(true) {
@@ -785,6 +849,18 @@ fn plugin_goals(plugin: &str, report: &str) -> Result<Vec<String>> {
         "No supported Maven goals in the plugin description"
     );
     Ok(goals)
+}
+
+async fn validate_tests(output: &Sender<Output>) -> Result<()> {
+    let (validate, validated) = async_channel::bounded(1);
+    output
+        .send(Output::ValidateTests(validate))
+        .await
+        .map_err(|_| anyhow!("Maven console closed"))?;
+    validated
+        .recv()
+        .await
+        .map_err(|_| anyhow!("Maven operation cancelled"))?
 }
 
 async fn run(

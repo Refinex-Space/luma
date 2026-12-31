@@ -47,6 +47,20 @@ impl RunnableData {
         self.runnables.get(&buffer_id)?.1.get(&buffer_row)
     }
 
+    pub(super) fn current_row(
+        &self,
+        key: (BufferId, BufferRow),
+        version: &Global,
+    ) -> Option<&RunnableTasks> {
+        // Anchors keep the gutter indicator in place during a reparse, but
+        // task variables still refer to the old syntax node until recomputed.
+        if self.invalidate_buffer_data.contains(&key.0) || &self.runnables.get(&key.0)?.0 != version
+        {
+            return None;
+        }
+        self.runnables(key)
+    }
+
     /// Returns the runnables in `rows` of `buffer`, or all of them, once per `scanned_buffers`, if
     /// the buffer has changed: rows match the buffer only at the version they were computed for.
     pub fn runnables_in_rows<'a>(

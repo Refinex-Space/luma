@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result};
 use collections::{HashMap, HashSet};
@@ -7,7 +8,7 @@ use futures::{
     FutureExt as _,
     future::{Shared, join_all},
 };
-use gpui::{AppContext as _, AsyncApp, Context, Entity, Task};
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task};
 use language::{Anchor, Buffer};
 use lsp::LanguageServerId;
 use rpc::{TypedEnvelope, proto};
@@ -40,6 +41,21 @@ use crate::{
 #[derive(Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct CodeLensActionId(u64);
 
+impl CodeLensActionId {
+    fn new() -> Self {
+        // BufferLspData is recreated on edit. A shared resolve or a mouse
+        // press can outlive that cache and must never address its successor.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl From<CodeLensActionId> for gpui::ElementId {
+    fn from(id: CodeLensActionId) -> Self {
+        ("code-lens", id.0).into()
+    }
+}
+
 pub type CodeLensActions = HashMap<CodeLensActionId, CodeAction>;
 
 pub(super) type CodeLensTask =
@@ -47,11 +63,11 @@ pub(super) type CodeLensTask =
 
 pub type CodeLensResolveTask = Shared<Task<Option<(CodeLensActionId, CodeAction)>>>;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct CodeLensData {
+    source: super::ActionSource,
     pub(super) lens: HashMap<LanguageServerId, CodeLensActions>,
     fetched_servers: HashSet<LanguageServerId>,
-    pub(super) next_id: u64,
     pub(super) update: Option<RunningFetch<CodeLensTask>>,
     pub(super) resolving: HashMap<(LanguageServerId, CodeLensActionId), CodeLensResolveTask>,
 }
@@ -89,6 +105,55 @@ fn flatten_cache(lens: &HashMap<LanguageServerId, CodeLensActions>) -> CodeLensA
 }
 
 impl LspStore {
+    fn current_code_lenses(&self, buffer: &Entity<Buffer>, cx: &App) -> Option<&CodeLensData> {
+        let document = buffer.read(cx);
+        let data = self.lsp_data.get(&document.remote_id())?;
+        let cache = data.code_lens.as_ref()?;
+        (data.buffer_version == document.version()
+            && cache.source == self.action_source(buffer, cx)?)
+        .then_some(cache)
+    }
+
+    /// A cached action can disappear before the editor receives a refresh event.
+    pub fn is_code_lens_current(
+        &self,
+        buffer: &Entity<Buffer>,
+        id: CodeLensActionId,
+        action: &CodeAction,
+        cx: &App,
+    ) -> bool {
+        if self
+            .current_code_lenses(buffer, cx)
+            .and_then(|cache| cache.lens.get(&action.server_id))
+            .and_then(|lenses| lenses.get(&id))
+            != Some(action)
+        {
+            return false;
+        }
+        if self.as_local().is_some() {
+            self.opened_buffer_supports(
+                buffer.read(cx),
+                action.server_id,
+                "textDocument/codeLens",
+                |capabilities| capabilities.code_lens_provider.is_some(),
+                cx,
+            )
+        } else {
+            self.remote_text_document_capability_matches(
+                buffer,
+                action.server_id,
+                "textDocument/codeLens",
+                |capabilities| {
+                    capabilities
+                        .server_capabilities
+                        .code_lens_provider
+                        .is_some()
+                },
+                cx,
+            )
+        }
+    }
+
     pub(super) fn refresh_code_lens(
         &mut self,
         for_server: Option<LanguageServerId>,
@@ -122,19 +187,17 @@ impl LspStore {
         buffer: &Entity<Buffer>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<CodeLensActions>>> {
-        let buffer_id = buffer.read(cx).remote_id();
         let fetch_task = self.fetch_code_lenses(buffer, cx);
+        let buffer = buffer.clone();
 
         cx.spawn(async move |lsp_store, cx| {
             fetch_task
                 .await
                 .map_err(|e| anyhow::anyhow!("code lens fetch failed: {e:#}"))?;
 
-            let actions = lsp_store.read_with(cx, |lsp_store, _| {
+            let actions = lsp_store.read_with(cx, |lsp_store, cx| {
                 lsp_store
-                    .lsp_data
-                    .get(&buffer_id)
-                    .and_then(|data| data.code_lens.as_ref())
+                    .current_code_lenses(&buffer, cx)
                     .map(|code_lens| flatten_cache(&code_lens.lens))
             })?;
             Ok(actions)
@@ -148,10 +211,23 @@ impl LspStore {
     ) -> CodeLensTask {
         let version_queried_for = buffer.read(cx).version();
         let buffer_id = buffer.read(cx).remote_id();
+        let Some(source) = self.action_source(buffer, cx) else {
+            if let Some(data) = self.current_lsp_data(buffer_id) {
+                data.code_lens = None;
+            }
+            return Task::ready(Ok(None)).shared();
+        };
         let current_servers = self.language_server_ids_for_request(buffer, &GetCodeLens, cx);
 
         let mut servers_to_query = None;
         if let Some(lsp_data) = self.current_lsp_data(buffer_id) {
+            if lsp_data
+                .code_lens
+                .as_ref()
+                .is_some_and(|cache| cache.source != source)
+            {
+                lsp_data.code_lens = None;
+            }
             if let Some(cached_lens) = &mut lsp_data.code_lens {
                 if !version_queried_for.changed_since(&lsp_data.buffer_version) {
                     match missing_servers_to_query(
@@ -180,7 +256,13 @@ impl LspStore {
         let lens_lsp_data = self
             .latest_lsp_data(buffer, cx)
             .code_lens
-            .get_or_insert_default();
+            .get_or_insert_with(|| CodeLensData {
+                source,
+                lens: HashMap::default(),
+                fetched_servers: HashSet::default(),
+                update: None,
+                resolving: HashMap::default(),
+            });
         let fetch_id = next_lsp_fetch_id();
         let queried_servers = servers_to_query
             .clone()
@@ -196,6 +278,13 @@ impl LspStore {
                         .await;
                     let fetched_lens = lsp_store
                         .update(cx, |lsp_store, cx| {
+                            if lsp_store
+                                .current_code_lenses(&buffer, cx)
+                                .and_then(|cache| cache.update.as_ref())
+                                .is_none_or(|running| running.id != fetch_id)
+                            {
+                                return Task::ready(Ok(None));
+                            }
                             lsp_store.fetch_code_lens_for_buffer(&buffer, servers_to_query, cx)
                         })
                         .map_err(Arc::new)?
@@ -224,7 +313,8 @@ impl LspStore {
                     };
 
                     lsp_store
-                        .update(cx, |lsp_store, _| {
+                        .update(cx, |lsp_store, cx| {
+                            lsp_store.current_code_lenses(&buffer, cx)?;
                             let lsp_data = lsp_store.current_lsp_data(buffer_id)?;
                             let code_lens = lsp_data.code_lens.as_mut()?;
                             if !RunningFetch::take_finished(&mut code_lens.update, fetch_id) {
@@ -237,9 +327,7 @@ impl LspStore {
                                     let mut cache = CodeLensActions::default();
                                     cache.reserve(actions.len());
                                     for action in actions {
-                                        let id = CodeLensActionId(code_lens.next_id);
-                                        code_lens.next_id += 1;
-                                        cache.insert(id, action);
+                                        cache.insert(CodeLensActionId::new(), action);
                                     }
                                     tagged.insert(server_id, cache);
                                 }
@@ -369,11 +457,7 @@ impl LspStore {
     ) -> CodeLensResolveTask {
         let buffer_id = buffer.read(cx).remote_id();
 
-        let Some(code_lens) = self
-            .lsp_data
-            .get_mut(&buffer_id)
-            .and_then(|data| data.code_lens.as_mut())
-        else {
+        let Some(code_lens) = self.current_code_lenses(buffer, cx) else {
             return Task::ready(None).shared();
         };
         let key = (server_id, lens_id);
@@ -390,98 +474,41 @@ impl LspStore {
         if cached.resolved {
             return Task::ready(Some((lens_id, cached.clone()))).shared();
         }
-        let LspAction::CodeLens(lens) = &cached.lsp_action else {
+        if !matches!(cached.lsp_action, LspAction::CodeLens(_)) {
             return Task::ready(None).shared();
-        };
-        let lens = lens.clone();
+        }
         let action = cached.clone();
-
-        if !self.text_document_capability_matches_for_server(
-            buffer,
-            server_id,
-            "textDocument/codeLens",
-            |capabilities| GetCodeLens::can_resolve_lens(capabilities.server_capabilities),
-            cx,
-        ) {
+        if !self.can_resolve_lsp_action_for_buffer(buffer, &action, cx) {
             return Task::ready(None).shared();
         }
 
-        if self.upstream_client().is_some() {
-            let resolve = self.resolve_code_action(buffer, action, cx);
-            let task = cx
-                .spawn(async move |lsp_store, cx| {
-                    let resolved = resolve
-                        .await
-                        .context("resolving remote code lens")
-                        .log_err()?;
-                    lsp_store
-                        .update(cx, |lsp_store, _| {
-                            let code_lens = lsp_store
-                                .lsp_data
-                                .get_mut(&buffer_id)
-                                .and_then(|data| data.code_lens.as_mut())?;
-                            code_lens.resolving.remove(&key);
-                            let action = code_lens
-                                .lens
-                                .get_mut(&server_id)
-                                .and_then(|cache| cache.get_mut(&lens_id))?;
-                            action.resolved = true;
-                            action.lsp_action = resolved.lsp_action;
-                            Some((lens_id, action.clone()))
-                        })
-                        .ok()
-                        .flatten()
-                })
-                .shared();
-            if let Some(code_lens) = self
-                .lsp_data
-                .get_mut(&buffer_id)
-                .and_then(|data| data.code_lens.as_mut())
-            {
-                code_lens.resolving.insert(key, task.clone());
-            }
-            return task;
-        }
-
-        let Some(server) = self.language_server_for_id(server_id) else {
-            return Task::ready(None).shared();
-        };
-        let request_timeout = ProjectSettings::get_global(cx)
-            .global_lsp_settings
-            .get_request_timeout();
-
+        let resolve = self.resolve_code_action(buffer, action, cx);
+        let buffer = buffer.clone();
         let task = cx
-            .spawn({
-                async move |lsp_store, cx| {
-                    let response = server
-                        .request::<lsp::request::CodeLensResolve>(lens, request_timeout)
-                        .await
-                        .into_response();
-                    lsp_store
-                        .update(cx, |lsp_store, _| {
-                            let code_lens = lsp_store
-                                .lsp_data
-                                .get_mut(&buffer_id)
-                                .and_then(|data| data.code_lens.as_mut())?;
-                            code_lens.resolving.remove(&key);
-                            let resolved_lens = match response {
-                                Ok(resolved_lens) => resolved_lens,
-                                Err(e) => {
-                                    log::warn!("Failed to resolve code lens: {e:#}");
-                                    return None;
-                                }
-                            };
-                            let action = code_lens
-                                .lens
-                                .get_mut(&server_id)
-                                .and_then(|cache| cache.get_mut(&lens_id))?;
-                            action.resolved = true;
-                            action.lsp_action = LspAction::CodeLens(resolved_lens);
-                            Some((lens_id, action.clone()))
-                        })
-                        .ok()
-                        .flatten()
-                }
+            .spawn(async move |lsp_store, cx| {
+                let response = resolve.await;
+                lsp_store
+                    .update(cx, |lsp_store, cx| {
+                        lsp_store.current_code_lenses(&buffer, cx)?;
+                        let cache = lsp_store.lsp_data.get_mut(&buffer_id)?.code_lens.as_mut()?;
+                        drop(cache.resolving.remove(&key)?);
+                        let action = cache.lens.get_mut(&server_id)?.get_mut(&lens_id)?;
+                        let resolved = response.context("resolving code lens").log_err()?;
+                        // A resolve can supply the command, but never retarget a lens.
+                        if !resolved.resolved
+                            || resolved.server_id != server_id
+                            || resolved.range != action.range
+                            || !matches!((&action.lsp_action, &resolved.lsp_action),
+                                (LspAction::CodeLens(original), LspAction::CodeLens(updated))
+                                    if original.range == updated.range)
+                        {
+                            return None;
+                        }
+                        *action = resolved.clone();
+                        Some((lens_id, resolved))
+                    })
+                    .ok()
+                    .flatten()
             })
             .shared();
 
@@ -528,6 +555,21 @@ impl Project {
         range: Range<Anchor>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<CodeAction>>>> {
+        let tagged = self.code_lens_entries(buffer, range, cx);
+        cx.background_spawn(async move {
+            Ok(tagged
+                .await?
+                .map(|entries| entries.into_iter().map(|(_, action)| action).collect()))
+        })
+    }
+
+    /// Keep the cache identity until the menu has confirmed the chosen command.
+    pub fn code_lens_entries(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        range: Range<Anchor>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<(CodeLensActionId, CodeAction)>>>> {
         let snapshot = buffer.read(cx).snapshot();
         let range = range.to_point(&snapshot);
         let range_start = snapshot.anchor_before(range.start);
@@ -567,7 +609,7 @@ impl Project {
             // Sort by id to recover server-emit order at the menu boundary.
             let mut entries: Vec<_> = tagged.into_iter().collect();
             entries.sort_by_key(|(id, _)| *id);
-            Ok(Some(entries.into_iter().map(|(_, a)| a).collect()))
+            Ok(Some(entries))
         })
     }
 }

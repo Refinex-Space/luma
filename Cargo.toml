@@ -95,6 +95,7 @@ members = [
     "crates/github_releases",
     "crates/go_to_line",
     "crates/google_ai",
+    "crates/gpui_apple",
     "crates/gpui_tokio",
     "crates/grammars",
     "crates/hang_telemetry",
@@ -145,7 +146,6 @@ members = [
     "crates/notifications",
     "crates/oauth_callback_server",
     "crates/ollama",
-    "crates/onboarding",
     "crates/open_ai",
     "crates/open_path_prompt",
     "crates/open_router",
@@ -417,7 +417,6 @@ node_runtime = { path = "crates/node_runtime" }
 notifications = { path = "crates/notifications" }
 oauth_callback_server = { path = "crates/oauth_callback_server" }
 ollama = { path = "crates/ollama" }
-onboarding = { path = "crates/onboarding" }
 open_ai = { path = "crates/open_ai" }
 open_path_prompt = { path = "crates/open_path_prompt" }
 open_router = { path = "crates/open_router", features = ["schemars"] }
@@ -897,6 +896,9 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+[patch."https://github.com/zed-industries/gpui"]
+gpui_apple = { path = "crates/gpui_apple" }
+
 [patch.crates-io]
 # Unify `tree_sitter_language::LanguageFn` between crates.io grammar crates and
 # the git tree-sitter above; two instances of the crate would make grammar
@@ -960,6 +962,7 @@ wasmtime-environ = { opt-level = 3 }
 wasmtime-internal-cranelift = { opt-level = 3 }
 minidumper = { opt-level = 3 }
 serde_json = { opt-level = 3 }
+sha2 = { opt-level = 3 }
 # Build single-source-file crates with cg=1 as it helps make `cargo build` of a whole workspace a bit faster
 activity_indicator = { codegen-units = 1 }
 assets = { codegen-units = 1 }

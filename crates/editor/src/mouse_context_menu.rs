@@ -118,9 +118,19 @@ impl MouseContextMenu {
         // calling `contains_focused` on the editor's focus handle returns
         // `true` when the `ContextMenu` is focused.
         let focus_handle = context_menu_focus.clone();
+        let source = window.focused(cx);
+        let menu_id = context_menu.entity_id();
         cx.on_next_frame(window, move |_, window, cx| {
-            cx.on_next_frame(window, move |_, window, cx| {
-                window.focus(&focus_handle, cx);
+            cx.on_next_frame(window, move |editor, window, cx| {
+                if editor
+                    .mouse_context_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.context_menu.entity_id() == menu_id)
+                    && window.focused(cx) == source
+                    && focus_handle.is_rendered(window)
+                {
+                    window.focus(&focus_handle, cx);
+                }
             });
         });
 
@@ -366,6 +376,34 @@ impl Editor {
                     .language()
                     .is_some_and(|language| language.name() == "Java")
         });
+        let origins = rendered.is_none()
+            && window.is_action_available(&crate::actions::TraceSymbolOrigins, cx)
+            && singleton
+                .as_ref()
+                .and_then(|buffer| buffer.read(cx).language())
+                .is_some_and(|language| {
+                    matches!(
+                        language.name().as_ref(),
+                        "Rust" | "Java" | "TypeScript" | "TSX" | "JavaScript"
+                    )
+                });
+        let value_flow = rendered.is_none()
+            && window.is_action_available(&crate::actions::ShowValueSources, cx)
+            && singleton
+                .as_ref()
+                .and_then(|buffer| buffer.read(cx).language())
+                .is_some_and(|language| {
+                    language.grammar().is_some()
+                        && matches!(
+                            language.name().as_ref(),
+                            "Java" | "Rust" | "TypeScript" | "TSX"
+                        )
+                });
+        let related =
+            rendered.is_none() && window.is_action_available(&crate::actions::GoToRelated, cx);
+        let local_history = window.is_action_available(&crate::actions::ShowLocalHistory, cx);
+        let analyze_impact =
+            is_java && window.is_action_available(&crate::actions::AnalyzeSymbolImpact, cx);
         let gradle_file = rendered.is_none()
             && window.is_action_available(&crate::actions::ShowGradleProjects, cx)
             && singleton.as_ref().is_some_and(|buffer| {
@@ -421,7 +459,14 @@ impl Editor {
             });
         let editor = cx.weak_entity();
         let read_only = self.read_only(cx);
+        let check = self.capture_action_check(editor.clone(), cx);
+        let code_action_reason = self
+            .action_availability(&ToggleCodeActions::default(), cx)
+            .reason();
+        let source_focus = self.focus_handle(cx);
         ui::ContextMenu::build(window, cx, |mut menu, _, cx| {
+            let menu_id = cx.entity_id();
+            let source_editor = editor.clone();
             if rendered.is_none() {
                 menu = menu.on_blur_subscription(Subscription::new(|| {}));
             }
@@ -442,7 +487,39 @@ impl Editor {
                             .handler(move |window, cx| dispatch(action.boxed_clone(), window, cx)),
                     )
                 } else {
-                    menu.action_disabled_when(disabled, label, action)
+                    let reason = if action.as_any().is::<ToggleCodeActions>() {
+                        code_action_reason
+                    } else if disabled
+                        && read_only
+                        && (action.as_any().is::<Format>()
+                            || action.as_any().is::<FormatSelections>()
+                            || action.as_any().is::<Rename>()
+                            || action.as_any().is::<Cut>()
+                            || action.as_any().is::<Paste>())
+                    {
+                        Some(ui::t("This tab is read-only"))
+                    } else {
+                        None
+                    };
+                    let check = check.clone();
+                    let focus = source_focus.clone();
+                    let editor = source_editor.clone();
+                    menu.item(
+                        ui::ContextMenuEntry::new(label)
+                            .handler_for_action(action.boxed_clone(), move |window, cx| {
+                                if editor.upgrade().is_some_and(|editor| {
+                                    editor.read(cx).mouse_context_menu.as_ref().is_some_and(
+                                        |menu| menu.context_menu.entity_id() == menu_id,
+                                    )
+                                }) {
+                                    Editor::dispatch_checked_action(
+                                        &check, &focus, &*action, window, cx,
+                                    );
+                                }
+                            })
+                            .disabled(disabled)
+                            .when_some(reason, |entry, reason| entry.disabled_with_reason(reason)),
+                    )
                 }
             };
             // Preserve the IDE commands, but keep the first screen of a Markdown
@@ -495,12 +572,50 @@ impl Editor {
                 Box::new(GoToImplementation::default()),
                 false,
             );
+            if related {
+                menu = source_action(
+                    menu,
+                    ui::t("Go to Related Symbol"),
+                    Box::new(crate::actions::GoToRelated),
+                    false,
+                );
+            }
+            if is_java {
+                menu = source_action(
+                    menu,
+                    ui::t("Go to Super Method or Class"),
+                    Box::new(crate::actions::GoToSuper),
+                    false,
+                );
+            }
             menu = source_action(
                 menu,
                 ui::t("Find All References"),
                 Box::new(FindAllReferences::default()),
                 false,
             );
+            if value_flow {
+                menu = source_action(
+                    menu,
+                    ui::t("Value Sources"),
+                    Box::new(crate::actions::ShowValueSources),
+                    false,
+                );
+                menu = source_action(
+                    menu,
+                    ui::t("Value Uses"),
+                    Box::new(crate::actions::ShowValueSinks),
+                    false,
+                );
+            }
+            if origins {
+                menu = source_action(
+                    menu,
+                    ui::t("Trace Symbol Origins"),
+                    Box::new(crate::actions::TraceSymbolOrigins),
+                    false,
+                );
+            }
             if rendered.is_none()
                 && !read_only
                 && let Some(file) = singleton.as_ref().and_then(|buffer| buffer.read(cx).file())
@@ -539,6 +654,14 @@ impl Editor {
             }
             if is_java && rendered.is_none() {
                 menu = action(menu, ui::t("Find Java Usages"), Box::new(FindUsages), false);
+                if analyze_impact {
+                    menu = action(
+                        menu,
+                        ui::t("Analyze Impact and Related Tests"),
+                        Box::new(crate::actions::AnalyzeSymbolImpact),
+                        false,
+                    );
+                }
                 menu = action(
                     menu,
                     ui::t("Java Refactoring"),
@@ -570,6 +693,12 @@ impl Editor {
                     false,
                 );
                 menu = action(menu, ui::t("Show Subtypes"), Box::new(ShowSubtypes), false);
+                menu = action(
+                    menu,
+                    ui::t("Method Hierarchy"),
+                    Box::new(crate::actions::ShowMethodHierarchy),
+                    false,
+                );
                 if is_spring {
                     menu = action(
                         menu.separator(),
@@ -658,6 +787,23 @@ impl Editor {
                 }),
                 false,
             );
+            if rendered.is_none()
+                && !read_only
+                && let Some(file) = singleton.as_ref().and_then(|buffer| buffer.read(cx).file())
+                && file.is_local()
+                && !file.is_private()
+                && let Some(project) = self.project().map(|project| project.read(cx))
+                && project.is_local()
+                && !project.is_shared()
+                && local_history
+            {
+                menu = action(
+                    menu,
+                    ui::t("Local History"),
+                    Box::new(crate::actions::ShowLocalHistory),
+                    false,
+                );
+            }
             if !disable_ai && has_selections {
                 menu = action(
                     menu,
@@ -731,11 +877,10 @@ impl Editor {
                             }),
                     );
             } else {
-                menu = menu
-                    .action(ui::t("Cut"), Box::new(Cut))
-                    .action(ui::t("Copy"), Box::new(Copy))
-                    .action(ui::t("Copy and Trim"), Box::new(CopyAndTrim))
-                    .action(ui::t("Paste"), Box::new(Paste));
+                menu = action(menu, ui::t("Cut"), Box::new(Cut), read_only);
+                menu = action(menu, ui::t("Copy"), Box::new(Copy), false);
+                menu = action(menu, ui::t("Copy and Trim"), Box::new(CopyAndTrim), false);
+                menu = action(menu, ui::t("Paste"), Box::new(Paste), read_only);
             }
             menu = action(
                 menu.separator(),
@@ -798,6 +943,97 @@ mod tests {
         },
     };
     use indoc::indoc;
+
+    #[gpui::test]
+    async fn context_menu_pending_focus_cannot_revive_a_closed_menu(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+        cx.set_state("leˇft + right");
+        let point = cx.display_point("leˇft + right");
+        let dismissed = cx.update_editor(|editor, window, cx| {
+            deploy_context_menu(editor, None, point, window, cx);
+            let menu = editor.mouse_context_menu.take().expect("opened menu");
+            let focus = menu.context_menu.focus_handle(cx);
+            window.focus(&editor.focus_handle(cx), cx);
+            cx.notify();
+            focus
+        });
+        for _ in 0..3 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        cx.editor(|editor, window, cx| {
+            assert!(!dismissed.is_focused(window));
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    async fn context_menu_shortcut_rechecks_the_original_text(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+        for replace in [false, true] {
+            cx.set_state("«alphaˇ»");
+            let point = cx.display_point("alˇpha");
+            let menu = cx.update_editor(|editor, window, cx| {
+                deploy_context_menu(editor, None, point, window, cx);
+                editor
+                    .mouse_context_menu
+                    .as_ref()
+                    .expect("opened menu")
+                    .context_menu
+                    .clone()
+            });
+            cx.run_until_parked();
+            if replace {
+                cx.set_state("«omegaˇ»");
+            }
+            menu.update_in(&mut cx.cx.cx, |menu, window, cx| {
+                menu.on_action_dispatch(&Cut, window, cx);
+            });
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(100));
+            cx.run_until_parked();
+            assert_eq!(cx.buffer_text(), if replace { "omega" } else { "" });
+        }
+    }
+
+    #[gpui::test]
+    async fn context_menu_describes_a_read_only_code_action(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+        cx.set_state("leˇft + right");
+        let point = cx.display_point("leˇft + right");
+        cx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(1800.)));
+        cx.simulate_accessibility_activation();
+        cx.update_editor(|editor, window, cx| {
+            editor.set_read_only(true);
+            deploy_context_menu(editor, None, point, window, cx);
+        });
+        for _ in 0..3 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("tree");
+            let action = tree["nodes"]
+                .as_object()
+                .expect("nodes")
+                .values()
+                .find(|node| {
+                    node["aria"]["role"] == "MenuItem"
+                        && node["aria"]["label"] == ui::t("Show Code Actions")
+                })
+                .expect("code action menu entry");
+            assert_eq!(
+                action["aria"]["description"],
+                ui::t("This tab is read-only")
+            );
+        });
+    }
 
     #[gpui::test]
     async fn test_mouse_context_menu(cx: &mut gpui::TestAppContext) {

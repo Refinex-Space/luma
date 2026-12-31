@@ -1059,7 +1059,7 @@ impl VariableList {
     }
 
     #[track_caller]
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn variables(&self) -> Vec<dap::Variable> {
         self.entries
             .iter()

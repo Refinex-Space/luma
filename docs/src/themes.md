@@ -9,13 +9,13 @@ Zed comes with a number of built-in themes, with more themes available as extens
 
 ## Selecting a Theme
 
-See what themes are installed and preview them via the Theme Selector, which you can open from the command palette with the {#action theme_selector::Toggle} (bound to {#kb theme_selector::Toggle}) action.
+Press {#kb search::FindAction} and run {#action theme_selector::Toggle} to preview your installed themes.
 
 Navigating through the theme list by moving up and down will change the theme in real time and hitting enter will save the selected one to your settings file.
 
 ## Installing New Themes
 
-You can find hundreds of different theme options in Zed's extensions store, which you can access via the command palette with {#action zed::Extensions} or the [Zed website](https://zed.dev/extensions?filter=themes).
+To browse themes, run {#action zed::Extensions} from **Find Action** or visit the [extension catalog](https://zed.dev/extensions?filter=themes).
 
 Many popular themes have been ported to Zed, and if you're struggling to choose one, visit [zed-themes.com](https://zed-themes.com), a third-party gallery with visible previews for many of them.
 
@@ -29,7 +29,7 @@ You can then export the JSON for [local use](./themes.md#local-themes) or for [p
 ## Configuring a Theme
 
 Your selected theme is stored in your settings file.
-You can open your settings file from the command palette with {#action zed::OpenSettingsFile} (bound to {#kb zed::OpenSettingsFile}).
+You can open your settings file from **Find Action** with {#action zed::OpenSettingsFile} (bound to {#kb zed::OpenSettingsFile}).
 
 By default, Zed maintains two themes: one for light mode and one for dark mode.
 You can set the mode to `"dark"` or `"light"` to ignore the current system mode.
@@ -46,7 +46,7 @@ You can set the mode to `"dark"` or `"light"` to ignore the current system mode.
 
 ### Toggle Theme Mode from the Keyboard
 
-Use {#kb theme::ToggleMode} to switch the current theme mode between light and dark.
+Run {#action theme::ToggleMode} to switch between light and dark modes.
 
 If your settings currently use a static theme value, like:
 

@@ -253,6 +253,25 @@ impl_numeric_stepper_nonzero_int!(NonZeroU64, u64);
 impl_numeric_stepper_nonzero_int!(NonZero<usize>, usize);
 
 type OnChangeCallback<T> = Rc<dyn Fn(&T, &mut Window, &mut App) + 'static>;
+type OnInputCallback<T> = Rc<dyn Fn(String, Option<T>, &mut Window, &mut App)>;
+type StepCallback = Rc<dyn Fn(ValueChangeDirection, Modifiers, &mut Window, &mut App)>;
+
+#[derive(Clone)]
+struct EditorActions<T> {
+    on_change: OnChangeCallback<T>,
+    on_input: Option<OnInputCallback<T>>,
+    step: StepCallback,
+    min: T,
+    max: T,
+}
+
+struct SyncedValue<T> {
+    value: Option<T>,
+    invalid_text: Option<String>,
+    // Editor::set_text also emits Edited. Remember the text before setting it
+    // so a step, accessibility action or reset cannot masquerade as typing.
+    editor_text: String,
+}
 
 #[derive(IntoElement, RegisterComponent)]
 pub struct NumberField<T: NumberFieldType = usize> {
@@ -262,10 +281,10 @@ pub struct NumberField<T: NumberFieldType = usize> {
     mode: Entity<NumberFieldMode>,
     /// Stores a weak reference to the editor when in edit mode, so buttons can update its text
     edit_editor: Entity<Option<WeakEntity<Editor>>>,
-    /// Stores the on_change callback in Entity state so it's not stale in focus_out handlers
-    on_change_state: Entity<Option<OnChangeCallback<T>>>,
-    /// Tracks the last prop value we synced to, so we can detect external changes (like reset)
-    last_synced_value: Entity<Option<T>>,
+    editor_actions: Entity<Option<EditorActions<T>>>,
+    synced: Entity<SyncedValue<T>>,
+    on_input: Option<OnInputCallback<T>>,
+    invalid_text: Option<String>,
     format: Box<dyn FnOnce(&T) -> String>,
     large_step: T,
     small_step: T,
@@ -283,29 +302,28 @@ impl<T: NumberFieldType> NumberField<T> {
     pub fn new(id: impl Into<ElementId>, value: T, window: &mut Window, cx: &mut App) -> Self {
         let id = id.into();
 
-        let (mode, focus_handle, edit_editor, on_change_state, last_synced_value) =
+        let (mode, focus_handle, edit_editor, editor_actions, synced) =
             window.with_id(id.clone(), |window| {
                 let mode = window.use_state(cx, |_, _| NumberFieldMode::default());
                 let focus_handle = window.use_state(cx, |_, cx| cx.focus_handle());
                 let edit_editor = window.use_state(cx, |_, _| None);
-                let on_change_state: Entity<Option<OnChangeCallback<T>>> =
-                    window.use_state(cx, |_, _| None);
-                let last_synced_value: Entity<Option<T>> = window.use_state(cx, |_, _| None);
-                (
-                    mode,
-                    focus_handle,
-                    edit_editor,
-                    on_change_state,
-                    last_synced_value,
-                )
+                let editor_actions = window.use_state(cx, |_, _| None);
+                let synced = window.use_state(cx, |_, _| SyncedValue {
+                    value: None,
+                    invalid_text: None,
+                    editor_text: String::new(),
+                });
+                (mode, focus_handle, edit_editor, editor_actions, synced)
             });
 
         Self {
             id,
             mode,
             edit_editor,
-            on_change_state,
-            last_synced_value,
+            editor_actions,
+            synced,
+            on_input: None,
+            invalid_text: None,
             value,
             focus_handle: focus_handle.read(cx).clone(),
             format: Box::new(T::default_format),
@@ -360,9 +378,165 @@ impl<T: NumberFieldType> NumberField<T> {
         self
     }
 
-    fn sync_on_change_state(&self, cx: &mut App) {
-        self.on_change_state
-            .update(cx, |state, _| *state = Some(self.on_change.clone()));
+    /// Reports edits immediately, including incomplete values. The owner keeps
+    /// invalid text while a virtualized settings row is off screen.
+    pub(crate) fn draft(
+        mut self,
+        invalid_text: Option<&str>,
+        on_input: impl Fn(String, Option<T>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.invalid_text = invalid_text.map(str::to_owned);
+        self.on_input = Some(Rc::new(on_input));
+        self
+    }
+
+    fn edit_control(&self, window: &mut Window, cx: &mut App) -> AnyElement {
+        let expected_text = self
+            .invalid_text
+            .clone()
+            .unwrap_or_else(|| self.value.to_string());
+        let editor = window.use_keyed_state((self.id.clone(), "numeric-editor-state"), cx, {
+            let synced = self.synced.clone();
+            |window, cx| {
+                let mut editor = Editor::single_line(window, cx);
+                editor.set_text_style_refinement(TextStyleRefinement {
+                    color: Some(cx.theme().colors().text),
+                    text_align: Some(TextAlign::Center),
+                    ..Default::default()
+                });
+                synced.update(cx, |state, _| state.editor_text.clone_from(&expected_text));
+                editor.set_text(expected_text.clone(), window, cx);
+                let editor_weak = cx.entity().downgrade();
+                self.edit_editor.update(cx, |state, _| {
+                    *state = Some(editor_weak);
+                });
+                let step = {
+                    let actions = self.editor_actions.clone();
+                    let editor = cx.weak_entity();
+                    move |direction, window: &mut Window, cx: &mut App| {
+                        let Some(actions) = actions.read(cx).clone() else {
+                            return;
+                        };
+                        if actions.on_input.is_none()
+                            && !editor
+                                .upgrade()
+                                .is_some_and(|editor| editor.read(cx).text(cx).parse::<T>().is_ok())
+                        {
+                            return;
+                        }
+                        (actions.step)(direction, window.modifiers(), window, cx);
+                    }
+                };
+                editor
+                    .register_action::<MoveUp>({
+                        let step = step.clone();
+                        move |_, window, cx| step(ValueChangeDirection::Increment, window, cx)
+                    })
+                    .detach();
+                editor
+                    .register_action::<MoveDown>(move |_, window, cx| {
+                        step(ValueChangeDirection::Decrement, window, cx)
+                    })
+                    .detach();
+                cx.subscribe_in(&cx.entity(), window, {
+                    let actions = self.editor_actions.clone();
+                    move |editor, _, event: &editor::EditorEvent, window, cx| {
+                        if !matches!(event, editor::EditorEvent::Edited { .. })
+                            || !editor.is_focused(window)
+                        {
+                            return;
+                        }
+                        let Some(EditorActions {
+                            on_input: Some(input),
+                            min,
+                            max,
+                            ..
+                        }) = actions.read(cx).clone()
+                        else {
+                            return;
+                        };
+                        let text = editor.text(cx);
+                        if text != synced.read(cx).editor_text {
+                            synced.update(cx, |state, _| state.editor_text.clone_from(&text));
+                            let parsed = parse_draft(&text, min, max);
+                            input(text, parsed, window, cx);
+                        }
+                    }
+                })
+                .detach();
+                cx.on_focus_out(&editor.focus_handle(cx), window, {
+                    let actions = self.editor_actions.clone();
+                    move |editor, _, window, cx| {
+                        if let Some(EditorActions {
+                            on_input: None,
+                            on_change,
+                            min,
+                            max,
+                            ..
+                        }) = actions.read(cx).clone()
+                            && let Ok(value) = editor.text(cx).parse::<T>()
+                        {
+                            on_change(&clamp(value, min, max), window, cx);
+                        }
+                    }
+                })
+                .detach();
+                editor
+            }
+        });
+        let focus_handle = editor.focus_handle(cx);
+        let is_focused = focus_handle.is_focused(window);
+        let is_draft = self.on_input.is_some();
+        if is_draft || !is_focused {
+            let current = editor.read(cx).text(cx);
+            let last = self.synced.read(cx);
+            let changed = last.value != Some(self.value) || last.invalid_text != self.invalid_text;
+            let parsed = current.parse::<T>().ok();
+            let should_sync = if is_draft {
+                // Preserve partial decimal edits such as "17." while
+                // the owner echoes the equivalent numeric value.
+                !is_focused
+                    || (changed && (self.invalid_text.is_some() || parsed != Some(self.value)))
+            } else {
+                changed || parsed.is_none_or(|value| value == self.value)
+            };
+            self.synced.update(cx, |state, _| {
+                state.value = Some(self.value);
+                state.invalid_text.clone_from(&self.invalid_text);
+                if should_sync {
+                    state.editor_text.clone_from(&expected_text);
+                }
+            });
+            if should_sync && current != expected_text {
+                editor.update(cx, |editor, cx| {
+                    editor.set_text(expected_text, window, cx);
+                });
+            }
+        }
+        let focus_handle = if self.tab_index.is_some() {
+            focus_handle.tab_index(0isize).tab_stop(true)
+        } else {
+            focus_handle
+        };
+        h_flex()
+            .id((self.id.clone(), "editor"))
+            .role(Role::TextInput)
+            .when_some(self.aria_label.clone(), |this, label| {
+                this.aria_label(label)
+            })
+            .when_some(self.aria_description.clone(), |this, description| {
+                this.aria_description(description)
+            })
+            .flex_1()
+            .h_full()
+            .track_focus(&focus_handle)
+            .when(is_focused, |this| {
+                this.border_1()
+                    .border_color(cx.theme().colors().border_focused)
+            })
+            .child(editor)
+            .on_action::<menu::Confirm>(|_, window, cx| window.blur(cx))
+            .into_any_element()
     }
 }
 
@@ -370,6 +544,23 @@ impl<T: NumberFieldType> NumberField<T> {
 enum ValueChangeDirection {
     Increment,
     Decrement,
+}
+
+fn clamp<T: PartialOrd>(value: T, min: T, max: T) -> T {
+    if value < min {
+        min
+    } else if value > max {
+        max
+    } else {
+        value
+    }
+}
+
+fn parse_draft<T: NumberFieldType>(text: &str, min: T, max: T) -> Option<T> {
+    let value = text.parse::<T>().ok()?;
+    // A pair of positive comparisons rejects unordered values such as NaN.
+    (value >= min && value <= max && text.parse::<f64>().ok().is_none_or(f64::is_finite))
+        .then_some(value)
 }
 
 /// Best-effort conversion of a numeric field value to `f64` for reporting to
@@ -390,10 +581,8 @@ fn a11y_value_to_field_value<T: NumberFieldType>(value: f64) -> Option<T> {
 
 impl<T: NumberFieldType> RenderOnce for NumberField<T> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // Sync the on_change callback to Entity state so focus_out handlers can access it
-        self.sync_on_change_state(cx);
-
         let is_edit_mode = matches!(*self.mode.read(cx), NumberFieldMode::Edit);
+        let is_draft = self.on_input.is_some();
 
         let get_step = {
             let large_step = self.large_step;
@@ -410,19 +599,7 @@ impl<T: NumberFieldType> RenderOnce for NumberField<T> {
             }
         };
 
-        let clamp_value = {
-            let min = self.min_value;
-            let max = self.max_value;
-            move |value: T| -> T {
-                if value < min {
-                    min
-                } else if value > max {
-                    max
-                } else {
-                    value
-                }
-            }
-        };
+        let clamp_value = move |value| clamp(value, self.min_value, self.max_value);
 
         let change_value = {
             move |current: T, step: T, direction: ValueChangeDirection| -> T {
@@ -446,65 +623,82 @@ impl<T: NumberFieldType> RenderOnce for NumberField<T> {
                     .read(cx)
                     .as_ref()
                     .and_then(|weak| weak.upgrade())
-                    .and_then(|editor| editor.read(cx).text(cx).parse::<T>().ok())
+                    .and_then(|editor| {
+                        let text = editor.read(cx).text(cx);
+                        if is_draft {
+                            parse_draft(&text, self.min_value, self.max_value)
+                        } else {
+                            text.parse::<T>().ok()
+                        }
+                    })
                     .unwrap_or(value)
             })
         };
 
-        let update_editor_text = {
+        let commit_value = {
             let edit_editor = self.edit_editor.clone();
+            let synced = self.synced.clone();
+            let on_change = self.on_change.clone();
+            let on_input = self.on_input.clone();
 
             Rc::new(move |new_value: T, window: &mut Window, cx: &mut App| {
-                if !is_edit_mode {
-                    return;
+                let text = new_value.to_string();
+                if is_edit_mode
+                    && let Some(editor) = edit_editor
+                        .read(cx)
+                        .as_ref()
+                        .and_then(|weak| weak.upgrade())
+                {
+                    synced.update(cx, |state, _| state.editor_text.clone_from(&text));
+                    editor.update(cx, |editor, cx| {
+                        editor.set_text(text.clone(), window, cx);
+                    });
                 }
-                let Some(editor) = edit_editor
-                    .read(cx)
-                    .as_ref()
-                    .and_then(|weak| weak.upgrade())
-                else {
-                    return;
-                };
-                editor.update(cx, |editor, cx| {
-                    editor.set_text(format!("{}", new_value), window, cx);
-                });
+                if let Some(on_input) = &on_input {
+                    on_input(text, Some(new_value), window, cx);
+                } else {
+                    on_change(&new_value, window, cx);
+                }
             })
         };
 
-        let step_value = {
-            let on_change = self.on_change.clone();
-            let get_current_value = get_current_value.clone();
-            let update_editor_text = update_editor_text.clone();
-
-            Rc::new(
-                move |direction: ValueChangeDirection,
-                      modifiers: Modifiers,
-                      window: &mut Window,
-                      cx: &mut App| {
-                    let current_value = get_current_value(cx);
-                    let step = get_step(modifiers);
-                    let new_value = change_value(current_value, step, direction);
-
-                    update_editor_text(new_value, window, cx);
-                    on_change(&new_value, window, cx);
-                },
-            )
+        let step_value: StepCallback = {
+            let commit_value = commit_value.clone();
+            Rc::new(move |direction, modifiers, window, cx| {
+                let new_value = change_value(get_current_value(cx), get_step(modifiers), direction);
+                commit_value(new_value, window, cx);
+            })
         };
 
-        let set_value = {
-            let on_change = self.on_change.clone();
-            let update_editor_text = update_editor_text.clone();
+        self.editor_actions.update(cx, |actions, _| {
+            *actions = Some(EditorActions {
+                on_change: self.on_change.clone(),
+                on_input: self.on_input.clone(),
+                step: step_value.clone(),
+                min: self.min_value,
+                max: self.max_value,
+            });
+        });
 
-            move |raw_value: f64, window: &mut Window, cx: &mut App| {
-                let Some(parsed) = a11y_value_to_field_value::<T>(raw_value) else {
-                    return;
-                };
-                let new_value = clamp_value(parsed);
-                update_editor_text(new_value, window, cx);
-                on_change(&new_value, window, cx);
+        let set_value = move |raw_value: f64, window: &mut Window, cx: &mut App| {
+            if is_draft && !raw_value.is_finite() {
+                return;
+            }
+            if let Some(parsed) = a11y_value_to_field_value::<T>(raw_value) {
+                commit_value(clamp_value(parsed), window, cx);
             }
         };
 
+        let value_control = if is_edit_mode {
+            self.edit_control(window, cx)
+        } else {
+            h_flex()
+                .px_1()
+                .flex_1()
+                .justify_center()
+                .child(Label::new((self.format)(&self.value)).color(Color::Muted))
+                .into_any_element()
+        };
         let bg_color = cx.theme().colors().surface_background;
         let hover_bg_color = cx.theme().colors().element_hover;
 
@@ -528,6 +722,10 @@ impl<T: NumberFieldType> RenderOnce for NumberField<T> {
 
         h_flex()
             .id(self.id.clone())
+            .debug_selector({
+                let id = self.id.clone();
+                move || id.to_string()
+            })
             .role(Role::SpinButton)
             .when_some(self.aria_label.clone(), |this, label| {
                 this.aria_label(label)
@@ -535,9 +733,16 @@ impl<T: NumberFieldType> RenderOnce for NumberField<T> {
             .when_some(self.aria_description.clone(), |this, description| {
                 this.aria_description(description)
             })
-            .when_some(a11y_numeric_value(&self.value), |this, value| {
-                this.aria_numeric_value(value)
+            .when_some(self.invalid_text.clone(), |this, text| {
+                this.aria_value(text)
             })
+            .when_some(
+                self.invalid_text
+                    .is_none()
+                    .then(|| a11y_numeric_value(&self.value))
+                    .flatten(),
+                |this, value| this.aria_numeric_value(value),
+            )
             .when_some(a11y_numeric_value(&self.min_value), |this, min| {
                 this.aria_min_numeric_value(min)
             })
@@ -626,188 +831,7 @@ impl<T: NumberFieldType> RenderOnce for NumberField<T> {
                             .border_color(border_color)
                             .bg(bg_color)
                             .in_focus(|this| this.border_color(focus_border_color))
-                            .child(match *self.mode.read(cx) {
-                                NumberFieldMode::Read => h_flex()
-                                    .px_1()
-                                    .flex_1()
-                                    .justify_center()
-                                    .child(
-                                        Label::new((self.format)(&self.value)).color(Color::Muted),
-                                    )
-                                    .into_any_element(),
-                                NumberFieldMode::Edit => {
-                                    let expected_text = format!("{}", self.value);
-
-                                    let editor = window.use_state(cx, {
-                                        let expected_text = expected_text.clone();
-
-                                        move |window, cx| {
-                                            let mut editor = Editor::single_line(window, cx);
-
-                                            editor.set_text_style_refinement(TextStyleRefinement {
-                                                color: Some(cx.theme().colors().text),
-                                                text_align: Some(TextAlign::Center),
-                                                ..Default::default()
-                                            });
-
-                                            editor.set_text(expected_text, window, cx);
-
-                                            let editor_weak = cx.entity().downgrade();
-
-                                            self.edit_editor.update(cx, |state, _| {
-                                                *state = Some(editor_weak);
-                                            });
-
-                                            editor
-                                                .register_action::<MoveUp>({
-                                                    let on_change = self.on_change.clone();
-                                                    let editor_handle = cx.entity().downgrade();
-                                                    move |_, window, cx| {
-                                                        let Some(editor) = editor_handle.upgrade()
-                                                        else {
-                                                            return;
-                                                        };
-                                                        editor.update(cx, |editor, cx| {
-                                                            if let Ok(current_value) =
-                                                                editor.text(cx).parse::<T>()
-                                                            {
-                                                                let step =
-                                                                    get_step(window.modifiers());
-                                                                let new_value = change_value(
-                                                                    current_value,
-                                                                    step,
-                                                                    ValueChangeDirection::Increment,
-                                                                );
-                                                                editor.set_text(
-                                                                    format!("{}", new_value),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                                on_change(&new_value, window, cx);
-                                                            }
-                                                        });
-                                                    }
-                                                })
-                                                .detach();
-
-                                            editor
-                                                .register_action::<MoveDown>({
-                                                    let on_change = self.on_change.clone();
-                                                    let editor_handle = cx.entity().downgrade();
-                                                    move |_, window, cx| {
-                                                        let Some(editor) = editor_handle.upgrade()
-                                                        else {
-                                                            return;
-                                                        };
-                                                        editor.update(cx, |editor, cx| {
-                                                            if let Ok(current_value) =
-                                                                editor.text(cx).parse::<T>()
-                                                            {
-                                                                let step =
-                                                                    get_step(window.modifiers());
-                                                                let new_value = change_value(
-                                                                    current_value,
-                                                                    step,
-                                                                    ValueChangeDirection::Decrement,
-                                                                );
-                                                                editor.set_text(
-                                                                    format!("{}", new_value),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                                on_change(&new_value, window, cx);
-                                                            }
-                                                        });
-                                                    }
-                                                })
-                                                .detach();
-
-                                            cx.on_focus_out(&editor.focus_handle(cx), window, {
-                                                let on_change_state = self.on_change_state.clone();
-                                                move |this, _, window, cx| {
-                                                    if let Ok(parsed_value) =
-                                                        this.text(cx).parse::<T>()
-                                                    {
-                                                        let new_value = clamp_value(parsed_value);
-                                                        let on_change =
-                                                            on_change_state.read(cx).clone();
-
-                                                        if let Some(on_change) = on_change.as_ref()
-                                                        {
-                                                            on_change(&new_value, window, cx);
-                                                        }
-                                                    };
-                                                }
-                                            })
-                                            .detach();
-
-                                            editor
-                                        }
-                                    });
-
-                                    let focus_handle = editor.focus_handle(cx);
-                                    let is_focused = focus_handle.is_focused(window);
-
-                                    if !is_focused {
-                                        let current_text = editor.read(cx).text(cx);
-                                        let last_synced = *self.last_synced_value.read(cx);
-
-                                        // Detect if the value changed externally (e.g., reset button)
-                                        let value_changed_externally = last_synced
-                                            .map(|last| last != self.value)
-                                            .unwrap_or(true);
-
-                                        let should_sync = if value_changed_externally {
-                                            true
-                                        } else {
-                                            match current_text.parse::<T>().ok() {
-                                                Some(parsed) => parsed == self.value,
-                                                None => true,
-                                            }
-                                        };
-
-                                        if should_sync && current_text != expected_text {
-                                            editor.update(cx, |editor, cx| {
-                                                editor.set_text(expected_text.clone(), window, cx);
-                                            });
-                                        }
-
-                                        self.last_synced_value
-                                            .update(cx, |state, _| *state = Some(self.value));
-                                    }
-
-                                    let focus_handle = if self.tab_index.is_some() {
-                                        focus_handle.tab_index(0isize).tab_stop(true)
-                                    } else {
-                                        focus_handle
-                                    };
-
-                                    h_flex()
-                                        .id((self.id.clone(), "editor"))
-                                        .role(Role::TextInput)
-                                        .when_some(self.aria_label.clone(), |this, label| {
-                                            this.aria_label(label)
-                                        })
-                                        .when_some(
-                                            self.aria_description.clone(),
-                                            |this, description| this.aria_description(description),
-                                        )
-                                        .flex_1()
-                                        .h_full()
-                                        .track_focus(&focus_handle)
-                                        .when(is_focused, |this| {
-                                            this.border_1()
-                                                .border_color(cx.theme().colors().border_focused)
-                                        })
-                                        .child(editor)
-                                        .on_action::<menu::Confirm>({
-                                            move |_, window, cx| {
-                                                window.blur(cx);
-                                            }
-                                        })
-                                        .into_any_element()
-                                }
-                            })
+                            .child(value_control)
                     })
                     .map(|increment| {
                         let increment_handler = {
@@ -883,5 +907,229 @@ impl Component for NumberField<usize> {
                 ),
             ])
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[test]
+    fn number_draft_checks_range_and_finiteness_without_clamping() {
+        for raw in ["", "-", "NaN", "-inf", "inf", "1e99", "5.99", "72.01"] {
+            assert!(
+                parse_draft(raw, FontSize(6.), FontSize(72.)).is_none(),
+                "{raw}"
+            );
+        }
+        for raw in ["6", "17.", "17.5", "72"] {
+            assert_eq!(
+                parse_draft(raw, FontSize(6.), FontSize(72.)),
+                raw.parse().ok()
+            );
+        }
+        assert_eq!(
+            parse_draft("20ms", DelayMs(0), DelayMs(50)),
+            Some(DelayMs(20))
+        );
+        assert_eq!(parse_draft("0", NonZeroU32::MIN, NonZeroU32::MAX), None);
+    }
+
+    struct Preview {
+        value: f32,
+        invalid: Option<String>,
+        revision: usize,
+        inputs: Vec<(usize, String, Option<f32>)>,
+        changes: Vec<f32>,
+        editor: Option<Entity<Option<WeakEntity<Editor>>>>,
+        visible: bool,
+        draft: bool,
+    }
+
+    impl Render for Preview {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            if !self.visible {
+                self.editor = None;
+                return h_flex();
+            }
+            let revision = self.revision;
+            let owner = cx.weak_entity();
+            let field = NumberField::new("draft-number", self.value, window, cx)
+                .min(1.)
+                .max(20.)
+                .mode(NumberFieldMode::Edit, cx)
+                .on_change(move |value, _, cx| {
+                    owner
+                        .update(cx, |view, _| view.changes.push(*value))
+                        .expect("preview");
+                });
+            self.editor = Some(field.edit_editor.clone());
+            let owner = cx.weak_entity();
+            let field = field.when(self.draft, |field| {
+                field.draft(self.invalid.as_deref(), move |text, value, _, cx| {
+                    owner
+                        .update(cx, |view, cx| {
+                            view.invalid = value.is_none().then(|| text.clone());
+                            if let Some(value) = value {
+                                view.value = value;
+                            }
+                            view.inputs.push((revision, text, value));
+                            cx.notify();
+                        })
+                        .expect("preview");
+                })
+            });
+            h_flex().w(px(200.)).child(field)
+        }
+    }
+
+    #[gpui::test]
+    async fn number_draft_survives_blur_and_recreation_and_steps_once(cx: &mut TestAppContext) {
+        let (_workspace, _) = crate::test::keymap_settings_source(cx).await;
+        cx.update(|cx| {
+            let keys = settings::KeymapFile::load_asset_allow_partial_failure(
+                settings::DEFAULT_KEYMAP_PATH,
+                cx,
+            )
+            .expect("platform keymap");
+            cx.bind_keys(keys);
+        });
+        let (preview, view) = cx.add_window_view(|window, _| {
+            window.activate_window();
+            Preview {
+                value: 10.,
+                invalid: None,
+                inputs: Vec::new(),
+                revision: 0,
+                changes: Vec::new(),
+                editor: None,
+                visible: true,
+                draft: true,
+            }
+        });
+        view.simulate_accessibility_activation();
+        view.run_until_parked();
+        let editor = |view: &VisualTestContext| {
+            preview.read_with(view, |preview, cx| {
+                preview
+                    .editor
+                    .as_ref()
+                    .expect("mounted")
+                    .read(cx)
+                    .as_ref()
+                    .and_then(WeakEntity::upgrade)
+                    .expect("editor")
+            })
+        };
+        let focus = |view: &mut VisualTestContext| {
+            let handle = editor(view);
+            view.update(|window, cx| handle.focus_handle(cx).focus(window, cx));
+        };
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        focus(view);
+        view.update(|window, cx| window.blur(cx));
+        view.run_until_parked();
+        preview.read_with(view, |view, _| {
+            assert!(view.inputs.is_empty() && view.changes.is_empty())
+        });
+        focus(view);
+        view.simulate_keystrokes(select_all);
+        view.simulate_input("NaN");
+        view.update(|window, cx| window.blur(cx));
+        view.run_until_parked();
+        assert_eq!(
+            editor(view).read_with(view, |editor, cx| editor.text(cx)),
+            "NaN"
+        );
+        view.update(|window, _| {
+            let tree: serde_json::Value =
+                serde_json::from_str(&window.debug_a11y_tree_json().expect("accessibility tree"))
+                    .expect("valid tree");
+            let spin = tree["nodes"]
+                .as_object()
+                .expect("nodes")
+                .values()
+                .map(|node| &node["aria"])
+                .find(|aria| aria["role"] == "SpinButton")
+                .expect("number control");
+            assert_eq!(spin["value"], "NaN");
+            assert!(spin.get("numeric_value").is_none());
+            let actions = spin["on_action"].as_array().expect("number actions");
+            for action in ["Increment", "Decrement", "SetValue"] {
+                assert!(actions.iter().any(|name| name == action));
+            }
+        });
+        let first = editor(view).entity_id();
+        for visible in [false, true] {
+            preview.update(view, |preview, cx| {
+                preview.visible = visible;
+                cx.notify();
+            });
+            view.run_until_parked();
+        }
+        assert_ne!(first, editor(view).entity_id());
+        assert_eq!(
+            editor(view).read_with(view, |editor, cx| editor.text(cx)),
+            "NaN"
+        );
+        focus(view);
+        preview.update(view, |preview, cx| {
+            preview.revision = 1;
+            cx.notify();
+        });
+        view.run_until_parked();
+        view.dispatch_action(MoveUp);
+        view.run_until_parked();
+        preview.read_with(view, |preview, _| {
+            assert_eq!(preview.inputs.len(), 4);
+            assert_eq!(preview.inputs.last(), Some(&(1, "11".into(), Some(11.))));
+            assert!(preview.changes.is_empty());
+        });
+        view.dispatch_action(MoveDown);
+        view.run_until_parked();
+        view.simulate_keystrokes(select_all);
+        view.simulate_input("-");
+        let bounds = view.debug_bounds("draft-number").expect("number");
+        view.simulate_click(
+            gpui::point(bounds.right() - px(10.), bounds.center().y),
+            gpui::Modifiers::none(),
+        );
+        view.run_until_parked();
+        preview.read_with(view, |preview, _| {
+            assert_eq!(preview.inputs.len(), 7);
+            assert_eq!(preview.inputs.last(), Some(&(1, "11".into(), Some(11.))));
+            assert!(preview.changes.is_empty());
+        });
+        focus(view);
+        view.simulate_keystrokes(select_all);
+        view.simulate_input("-");
+        preview.update(view, |preview, cx| {
+            preview.invalid = None;
+            cx.notify();
+        });
+        view.run_until_parked();
+        assert_eq!(
+            editor(view).read_with(view, |editor, cx| editor.text(cx)),
+            "11"
+        );
+        preview.read_with(view, |preview, _| assert_eq!(preview.inputs.len(), 8));
+        preview.update(view, |preview, cx| {
+            preview.draft = false;
+            cx.notify();
+        });
+        view.run_until_parked();
+        view.simulate_keystrokes(select_all);
+        view.simulate_input("25");
+        view.update(|window, cx| window.blur(cx));
+        view.run_until_parked();
+        preview.read_with(view, |preview, _| {
+            assert_eq!(preview.changes, [20.]);
+            assert_eq!(preview.inputs.len(), 8);
+        });
     }
 }

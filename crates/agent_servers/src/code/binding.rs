@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct Location {
     pub(super) buffer: Entity<Buffer>,
+    pub(super) evidence: Option<Rc<Evidence>>,
     pub path: ProjectPath,
-    pub(super) version: clock::Global,
+    pub(super) version: TargetVersion,
     pub range: Range<usize>,
     pub line: u32,
     pub column: u32,
@@ -16,13 +17,19 @@ pub struct Location {
 
 impl Location {
     pub fn resolve(&self, project: &Entity<Project>, cx: &mut App) -> Result<Entity<Buffer>> {
+        let evidence = self.evidence.as_ref().context("revoked")?;
+        ensure!(evidence.verify(cx)? == *project, "stale");
+        self.resolve_document(project, cx)
+    }
+
+    fn resolve_document(&self, project: &Entity<Project>, cx: &mut App) -> Result<Entity<Buffer>> {
         let buffer = self.buffer.clone();
         ensure!(ide::allowed(project, cx), "restricted");
         let trust = Trust::new(project, &project.read(cx).default_path_list(cx), cx)?;
         trust.check(cx)?;
         let target = Document::capture(project.read(cx), &buffer, self.range.clone(), false, cx)?;
         ensure!(
-            target.path == self.path && target.version == self.version,
+            target.path == self.path && target.target_version() == self.version,
             "stale"
         );
         Ok(buffer)
@@ -31,7 +38,7 @@ impl Location {
         let end = self.buffer.read(cx).offset_to_point(self.range.end);
         json!({"worktree":self.path.worktree_id.to_proto(),"path":self.path.path.as_unix_str(),"line":self.line,"byteColumn":self.column,
             "endLine":end.row+1,"endByteColumn":end.column+1,
-            "revision":format!("{:x}",self.version.iter().map(|time|u64::from(time.value)).sum::<u64>())})
+            "revision":format!("{:x}",self.version.clock.iter().map(|time|u64::from(time.value)).sum::<u64>())})
     }
 }
 
@@ -50,9 +57,21 @@ pub struct Report {
     pub hunks: Vec<String>,
     pub failed: bool,
     pub action: String,
-    pub(super) proof: Option<semantic::Proof>,
+    pub(super) evidence: Option<Rc<Evidence>>,
 }
 impl Report {
+    pub(super) fn bind(&mut self, session: &Session, proof: Option<semantic::Proof>) {
+        let evidence = Rc::new(Evidence {
+            task_generation: session.0.task_generation.get(),
+            scope: Rc::downgrade(&session.0),
+            proof,
+        });
+        for location in &mut self.locations {
+            location.evidence = Some(evidence.clone());
+        }
+        self.evidence = Some(evidence);
+    }
+
     pub(super) fn new(document: &Document, edits: bool, cx: &App) -> Self {
         let site = document.location(cx);
         Self {
@@ -74,14 +93,30 @@ impl Report {
             hunks: Vec::new(),
             failed: false,
             action: String::new(),
-            proof: None,
+            evidence: None,
         }
     }
 }
 
 struct QueuedLocations {
-    paths: Vec<ProjectPath>,
+    targets: HashMap<ProjectPath, TargetVersion>,
+    evidence: Rc<Evidence>,
     live: std::sync::Weak<std::sync::atomic::AtomicBool>,
+}
+
+impl QueuedLocations {
+    fn validate(&self, cx: &mut App) -> Result<()> {
+        let project = self.evidence.verify(cx)?;
+        for (path, version) in &self.targets {
+            let buffer = version.buffer.upgrade().context("stale")?;
+            let target = Document::capture(project.read(cx), &buffer, 0..0, false, cx)?;
+            ensure!(
+                target.path == *path && target.target_version() == *version,
+                "stale"
+            );
+        }
+        Ok(())
+    }
 }
 
 struct Binding {
@@ -189,10 +224,22 @@ pub fn share(
                     | project::Event::WorktreeRemoved(_)
                     | project::Event::WorktreePathsChanged { .. }
                     | project::Event::RemoteIdChanged(Some(_))
+                    | project::Event::Closed
             ) {
                 release(id, cx);
+            } else if matches!(
+                event,
+                project::Event::WorktreeUpdatedEntries(..)
+                    | project::Event::BufferEdited { .. }
+                    | project::Event::DeletedEntry(..)
+                    | project::Event::DiagnosticsUpdated { .. }
+                    | project::Event::LanguageServerRemoved(_)
+                    | project::Event::LanguageServerAdded(..)
+            ) {
+                recheck_queued(id, cx);
             }
         }),
+        cx.observe(&project, move |_, cx| recheck_queued(id, cx)),
         cx.observe_global::<settings::SettingsStore>({
             let owner = thread.downgrade();
             move |cx| {
@@ -204,20 +251,7 @@ pub fn share(
                     {
                         release(id, cx);
                     } else {
-                        current.queued.borrow_mut().retain(|queued| {
-                            let Some(live) = queued.live.upgrade() else {
-                                return false;
-                            };
-                            if queued
-                                .paths
-                                .iter()
-                                .any(|path| !path_may_be_shared(path, cx))
-                            {
-                                live.store(false, std::sync::atomic::Ordering::Release);
-                                return false;
-                            }
-                            true
-                        });
+                        recheck_queued(id, cx);
                     }
                 }
             }
@@ -248,13 +282,13 @@ pub fn evidence(thread: &Entity<AcpThread>, index: Option<usize>, cx: &mut App) 
         !report.conflict && !report.running && !report.summary.is_empty(),
         "stale"
     );
+    if let Some(evidence) = &report.evidence {
+        ensure!(evidence.verify(cx)? == project, "stale");
+    }
     for location in &report.locations {
-        location.resolve(&project, cx)?;
+        location.resolve_document(&project, cx)?;
     }
     let source = entry.session.0.selection.borrow();
-    if let Some(proof) = &report.proof {
-        proof.verify(project.read(cx), &source.buffer, cx)?;
-    }
     if matches!(report.action.as_str(), "git" | "diff") {
         verification::git_access(project.read(cx), &source, report.action == "diff", cx)?;
     }
@@ -328,6 +362,16 @@ pub fn allow_tasks(thread: &Entity<AcpThread>, allow: bool, cx: &mut App) -> Res
     ensure!(!allow || supports_tasks(thread, cx), "tasks_disabled");
     binding.session.0.tasks.set(allow);
     binding.session.0.report.borrow_mut().tasks = allow;
+    if !allow {
+        let generation = &binding.session.0.task_generation;
+        generation.set(generation.get().wrapping_add(1));
+        let mut report = binding.session.0.report.borrow_mut();
+        if report.action == "test" {
+            report.conflict = true;
+        }
+        drop(report);
+        recheck_queued(thread.entity_id(), cx);
+    }
     thread.update(cx, |_, cx| cx.notify());
     Ok(())
 }
@@ -470,32 +514,48 @@ pub fn supports_tasks(thread: &Entity<AcpThread>, cx: &App) -> bool {
     policy(thread, cx) == Access::Execute
 }
 
+fn recheck_queued(id: EntityId, cx: &mut App) {
+    let Some(binding) = cx
+        .try_global::<Bindings>()
+        .and_then(|entries| entries.0.get(&id))
+        .cloned()
+    else {
+        return;
+    };
+    binding.queued.borrow_mut().retain(|queued| {
+        let Some(live) = queued.live.upgrade() else {
+            return false;
+        };
+        if queued.validate(cx).is_err() {
+            live.store(false, std::sync::atomic::Ordering::Release);
+            return false;
+        }
+        true
+    });
+}
+
 impl Binding {
     // Report locations change on the next request. A queued reply must retain
     // its own paths until the transport consumes it, never the document text.
-    fn protect_locations(&self, permit: &ide::Permit, cx: &App) -> Result<()> {
-        let paths: Vec<_> = self
-            .session
-            .0
-            .report
-            .borrow()
-            .locations
-            .iter()
-            .map(|location| location.path.clone())
-            .collect();
-        ensure!(
-            paths.iter().all(|path| path_may_be_shared(path, cx)),
-            "revoked"
-        );
+    fn protect_locations(&self, permit: &ide::Permit, cx: &mut App) -> Result<()> {
+        let report = self.session.0.report.borrow();
         let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reply = QueuedLocations {
+            targets: report
+                .locations
+                .iter()
+                .map(|location| (location.path.clone(), location.version.clone()))
+                .collect(),
+            evidence: report.evidence.clone().context("revoked")?,
+            live: std::sync::Arc::downgrade(&live),
+        };
+        reply.validate(cx)?;
         let mut queued = self.queued.borrow_mut();
         queued.retain(|reply| reply.live.strong_count() != 0);
-        queued.push(QueuedLocations {
-            paths,
-            live: std::sync::Arc::downgrade(&live),
-        });
+        queued.push(reply);
+        let revoked = self.session.0.trust.revoked.clone();
         permit.bind_delivery(std::sync::Arc::new(move || {
-            live.load(std::sync::atomic::Ordering::Acquire)
+            !revoked.is_closed() && live.load(std::sync::atomic::Ordering::Acquire)
         }))
     }
 
@@ -547,6 +607,9 @@ impl Binding {
             .await?;
         let answer = cx.update(|cx| {
             let thread = self.live(permit, generation, cx)?;
+            if let Some(proof) = &plan.proof {
+                proof.verify(&self.session.project(cx)?, &plan.source.buffer, cx)?;
+            }
             self.session.0.report.borrow_mut().preview = plan.detail.clone();
             let title = if plan.request.runs() {
                 ui::t("Run project task")
@@ -665,7 +728,7 @@ pub(crate) async fn invoke(
         if result.is_err() {
             report.hunks.clear();
             report.action = action.clone();
-            report.proof = None;
+            report.evidence = None;
             report.summary = display_status(status).into();
         }
         if report.activity.len() >= 8 {
@@ -695,6 +758,645 @@ pub(crate) async fn invoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use util::path;
+
+    fn java_adapter() -> language::FakeLspAdapter {
+        language::FakeLspAdapter {
+            name: "jdtls",
+            initializer: Some(Box::new(|server| {
+                server.set_request_handler::<lsp::request::ExecuteCommand, _, _>(
+                    |params, _| async move {
+                        let sources = path!("/orders/src");
+                        let response = match params.command.as_str() {
+                            "java.project.getAll" => {
+                                let uri = lsp::Uri::from_file_path(path!("/orders")).ok().context("URI")?;
+                                json!([uri])
+                            }
+                            "java.project.listSourcePaths" => json!({
+                                "status":true, "data":[{"projectName":"orders","path":sources}]
+                            }),
+                            "java.project.getSettings" => json!({
+                                "org.eclipse.jdt.ls.core.natureIds":[
+                                    "org.eclipse.jdt.core.javanature", "org.eclipse.m2e.core.maven2Nature"
+                                ],
+                                "org.eclipse.jdt.ls.core.classpathEntries":[{"kind":3,"path":sources}]
+                            }),
+                            command => bail!("unexpected JDT command {command}"),
+                        };
+                        Ok(Some(response))
+                    },
+                );
+                server.set_request_handler::<lsp::request::References, _, _>(|_, _| async {
+                    let uri = lsp::Uri::from_file_path(path!("/orders/src/Invoice.java"))
+                        .ok()
+                        .context("reference")?;
+                    Ok(Some(vec![lsp::Location::new(
+                        uri,
+                        lsp::Range::new(lsp::Position::new(0, 6), lsp::Position::new(0, 13)),
+                    )]))
+                });
+            })),
+            capabilities: lsp::ServerCapabilities {
+                text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
+                    lsp::TextDocumentSyncKind::INCREMENTAL,
+                )),
+                references_provider: Some(lsp::OneOf::Left(true)),
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    struct JavaFixture {
+        project: Entity<Project>,
+        thread: Entity<AcpThread>,
+        binding: Rc<Binding>,
+        _registration: project::lsp_store::OpenLspBufferHandle,
+        server: Option<lsp::FakeLanguageServer>,
+        servers: Option<futures::channel::mpsc::UnboundedReceiver<lsp::FakeLanguageServer>>,
+    }
+
+    fn dependency_pom(version: u32) -> Vec<u8> {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId>
+            <artifactId>orders</artifactId><version>1</version><dependencies><dependency>
+            <groupId>example</groupId><artifactId>policy</artifactId><version>{version}</version>
+            </dependency></dependencies></project>"
+        )
+        .into_bytes()
+    }
+
+    impl JavaFixture {
+        async fn new(with_jdt: bool, cx: &mut gpui::TestAppContext) -> Result<Self> {
+            use acp_thread::{AgentConnection, StubAgentConnection};
+            use futures::StreamExt as _;
+            use language::{Language, LanguageConfig, LanguageMatcher};
+            use std::sync::Arc;
+            let fixture = super::super::tests::Fixture::new(cx).await?;
+            let project = fixture.project;
+            let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+            fs.insert_file(path!("/orders/pom.xml"), dependency_pom(1))
+                .await;
+            fs.insert_tree(
+                path!("/orders/src"),
+                json!({"Order.java": "class Order {}", "Invoice.java":"class Invoice {}"}),
+            )
+            .await;
+            cx.run_until_parked();
+            let mut servers = with_jdt.then(|| {
+                let languages = project.read_with(cx, |project, _| project.languages().clone());
+                languages.add(Arc::new(Language::new(
+                    LanguageConfig {
+                        name: "Java".into(),
+                        matcher: Arc::new(LanguageMatcher {
+                            path_suffixes: vec!["java".into()],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    None,
+                )));
+                languages.register_fake_lsp("Java", java_adapter())
+            });
+            let (source, registration) = project
+                .update(cx, |project, cx| {
+                    project.open_local_buffer_with_lsp(path!("/orders/src/Order.java"), cx)
+                })
+                .await?;
+            let server = if let Some(servers) = servers.as_mut() {
+                let server = servers.next().await.context("JDT")?;
+                cx.run_until_parked();
+                cx.executor().advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+                Some(server)
+            } else {
+                None
+            };
+            let thread = cx
+                .update(|cx| {
+                    Rc::new(StubAgentConnection::new()).new_session(
+                        project.clone(),
+                        project.read(cx).default_path_list(cx),
+                        cx,
+                    )
+                })
+                .await?;
+            let binding = cx.update(|cx| {
+                share(&thread, &source, 6..11, false, cx)?;
+                binding(&thread, cx).context("grant")
+            })?;
+            Ok(Self {
+                project,
+                thread,
+                binding,
+                _registration: registration,
+                server,
+                servers,
+            })
+        }
+
+        fn prepare(
+            &self,
+            action: &str,
+            value: Option<&str>,
+            cx: &mut gpui::TestAppContext,
+        ) -> Task<Result<Plan>> {
+            let session = &self.binding.session;
+            let request = Request {
+                action: action.into(),
+                reference: (action != "selection").then(|| session.0.reference.borrow().clone()),
+                value: value.map(str::to_owned),
+            };
+            cx.update(|cx| session.prepare(request, cx))
+        }
+
+        async fn approve(&self, plan: Plan, cx: &mut gpui::TestAppContext) -> Result<ide::Permit> {
+            let permit = ide::Authority::fixture(Uuid::new_v4())
+                .issue()
+                .context("permit")?
+                .with_code(Some(plan.request.clone()));
+            permit.bind_selection(self.binding.session.0.revoked.clone())?;
+            cx.update(|cx| plan.execute(cx)).await?;
+            cx.update(|cx| self.binding.protect_locations(&permit, cx))?;
+            ensure!(permit.valid_for_code());
+            Ok(permit)
+        }
+
+        fn link(&self, cx: &gpui::TestAppContext) -> Location {
+            cx.read(|cx| report(&self.thread, cx))
+                .expect("approved report")
+                .locations
+                .into_iter()
+                .next()
+                .expect("link")
+        }
+    }
+
+    #[gpui::test]
+    async fn queued_test_results_expire_on_unlisted_production_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = JavaFixture::new(true, cx).await.expect("project");
+        let session = &fixture.binding.session;
+        let permit = ide::Authority::fixture(Uuid::new_v4())
+            .issue()
+            .expect("permit")
+            .with_code(Some(Request {
+                action: "test".into(),
+                reference: Some(session.0.reference.borrow().clone()),
+                value: Some("Invoice".into()),
+            }));
+        permit
+            .bind_selection(session.0.revoked.clone())
+            .expect("selection");
+        cx.update(|cx| {
+            let project = fixture.project.read(cx);
+            let target = project
+                .find_project_path(path!("/orders/src/Invoice.java"), cx)
+                .expect("target");
+            let proof = verification::TestTarget::capture(project, target, "Invoice".into());
+            session.0.tasks.set(true);
+            let mut report = session.0.report.borrow_mut();
+            report.summary = "Passed".into();
+            report.action = "test".into();
+            report.bind(session, Some(semantic::Proof::Test(proof)));
+            drop(report);
+            fixture
+                .binding
+                .protect_locations(&permit, cx)
+                .expect("queue");
+            evidence(&fixture.thread, None, cx).expect("still current");
+        });
+        let link = fixture.link(cx);
+        let fs = fixture
+            .project
+            .read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_file(
+            path!("/orders/src/Policy.java"),
+            b"class Policy {}".to_vec(),
+        )
+        .await;
+        cx.run_until_parked();
+        assert!(!permit.valid_for_code());
+        assert!(cx.update(|cx| evidence(&fixture.thread, None, cx)).is_err());
+        assert!(cx.update(|cx| link.resolve(&fixture.project, cx)).is_err());
+    }
+
+    #[gpui::test]
+    async fn queued_test_results_expire_without_jdt_on_build_changes_and_revocation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut fixture = JavaFixture::new(false, cx).await.expect("project");
+        let source = fixture.binding.session.0.selection.borrow().buffer.clone();
+        fixture.binding = cx.update(|cx| {
+            share(&fixture.thread, &source, 6..11, true, cx).expect("editable session");
+            binding(&fixture.thread, cx).expect("grant")
+        });
+        let session = &fixture.binding.session;
+        let permit = ide::Authority::fixture(Uuid::new_v4())
+            .issue()
+            .expect("permit")
+            .with_code(Some(Request {
+                action: "test".into(),
+                reference: Some(session.0.reference.borrow().clone()),
+                value: Some("Invoice".into()),
+            }));
+        permit
+            .bind_selection(session.0.revoked.clone())
+            .expect("selection");
+        cx.update(|cx| {
+            let project = fixture.project.read(cx);
+            let target = project
+                .find_project_path(path!("/orders/src/Invoice.java"), cx)
+                .expect("target");
+            let proof = verification::TestTarget::capture(project, target, "Invoice".into());
+            session.0.tasks.set(true);
+            let mut report = session.0.report.borrow_mut();
+            report.summary = "Passed".into();
+            report.action = "test".into();
+            report.bind(session, Some(semantic::Proof::Test(proof)));
+            drop(report);
+            fixture
+                .binding
+                .protect_locations(&permit, cx)
+                .expect("queue");
+            evidence(&fixture.thread, None, cx).expect("still current");
+        });
+        let link = fixture.link(cx);
+        let proof = session
+            .0
+            .report
+            .borrow()
+            .evidence
+            .clone()
+            .expect("evidence");
+        cx.update(|cx| allow_tasks(&fixture.thread, false, cx))
+            .expect("disable");
+        session.0.tasks.set(true);
+        assert!(cx.update(|cx| proof.verify(cx)).is_err());
+        assert!(cx.update(|cx| link.resolve(&fixture.project, cx)).is_err());
+        let refreshed = cx.update(|_| {
+            let mut report = session.0.report.borrow_mut();
+            report.bind(session, proof.proof.clone());
+            report.evidence.clone().expect("renewed")
+        });
+        cx.update(|cx| refreshed.verify(cx))
+            .expect("current before POM edit");
+        let fs = fixture
+            .project
+            .read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_file(path!("/orders/pom.xml"), dependency_pom(2))
+            .await;
+        cx.run_until_parked();
+        assert!(cx.update(|cx| refreshed.verify(cx)).is_err());
+        assert!(!permit.valid_for_code());
+        assert!(cx.update(|cx| evidence(&fixture.thread, None, cx)).is_err());
+        assert!(cx.update(|cx| link.resolve(&fixture.project, cx)).is_err());
+    }
+
+    #[gpui::test]
+    async fn queued_references_expire_on_target_changes(cx: &mut gpui::TestAppContext) {
+        use fs::Fs as _;
+        let fixture = JavaFixture::new(true, cx).await.expect("Java worktree");
+        let fs = fixture
+            .project
+            .read_with(cx, |project, _| project.fs().as_fake());
+        let references = async |cx: &mut gpui::TestAppContext| {
+            let plan = fixture
+                .prepare("references", None, cx)
+                .await
+                .expect("JDT references");
+            let permit = fixture.approve(plan, cx).await.expect("approved");
+            let target = cx
+                .read(|cx| report(&fixture.thread, cx))
+                .expect("report")
+                .locations
+                .into_iter()
+                .find(|location| location.path.path.as_unix_str() == "src/Invoice.java")
+                .expect("target");
+            (permit, target)
+        };
+        let (queued, target) = references(cx).await;
+        cx.update(|cx| target.resolve(&fixture.project, cx))
+            .expect("visible");
+        fs.insert_file(path!("/orders/.gitignore"), b"src/Invoice.java\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| target.resolve(&fixture.project, cx))
+                .is_err()
+        );
+        fs.insert_file(path!("/orders/.gitignore"), Vec::new())
+            .await;
+        cx.run_until_parked();
+        assert!(
+            !queued.valid_for_code(),
+            "unignoring the file must not revive a queued reply"
+        );
+        let (queued, target) = references(cx).await;
+        let buffer = cx
+            .update(|cx| target.resolve(&fixture.project, cx))
+            .expect("restored");
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(6..13, "Itinerary")], None, cx)
+        });
+        cx.run_until_parked();
+        assert!(
+            !queued.valid_for_code(),
+            "the source remained unchanged but the reference moved"
+        );
+        let (queued, _) = references(cx).await;
+        let path = std::path::Path::new(path!("/orders/src/Invoice.java"));
+        fs.remove_file(path, Default::default())
+            .await
+            .expect("remove target");
+        cx.run_until_parked();
+        assert!(!queued.valid_for_code());
+        fs.insert_file(path, b"class Invoice {}".to_vec()).await;
+        cx.run_until_parked();
+        assert!(
+            !queued.valid_for_code(),
+            "a new file at the same path is not the target"
+        );
+    }
+
+    #[gpui::test]
+    async fn all_local_links_require_the_original_grant(cx: &mut gpui::TestAppContext) {
+        let mut fixture = JavaFixture::new(false, cx).await.expect("trusted source");
+        for (action, value) in [
+            ("initial", None),
+            ("selection", None),
+            ("replace", Some("Invoice")),
+        ] {
+            if action != "initial" {
+                let plan = fixture.prepare(action, value, cx).await.expect("preview");
+                fixture.approve(plan, cx).await.expect("approved");
+            }
+            let link = fixture.link(cx);
+            fixture.binding = cx.update(|cx| {
+                let source = link.resolve(&fixture.project, cx).expect("current link");
+                unshare(&fixture.thread, cx);
+                assert!(
+                    link.resolve(&fixture.project, cx).is_err(),
+                    "{action} link survived revocation"
+                );
+                share(&fixture.thread, &source, link.range.clone(), true, cx).expect("new grant");
+                assert!(
+                    link.resolve(&fixture.project, cx).is_err(),
+                    "{action} link survived reauthorization"
+                );
+                binding(&fixture.thread, cx).expect("active")
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn pom_only_changes_invalidate_index_approval_and_evidence(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = JavaFixture::new(true, cx)
+            .await
+            .expect("trusted Maven worktree");
+        let references = fixture
+            .prepare("references", None, cx)
+            .await
+            .expect("JDT references");
+        let preview = fixture
+            .prepare("java", None, cx)
+            .await
+            .expect("project and SDK");
+        assert!(
+            matches!(&preview.operation, Operation::Read(data) if data["records"].as_array().is_some_and(|records| !records.is_empty()))
+        );
+        let spring = fixture
+            .prepare("spring", Some("beans"), cx)
+            .await
+            .expect("Spring");
+        let queued = fixture.approve(spring, cx).await.expect("approve Spring");
+        let link = fixture.link(cx);
+        cx.update(|cx| link.resolve(&fixture.project, cx))
+            .expect("fresh link");
+        cx.update(|cx| evidence(&fixture.thread, None, cx))
+            .expect("current evidence");
+
+        let fs = fixture
+            .project
+            .read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_file(path!("/orders/pom.xml"), dependency_pom(2))
+            .await;
+        cx.run_until_parked();
+        assert!(
+            matches!(cx.update(|cx| references.execute(cx)).await, Err(error) if error.to_string() == "stale")
+        );
+        assert!(
+            matches!(fixture.prepare("references", None, cx).await, Err(error) if error.to_string() == "not_ready")
+        );
+        assert!(
+            matches!(cx.update(|cx| preview.execute(cx)).await, Err(error) if error.to_string() == "stale")
+        );
+        assert!(
+            matches!(cx.update(|cx| evidence(&fixture.thread, None, cx)), Err(error) if error.to_string() == "stale")
+        );
+        assert!(!queued.valid_for_code());
+        assert!(cx.update(|cx| link.resolve(&fixture.project, cx)).is_err());
+        let fresh = fixture
+            .prepare("java", Some("maven_model"), cx)
+            .await
+            .expect("fresh Maven query while JDT is waiting for sync");
+        cx.update(|cx| fresh.execute(cx))
+            .await
+            .expect("approve new generation");
+    }
+
+    #[gpui::test]
+    async fn generated_revision_and_replaced_server_invalidate_java_plans(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use project::java_project::JavaSemanticState;
+        let mut fixture = JavaFixture::new(true, cx).await.expect("Java worktree");
+        let project = &fixture.project;
+        let tree = fixture.link(cx).path.worktree_id;
+        let version = |cx: &gpui::TestAppContext| {
+            let state = project.read_with(cx, |project, _| project.java_semantic_state(tree, None));
+            let JavaSemanticState::Ready(version) = state else {
+                panic!("expected ready import, got {state:?}")
+            };
+            version
+        };
+        let model = format!("<project><groupId>example</groupId><artifactId>orders</artifactId>
+            <version>1</version><build><sourceDirectory>{}/src/main/java</sourceDirectory></build></project>",
+            path!("/orders"));
+        let sync = |cx: &mut gpui::TestAppContext| {
+            project
+                .update(cx, |project, cx| {
+                    project.apply_processing_fixture(tree, &model, cx)
+                })
+                .expect("Maven fixture");
+            cx.run_until_parked();
+        };
+        project.update(cx, |project, cx| project.maven(cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        sync(cx);
+        let initial = version(cx);
+        let plan = fixture
+            .prepare("references", None, cx)
+            .await
+            .expect("references");
+        let index = fixture
+            .prepare("java", Some("project"), cx)
+            .await
+            .expect("model");
+        sync(cx);
+        let generated = version(cx);
+        assert_eq!(generated.server, initial.server);
+        assert_eq!(generated.import, initial.import);
+        assert_ne!(generated.generated, initial.generated);
+        for pending in [plan, index] {
+            assert!(
+                matches!(cx.update(|cx|pending.execute(cx)).await, Err(error) if error.to_string() == "stale")
+            );
+        }
+        let plan = fixture
+            .prepare("references", None, cx)
+            .await
+            .expect("fresh references");
+        let index = fixture
+            .prepare("java", Some("project"), cx)
+            .await
+            .expect("fresh model");
+        project.update(cx, |project, cx| {
+            project.restart_language_servers_for_buffers(
+                vec![plan.source.buffer.clone()],
+                Default::default(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        fixture.server = Some(
+            fixture
+                .servers
+                .as_mut()
+                .expect("JDT registry")
+                .try_recv()
+                .expect("replacement JDT"),
+        );
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_ne!(version(cx).server, initial.server);
+        for pending in [plan, index] {
+            assert!(
+                matches!(cx.update(|cx|pending.execute(cx)).await, Err(error) if error.to_string() == "stale")
+            );
+        }
+        fixture
+            .prepare("references", None, cx)
+            .await
+            .expect("new server accepts new queries");
+    }
+
+    #[gpui::test]
+    async fn ending_sharing_revokes_queued_java_results_and_their_links(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = JavaFixture::new(false, cx).await.expect("Maven worktree");
+        let plan = fixture
+            .prepare("java", Some("modules"), cx)
+            .await
+            .expect("modules");
+        let queued = fixture.approve(plan, cx).await.expect("approved result");
+        let link = fixture.link(cx);
+        cx.update(|cx| {
+            let source = link.resolve(&fixture.project, cx).expect("current link");
+            unshare(&fixture.thread, cx);
+            share(&fixture.thread, &source, link.range.clone(), false, cx)
+                .expect("new sharing session");
+            assert!(!queued.valid_for_code());
+            assert!(
+                link.resolve(&fixture.project, cx).is_err(),
+                "stale link survived new grant"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn reimport_retires_action_ids_even_for_identical_edits(cx: &mut gpui::TestAppContext) {
+        let fixture = JavaFixture::new(true, cx).await.expect("Java worktree");
+        fixture
+            .server
+            .as_ref()
+            .expect("JDT")
+            .set_request_handler::<lsp::request::CodeActionRequest, _, _>(
+                |request, _| async move {
+                    Ok(Some(serde_json::from_value(json!([{
+                        "title": "Rename Order",
+                        "edit": {"changes": {(request.text_document.uri.as_str()): [
+                            {"range": request.range, "newText": "Invoice"}
+                        ]}}
+                    }]))?))
+                },
+            );
+        let action_id = |plan: &Plan| {
+            let Operation::Read(data) = &plan.operation else {
+                panic!("expected actions")
+            };
+            data["actions"][0]["id"]
+                .as_str()
+                .expect("proposal id")
+                .to_owned()
+        };
+        let first = fixture
+            .prepare("actions", None, cx)
+            .await
+            .expect("first action");
+        let original = action_id(&first);
+        let tree = first.source.path.worktree_id;
+        let queued = fixture.approve(first, cx).await.expect("approve actions");
+        fixture
+            .project
+            .update(cx, |project, cx| project.refresh_java_project(tree, cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(!queued.valid_for_code());
+        let next = fixture
+            .prepare("actions", None, cx)
+            .await
+            .expect("new import");
+        assert_ne!(action_id(&next), original);
+    }
+
+    #[gpui::test]
+    async fn hiding_descriptor_after_approval_blocks_delivery_and_reuse(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fixture = JavaFixture::new(false, cx)
+            .await
+            .expect("trusted Maven worktree");
+        let plan = fixture
+            .prepare("java", Some("maven_model"), cx)
+            .await
+            .expect("Maven preview");
+        let queued = fixture.approve(plan, cx).await.expect("approve Maven");
+        let pending = fixture
+            .prepare("spring", Some("beans"), cx)
+            .await
+            .expect("Spring");
+        let publishing = cx.update(|cx| pending.execute(cx));
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |user| {
+                user.project.worktree.private_files =
+                    Some(serde_json::from_value(json!(["**/pom.xml"])).expect("settings"));
+            })
+        });
+        assert!(matches!(publishing.await, Err(error) if error.to_string() == "stale"));
+        assert!(cx.read(|cx| shared(&fixture.thread, cx)));
+        assert!(cx.update(|cx| evidence(&fixture.thread, None, cx)).is_err());
+        assert!(!queued.valid_for_code());
+    }
+
     #[gpui::test]
     async fn queued_locations_use_their_own_visible_paths(cx: &mut gpui::TestAppContext) {
         use acp_thread::{AgentConnection, StubAgentConnection};
@@ -715,7 +1417,7 @@ mod tests {
         let (first, second) = cx.update(|cx| {
             share(&thread, &fixture.buffer, 3..8, false, cx).expect("grant");
             let binding = binding(&thread, cx).expect("active grant");
-            let read = |buffer: &Entity<Buffer>| {
+            let mut read = |buffer: &Entity<Buffer>| {
                 let location = Document::capture(project.read(cx), buffer, 3..7, false, cx)
                     .expect("visible")
                     .location(cx);

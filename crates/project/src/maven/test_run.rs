@@ -1,20 +1,25 @@
+pub(crate) mod junit;
+
 use super::{
     MavenModel, MavenModule, MavenProject, MavenStore, Operation,
     archive::{self, Directory},
     runner::{self, Request},
 };
 use crate::{
+    Project,
+    java_context::TestRelation,
     java_project::{JavaProjectKind, JavaProjectSnapshot},
     java_runtime::{JdkRole, check_compatibility, inspect_jdk, resolve_jdk},
 };
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use async_channel::{Receiver, Sender};
-use gpui::{App, Context, Subscription, Task};
+use gpui::{App, AsyncApp, Context, Subscription, Task, WeakEntity};
 use lsp::LanguageServerId;
 use quick_xml::{Reader, XmlVersion, events::Event};
+#[cfg(test)]
+use std::env;
 use std::{
     collections::BTreeSet,
-    env,
     io::Read as _,
     path::{Component, Path, PathBuf},
     process::Command,
@@ -27,6 +32,7 @@ pub(crate) struct TestRequest {
     pub integration: bool,
     pub java: PathBuf,
     pub debug_port: Option<u16>,
+    pub platform: Option<junit::Platform>,
 }
 
 pub(crate) struct TestRun {
@@ -40,6 +46,108 @@ pub struct TestReport {
     pub success: bool,
     pub cases: Vec<TestCase>,
     pub error: Option<String>,
+    outcome: TestOutcome,
+    pub(crate) retry: Option<junit::Retry>,
+    pub(crate) complete: bool,
+    invocation_run: bool,
+}
+
+/// A process exit alone cannot establish that a selected test executed. XML
+/// reports and the agent's bounded console summaries use the same precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TestOutcome {
+    NoTarget,
+    Cancelled,
+    Truncated,
+    MissingReport,
+    AllSkipped,
+    Failed,
+    Passed,
+}
+
+impl TestOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Passed => i18n::t("Passed"),
+            Self::Failed => i18n::t("Failed"),
+            Self::Cancelled => i18n::t("Cancelled"),
+            Self::NoTarget => i18n::t("No tests ran"),
+            Self::AllSkipped => i18n::t("All tests skipped"),
+            Self::MissingReport => i18n::t("Incomplete test report"),
+            Self::Truncated => i18n::t("Test report truncated"),
+        }
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        use TestOutcome::*;
+        match (self, other) {
+            (Failed, _) | (_, Failed) => Failed,
+            (Cancelled, _) | (_, Cancelled) => Cancelled,
+            (Truncated, _) | (_, Truncated) => Truncated,
+            (MissingReport, _) | (_, MissingReport) => MissingReport,
+            (NoTarget, _) | (_, NoTarget) => NoTarget,
+            (Passed, _) | (_, Passed) => Passed,
+            (AllSkipped, AllSkipped) => AllSkipped,
+        }
+    }
+}
+
+impl TestReport {
+    pub fn is_invocation_run(&self) -> bool {
+        self.invocation_run
+    }
+
+    pub fn failed_invocation_count(&self) -> Option<usize> {
+        self.retry.as_ref().map(junit::Retry::len)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn failed_for_test(reason: &str) -> Self {
+        Self {
+            success: false,
+            cases: Vec::new(),
+            error: Some(reason.into()),
+            outcome: TestOutcome::Failed,
+            complete: false,
+            retry: None,
+            invocation_run: false,
+        }
+    }
+
+    pub fn completed_outcome(&self) -> Option<TestOutcome> {
+        let outcome = self.outcome();
+        // A Maven or debugger failure with only passing XML is not a test failure.
+        (self.complete
+            && (outcome != TestOutcome::Failed
+                || self
+                    .cases
+                    .iter()
+                    .any(|case| matches!(case.status, TestStatus::Failed | TestStatus::Error))))
+        .then_some(outcome)
+    }
+
+    pub fn outcome(&self) -> TestOutcome {
+        // MavenStore can still reject an otherwise valid report if a debug
+        // invocation failed to start its suspended JVM.
+        if self.outcome == TestOutcome::Passed && !self.success {
+            TestOutcome::Failed
+        } else {
+            self.outcome
+        }
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self {
+            outcome: TestOutcome::Cancelled,
+            complete: false,
+            retry: None,
+            invocation_run: false,
+            success: false,
+            cases: Vec::new(),
+            error: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -62,14 +170,50 @@ pub enum TestStatus {
 
 pub(super) struct TestSession {
     module: PathBuf,
+    pub(super) relation: Option<TestRelation>,
     model: Arc<MavenModel>,
     pub(super) server: LanguageServerId,
     revision: u64,
     pub(super) awaiting_debug: bool,
+    precise: bool,
     ready: Sender<(u32, u16)>,
     result: Sender<Result<TestReport>>,
     _watch_import: Subscription,
     _watch_owner: Task<()>,
+}
+
+pub(crate) fn validate_related_launch(
+    project: WeakEntity<Project>,
+    relation: TestRelation,
+    permit: Sender<Result<()>>,
+    job_current: impl FnOnce(&mut AsyncApp) -> bool + 'static,
+    cx: &mut App,
+) {
+    // Reconstructing the impact scope reads the Maven model. Do it outside
+    // the MavenStore update, after the worker has prepared the real command.
+    cx.spawn(async move |cx| {
+        let result = async {
+            let current = |cx: &AsyncApp| {
+                project.read_with(cx, |project, cx| {
+                    ensure!(
+                        relation.is_current(project, cx),
+                        "The related test has changed. Analyze the method again"
+                    );
+                    anyhow::Ok(project.fs().clone())
+                })?
+            };
+            let fs = current(cx)?;
+            relation.verify_checkout(fs.as_ref()).await?;
+            current(cx)?;
+            ensure!(job_current(cx), "Maven operation cancelled");
+            anyhow::Ok(())
+        }
+        .await;
+        if permit.try_send(result).is_err() {
+            log::debug!("Maven test worker closed before receiving the launch decision");
+        }
+    })
+    .detach();
 }
 
 impl TestSession {
@@ -81,6 +225,12 @@ impl TestSession {
     }
 
     pub(super) fn finish(self, result: Result<TestReport>) {
+        let result = match result {
+            Err(error) if error.to_string() == "Maven operation cancelled" => {
+                Ok(TestReport::cancelled())
+            }
+            result => result,
+        };
         if self.result.try_send(result).is_err() {
             log::debug!("Java test result receiver closed");
         }
@@ -148,7 +298,8 @@ impl MavenStore {
     /// reactor. Maven applies the selector to every prerequisite selected by -am.
     pub(crate) fn run_java_tests(
         &mut self,
-        request: TestRequest,
+        mut request: TestRequest,
+        relation: Option<TestRelation>,
         cx: &mut Context<Self>,
     ) -> Result<TestRun> {
         ensure!(
@@ -160,6 +311,10 @@ impl MavenStore {
         let module = request.module.clone();
         let (reactor, model, entry) = self.test_reactor(&module)?;
         let directory = reactor.directory.clone();
+        let precise = request.retry().is_some();
+        if let Some(platform) = request.platform.as_mut() {
+            platform.repository = reactor.repository.clone();
+        }
         let (server, snapshot) = self
             .test_import(reactor, cx)
             .context("Wait for Java project import")?;
@@ -214,10 +369,12 @@ impl MavenStore {
         });
         self.testing = Some(TestSession {
             module,
+            relation,
             model,
             server,
             revision: snapshot.revision,
             awaiting_debug,
+            precise,
             ready,
             result,
             _watch_import: watch_import,
@@ -243,6 +400,12 @@ impl MavenStore {
         self.enabled
             && !self.closed
             && !test.result.is_closed()
+            && (!test.precise
+                || self.project.upgrade().is_some_and(|project| {
+                    project
+                        .read(cx)
+                        .java_test_inputs_current(job.generation, job.worktree, cx)
+                }))
             && self
                 .get(&test.module)
                 .is_some_and(|module| module.worktree == job.worktree)
@@ -270,6 +433,62 @@ fn identifier(name: &str) -> bool {
         && characters.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
 }
 
+impl TestCase {
+    pub(crate) fn method(&self) -> Option<&str> {
+        reported_method(&self.name)
+    }
+}
+
+// Surefire 2.x escapes parentheses as braces when a report suffix is used.
+// Keep the complete reporting name for display and invocation matching. Only
+// a well-formed suffix can contribute a method-level selection.
+fn reported_method(name: &str) -> Option<&str> {
+    reported_signature(name).map(|(method, _)| method)
+}
+
+fn reported_signature(name: &str) -> Option<(&str, Option<&str>)> {
+    let (method, mut suffix) = name.split_at(name.find(['(', '{', '[']).unwrap_or(name.len()));
+    if !identifier(method) {
+        return None;
+    }
+    let mut signature = None;
+    if let Some(close) = match suffix.as_bytes().first() {
+        Some(b'(') => Some(')'),
+        Some(b'{') => Some('}'),
+        _ => None,
+    } {
+        let (types, rest) = suffix.get(1..)?.split_once(close)?;
+        if !types.is_empty()
+            && !types.split(',').all(|kind| {
+                let base = kind.trim().trim_end_matches("[]");
+                base.split('.').all(identifier)
+            })
+        {
+            return None;
+        }
+        signature = Some(types);
+        suffix = rest;
+    }
+    if !suffix.is_empty() {
+        let display = suffix.strip_prefix('[')?.strip_suffix(']')?;
+        if display.is_empty() || display.chars().any(char::is_control) {
+            return None;
+        }
+        let mut depth = 0usize;
+        for character in display.chars() {
+            match character {
+                '[' => depth += 1,
+                ']' => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+    Some((method, signature))
+}
+
 fn selector_parts(value: &str) -> (&str, Option<&str>) {
     value
         .split_once('#')
@@ -277,7 +496,15 @@ fn selector_parts(value: &str) -> (&str, Option<&str>) {
 }
 
 impl TestRequest {
+    pub(super) fn retry(&self) -> Option<&junit::Retry> {
+        self.platform.as_ref()?.retry.as_ref()
+    }
+
     fn validate(&self) -> Result<()> {
+        ensure!(
+            self.platform.is_none() || (!self.integration && self.debug_port.is_none()),
+            "Invalid JUnit selection for this runner"
+        );
         ensure!(
             self.debug_port.is_none() || cfg!(any(target_os = "macos", target_os = "linux")),
             "Maven test debugging requires JVM ownership checks available on macOS and Linux"
@@ -315,7 +542,9 @@ impl TestRequest {
     }
 
     pub(super) fn goals(&self) -> &'static [&'static str] {
-        if self.integration {
+        if self.retry().is_some() {
+            &["test-compile"]
+        } else if self.integration {
             &[
                 "test-compile",
                 "failsafe:integration-test",
@@ -347,9 +576,7 @@ impl TestRequest {
             None,
         );
         check_compatibility(&jdk, JdkRole::Run, selection.language_level)?;
-        let java = jdk
-            .home
-            .join(format!("bin/java{}", env::consts::EXE_SUFFIX));
+        let java = jdk.java_executable();
         ensure!(self.java == java, "Invalid Java test executable");
         runner::configured_path(java.to_str().context("Invalid Java test executable")?)?;
 
@@ -365,6 +592,12 @@ impl TestRequest {
         };
         // Refuse existing linked output directories before Maven can write to them.
         reports.output_directory()?;
+        if self.retry().is_some() {
+            command
+                .args(["-T1", "-pl", module, "-am"])
+                .args(self.goals());
+            return Ok(reports);
+        }
         let (plugin, property) = if self.integration {
             ("failsafe", "it.test")
         } else {
@@ -556,11 +789,44 @@ async fn owned_listeners(
 
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn is_test_fork(command: &str, agent: &str) -> bool {
-    command
-        .split(|ch: char| ch.is_ascii_whitespace() || ch == '\0')
-        .any(|arg| arg == agent)
-        && (command.contains("surefirebooter-")
-            || command.contains("org.apache.maven.surefire.booter.ForkedBooter"))
+    // Linux retains argument boundaries. macOS ps flattens them, including
+    // spaces in the path to a module's temporary bootstrap JAR.
+    let delimited = command.contains('\0');
+    let separator = if delimited { '\0' } else { ' ' };
+    let jar_option = if delimited { "\0-jar\0" } else { " -jar " };
+    let Some((options, launch)) = command.split_once(jar_option) else {
+        let mut arguments = command.split(separator);
+        return arguments.any(|argument| argument == agent)
+            && arguments
+                .any(|argument| argument == "org.apache.maven.surefire.booter.ForkedBooter");
+    };
+    if !options.split(separator).any(|argument| argument == agent) {
+        return false;
+    }
+    let stem = if delimited {
+        launch
+            .split('\0')
+            .next()
+            .and_then(|jar| jar.strip_suffix(".jar"))
+    } else {
+        launch
+            .split_once(".jar")
+            .and_then(|(path, rest)| (rest.is_empty() || rest.starts_with(' ')).then_some(path))
+    };
+    let Some(tag) = stem
+        .and_then(|path| Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("surefirebooter"))
+    else {
+        return false;
+    };
+    // Surefire 2.x appends a numeric temporary-file ID directly. Newer
+    // versions use a dash and a timestamp with optional fork identifiers.
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    match tag.strip_prefix('-') {
+        Some(stamp) => stamp.split(['-', '_']).all(number),
+        None => number(tag),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -731,65 +997,101 @@ impl Reports<'_> {
     }
 
     pub(super) fn finish(self, status: Result<()>) -> TestReport {
+        let process_failed = status.is_err();
         let mut error = status.err().map(|error| error.to_string());
         let mut cases = Vec::new();
-        if let Err(reason) = self.read(&mut cases) {
-            error = Some(match error {
-                Some(error) => format!("{error}. {reason}"),
-                None => reason.to_string(),
-            });
+        let result = self.read(&mut cases);
+        let complete = matches!(
+            result,
+            Ok(TestOutcome::Failed | TestOutcome::Passed | TestOutcome::AllSkipped)
+        );
+        let mut outcome = match result {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                error = Some(match error {
+                    Some(error) => format!("{error}. {reason}"),
+                    None => reason.to_string(),
+                });
+                TestOutcome::MissingReport
+            }
+        };
+        if process_failed
+            || (matches!(outcome, TestOutcome::MissingReport | TestOutcome::Truncated)
+                && cases
+                    .iter()
+                    .any(|case| matches!(case.status, TestStatus::Failed | TestStatus::Error)))
+        {
+            outcome = TestOutcome::Failed;
         }
-        let success = error.is_none()
-            && !cases
-                .iter()
-                .any(|case| matches!(case.status, TestStatus::Failed | TestStatus::Error));
+        if error.is_none() {
+            error = match outcome {
+                TestOutcome::AllSkipped => Some("All tests skipped".into()),
+                TestOutcome::NoTarget => Some("No tests ran".into()),
+                TestOutcome::Truncated => Some("Test report truncated".into()),
+                _ => None,
+            };
+        }
         TestReport {
-            success,
+            success: outcome == TestOutcome::Passed,
             cases,
             error,
+            outcome,
+            complete,
+            retry: None,
+            invocation_run: false,
         }
     }
 
-    fn read(&self, cases: &mut Vec<TestCase>) -> Result<()> {
+    fn read(&self, cases: &mut Vec<TestCase>) -> Result<TestOutcome> {
         const MISSING: &str = "Maven produced no matching XML test report for this run";
         let directory = self.output_directory()?.context(MISSING)?;
         let suffix = format!("-{}.xml", self.suffix);
-        let names = directory
-            .matching_names(65_536, |name| {
-                name.starts_with("TEST-") && name.ends_with(&suffix)
-            })?
-            .context("Too many files in the Maven test report directory")?;
-        ensure!(names.len() <= 2048, "Too many Maven test reports");
+        let Some(names) = directory.matching_names(65_536, |name| {
+            name.starts_with("TEST-") && name.ends_with(&suffix)
+        })?
+        else {
+            return Ok(TestOutcome::Truncated);
+        };
+        ensure!(!names.is_empty(), MISSING);
+        if names.len() > 2048 {
+            return Ok(TestOutcome::Truncated);
+        }
         let mut remaining = 64 * 1024 * 1024u64;
         let mut selection = Selection::new(&self.request.selectors);
         for name in names {
             let file = directory.regular_file(&name)?.context(MISSING)?;
             let limit = remaining.min(8 * 1024 * 1024);
-            ensure!(
-                file.metadata()?.len() <= limit,
-                "Oversized Maven test report"
-            );
+            if file.metadata()?.len() > limit {
+                return Ok(TestOutcome::Truncated);
+            }
             let mut xml = String::new();
             file.take(limit + 1).read_to_string(&mut xml)?;
-            remaining = remaining
-                .checked_sub(xml.len() as u64)
-                .context("Oversized Maven test reports")?;
-            ensure!(xml.len() as u64 <= limit, "Oversized Maven test report");
+            if xml.len() as u64 > limit {
+                return Ok(TestOutcome::Truncated);
+            }
+            remaining -= xml.len() as u64;
             // Some XML errors quote the input, which can include system properties.
             let parsed = parse_cases(&xml, &self.suffix, &mut selection)
                 .map_err(|_| anyhow!("Invalid or unexpected Maven test report"))?;
-            ensure!(
-                cases.len() + parsed.len() <= MAX_CASES,
-                "Too many Java test results"
-            );
+            if cases.len() + parsed.len() > MAX_CASES {
+                return Ok(TestOutcome::Truncated);
+            }
             cases.extend(parsed);
         }
-        ensure!(!cases.is_empty(), MISSING);
+        if cases.is_empty() {
+            return Ok(TestOutcome::NoTarget);
+        }
         ensure!(
             selection.missing.is_empty(),
             "Maven did not report every selected test"
         );
-        Ok(())
+        Ok(cases.iter().fold(TestOutcome::AllSkipped, |outcome, case| {
+            outcome.merge(match case.status {
+                TestStatus::Passed => TestOutcome::Passed,
+                TestStatus::Failed | TestStatus::Error => TestOutcome::Failed,
+                TestStatus::Skipped => TestOutcome::AllSkipped,
+            })
+        }))
     }
 }
 
@@ -810,12 +1112,12 @@ impl<'a> Selection<'a> {
     }
 
     fn record(&mut self, class: &str, name: &str) -> Result<()> {
-        // A provider may report separate invocations as method[0] or method(Type)[1].
-        let method = name.split(['(', '[']).next().context("Missing test name")?;
-        let selector = format!("{class}#{method}");
-        if self.requested.contains(selector.as_str()) {
-            self.missing.remove(selector.as_str());
-            return Ok(());
+        if let Some(method) = reported_method(name) {
+            let selector = format!("{class}#{method}");
+            if self.requested.contains(selector.as_str()) {
+                self.missing.remove(selector.as_str());
+                return Ok(());
+            }
         }
         let mut enclosing = class;
         loop {
@@ -860,6 +1162,10 @@ fn parse_cases(xml: &str, suffix: &str, selection: &mut Selection<'_>) -> Result
     let mut depth = 0usize;
     let mut closed = false;
     let mut declared = false;
+    let mut total = None;
+    let mut failures = None;
+    let mut errors = None;
+    let mut skipped = None;
     loop {
         let mut append = |value: &str| -> Result<()> {
             ensure!(depth > 0 || value.trim().is_empty());
@@ -893,6 +1199,10 @@ fn parse_cases(xml: &str, suffix: &str, selection: &mut Selection<'_>) -> Result
                         b"time" => time = Some(value),
                         b"message" => message = Some(value),
                         b"type" => kind = Some(value),
+                        b"tests" if depth == 1 => total = Some(value.parse::<usize>()?),
+                        b"failures" if depth == 1 => failures = Some(value.parse::<usize>()?),
+                        b"errors" if depth == 1 => errors = Some(value.parse::<usize>()?),
+                        b"skipped" if depth == 1 => skipped = Some(value.parse::<usize>()?),
                         _ => {}
                     }
                 }
@@ -984,6 +1294,14 @@ fn parse_cases(xml: &str, suffix: &str, selection: &mut Selection<'_>) -> Result
         }
     }
     ensure!(closed);
+    let count = |status| cases.iter().filter(|case| case.status == status).count();
+    ensure!(
+        total.is_none_or(|value| value == cases.len())
+            && failures.is_none_or(|value| value == count(TestStatus::Failed))
+            && errors.is_none_or(|value| value == count(TestStatus::Error))
+            && skipped.is_none_or(|value| value == count(TestStatus::Skipped)),
+        "Maven test suite totals disagree with the reported cases"
+    );
     Ok(cases)
 }
 
@@ -999,6 +1317,7 @@ mod tests {
             java: root.join("bin/java"),
             integration: false,
             debug_port: None,
+            platform: None,
         }
     }
 
@@ -1038,6 +1357,53 @@ mod tests {
             run.validate().is_ok(),
             cfg!(any(target_os = "macos", target_os = "linux"))
         );
+    }
+
+    #[test]
+    fn surefire_debug_recognizes_bootstrap_jars_across_maven_projects() {
+        let agent = jdwp_option(0);
+        for name in [
+            "surefirebooter2965989345494026869.jar",
+            "surefirebooter-20261230035629_114-3.jar",
+        ] {
+            let jar = format!("/sample project/library/target/surefire/{name}");
+            assert!(
+                is_test_fork(&format!("java {agent} -jar {jar} args"), &agent),
+                "{name}"
+            );
+            assert!(
+                is_test_fork(&format!("java\0{agent}\0-jar\0{jar}\0args\0"), &agent),
+                "{name}"
+            );
+        }
+        assert!(is_test_fork(
+            &format!("java {agent} -cp classes org.apache.maven.surefire.booter.ForkedBooter args"),
+            &agent
+        ));
+    }
+
+    #[test]
+    fn surefire_debug_rejects_unrelated_jar_names_and_arguments() {
+        let agent = jdwp_option(0);
+        for command in [
+            "java AGENT -jar app.jar surefirebooter-1.jar",
+            "java AGENT -jar /surefirebooter-1.jar/app.jar",
+            "java AGENT -jar app.jar org.apache.maven.surefire.booter.ForkedBooter",
+            "java AGENT -jar notsurefirebooter-1.jar",
+            "java AGENT -jar surefirebooter.jar",
+            "java AGENT -jar surefirebooterXYZ.jar",
+            "java AGENT -jar surefirebooter-.jar",
+            "java AGENT -jar surefirebooter123.jar.bak",
+            "java -jar surefirebooter-1.jar AGENT",
+            "java AGENT -Dname=surefirebooter-1.jar -jar app.jar",
+            "java AGENT org.apache.maven.surefire.booter.ForkedBooterExtra",
+            "java\0AGENT\0-jar\0app.jar\0surefirebooter123.jar\0",
+        ] {
+            assert!(
+                !is_test_fork(&command.replace("AGENT", &agent), &agent),
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -1212,6 +1578,42 @@ mod tests {
     </testsuite>"#;
 
     #[test]
+    fn parameterized_method_preserves_the_surefire_suffix_and_rejects_lookalikes() -> Result<()> {
+        let selectors = vec!["sample.AppTest#check".into()];
+        for name in [
+            "check{int}[2]",
+            "check{java.lang.String, int[]}[1]",
+            "check(int)[3]",
+            "check[1]",
+            "check",
+        ] {
+            let mut selection = Selection::new(&selectors);
+            let cases = parse_cases(&XML.replace("check", name), "run", &mut selection)?;
+            assert!(selection.missing.is_empty());
+            assert_eq!(cases.first().context("reported invocation")?.name, name);
+        }
+        for invalid in [
+            "checkMore{int}[1]",
+            "check{int}[1]suffix",
+            "check{int",
+            "check{int}#other",
+            "check[1],all",
+            "check()extra",
+        ] {
+            assert!(
+                parse_cases(
+                    &XML.replace("check", invalid),
+                    "run",
+                    &mut Selection::new(&selectors)
+                )
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unexpected_entities_classes_methods_and_malformed_reports_are_rejected() {
         let selectors = vec!["sample.AppTest#check".into()];
         for bad in [
@@ -1238,6 +1640,61 @@ mod tests {
     }
 
     #[test]
+    fn skipped_only_report_does_not_prove_execution() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let tests = request(temp.path());
+        let target = tests.module.join("target/surefire-reports");
+        fs::create_dir_all(&target)?;
+        fs::write(
+            target.join("TEST-sample.AppTest-run.xml"),
+            XML.replace("/>", "><skipped/></testcase>"),
+        )?;
+        let report = reports(&tests)?.finish(Ok(()));
+        assert_eq!(report.cases.len(), 1);
+        assert!(!report.success);
+        assert_eq!(report.outcome(), TestOutcome::AllSkipped);
+        let file = target.join("TEST-sample.AppTest-run.xml");
+        fs::write(
+            &file,
+            r#"<testsuite name="sample.AppTest(run)" tests="0"/>"#,
+        )?;
+        assert_eq!(
+            reports(&tests)?.finish(Ok(())).outcome(),
+            TestOutcome::NoTarget
+        );
+        fs::write(&file, XML.replace("</testsuite>", r#"<testcase classname="sample.AppTest(run)" name="check[1]"><skipped/></testcase></testsuite>"#))?;
+        assert_eq!(
+            reports(&tests)?.finish(Ok(())).outcome(),
+            TestOutcome::Passed
+        );
+        let cancelled = TestReport::cancelled();
+        assert!(!cancelled.success);
+        assert_eq!(cancelled.outcome(), TestOutcome::Cancelled);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_suite_or_unreported_failure_does_not_pass() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let tests = request(temp.path());
+        let target = tests.module.join("target/surefire-reports");
+        fs::create_dir_all(&target)?;
+        for counts in [
+            r#"tests="2""#,
+            r#"failures="1""#,
+            r#"errors="1""#,
+            r#"skipped="1""#,
+        ] {
+            fs::write(
+                target.join("TEST-sample.AppTest-run.xml"),
+                XML.replace("<testsuite ", &format!("<testsuite {counts} ")),
+            )?;
+            assert!(!reports(&tests)?.finish(Ok(())).success, "{counts}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn report_collection_does_not_mix_invocations_modules_or_plugins() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let tests = request(temp.path());
@@ -1253,14 +1710,18 @@ mod tests {
         }
         let missing = reports(&tests)?.finish(Ok(()));
         assert!(!missing.success && missing.cases.is_empty());
+        assert_eq!(missing.outcome(), TestOutcome::MissingReport);
         let current = target.join("TEST-sample.AppTest-run.xml");
         fs::write(&current, XML)?;
         let report = reports(&tests)?.finish(Err(anyhow!("Maven failed")));
         assert!(!report.success && report.cases.len() == 1);
+        assert_eq!(report.outcome(), TestOutcome::Failed);
         assert_eq!(report.error.as_deref(), Some("Maven failed"));
         assert!(reports(&tests)?.finish(Ok(())).success);
         fs::File::create(current)?.set_len(8 * 1024 * 1024 + 1)?;
-        assert!(!reports(&tests)?.finish(Ok(())).success);
+        let report = reports(&tests)?.finish(Ok(()));
+        assert!(!report.success);
+        assert_eq!(report.outcome(), TestOutcome::Truncated);
         Ok(())
     }
 
@@ -1432,6 +1893,7 @@ mod isolated {
                 integration,
                 java: self.java.clone(),
                 debug_port: debug.then_some(0),
+                platform: None,
             };
             let request = Request {
                 worktree: self.worktree.clone().into(),
@@ -1465,7 +1927,7 @@ mod isolated {
                 while let Ok(event) = messages.recv().await {
                     match event {
                         Output::ValidateTests(check) => {
-                            check.try_send(()).context("Validation failed")?
+                            check.try_send(Ok(())).context("Validation failed")?
                         }
                         Output::Launcher(name) => wrapper = name == "mvnw",
                         Output::Java(version) => runner = version.starts_with("17."),

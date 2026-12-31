@@ -141,8 +141,11 @@ AllowAlways	始终允许
 AllowOnce	允许一次
 AlternateFile	切换关联文件
 Amend	修补提交
+AnalyzeAffectedJavaFiles	分析受影响的 Java 文件
+AnalyzeChangedFiles	分析改动行
 AnalyzeCurrentFile	分析当前文件
 AnalyzeOpenFiles	分析已打开的文件
+AnalyzeVisibleRange	分析可见区域
 AnalyzeWorkspace	分析工作区
 ApplyAllDiffHunks	应用所有差异块
 ApplyCurrentStash	应用当前储藏
@@ -506,6 +509,8 @@ MoveProjectDown	下移项目
 MoveProjectToNewWindow	将项目移到新窗口
 MoveProjectUp	上移项目
 MoveRight	右移
+MoveStatementDown	向下移动语句
+MoveStatementUp	向上移动语句
 MoveTabToNewWindow	将标签页移到新窗口
 MoveToBeginning	移到开头
 MoveToBeginningOfLine	移到行首
@@ -534,6 +539,7 @@ NewChangelist	新建变更列表
 NewDataSource	新建数据源
 NewDirectory	新建目录
 NewFile	新建文件
+NewProject	新建项目
 NewFileSplitHorizontal	在水平拆分窗格中新建文件
 NewFileSplitVertical	在垂直拆分窗格中新建文件
 NewJournalEntry	新建日志条目
@@ -605,7 +611,6 @@ OpenManager	打开管理器
 OpenMarkdownPreview	打开 Markdown 预览
 OpenModifiedFiles	打开已修改的文件
 OpenNotebook	打开笔记本
-OpenOnboarding	打开入门引导
 OpenOutputInEditor	在编辑器中打开输出
 OpenPerformanceProfiler	打开性能分析器
 OpenPermalinkToLine	打开行永久链接
@@ -912,6 +917,8 @@ StashStaged	储藏已暂存的更改
 StashTracked	储藏已跟踪文件的更改
 StepBack	单步后退
 StepInto	单步进入
+SmartStepInto	智能单步进入
+ShowExecutionPoint	显示执行点
 StepOut	单步跳出
 StepOver	单步跳过
 Stop	停止
@@ -946,7 +953,6 @@ ToggleAllDocks	切换所有停靠区
 ToggleAllSearchResults	切换所有搜索结果
 ToggleArgumentsFocus	切换参数焦点
 ToggleAutoSignatureHelp	切换自动签名帮助
-ToggleBaseKeymapSelector	切换基础键位方案选择器
 ToggleBlockComments	切换块注释
 ToggleBlockQuote	切换块引用
 ToggleBookmark	切换书签
@@ -954,6 +960,7 @@ ToggleBookmarkWithLabel	切换带标签的书签
 ToggleBottomDock	切换底部停靠区
 ToggleBreadcrumb	切换面包屑导航
 ToggleBreakpoint	切换断点
+ToggleTemporaryBreakpoint	切换临时行断点
 ToggleCase	切换大小写
 ToggleCaseSensitive	切换区分大小写
 ToggleCenteredLayout	切换居中布局
@@ -1058,6 +1065,7 @@ Trash	移到废纸篓
 TrashUntrackedFiles	将未跟踪文件移到废纸篓
 Uncommit	撤销提交
 Undo	撤销
+ShowLocalHistory	显示本地历史记录
 UndoLastReject	撤销上次拒绝
 UndoSelection	撤销选择
 Unfold	展开
@@ -1115,8 +1123,6 @@ ExpandExcerptsUp	向上展开代码片段
 FocusCenterPane	聚焦中央窗格
 FoldAtLevel	按级别折叠
 HandleInput	处理输入
-ImportCursorSettings	导入 Cursor 设置
-ImportVsCodeSettings	导入 VS Code 设置
 InitializeDevContainer	初始化开发容器
 InsertSnippet	插入代码片段
 MoveDownByLines	向下移动指定行数
@@ -1178,6 +1184,7 @@ ShowAnnotationProcessing	查看注解处理和生成代码
 ShowPersistence	查看 Java 持久化映射
 GoToPersistenceMapping	跳转到持久化映射
 FindUsages	查找用法
+AnalyzeSymbolImpact	分析影响和关联测试
 ShowSupertypes	查看父类型
 ShowSubtypes	查看子类型
 ToggleUsages	切换用法面板
@@ -1188,19 +1195,29 @@ PreviewOrganizeImports	预览批量整理导入
 spring	Spring
 ShowSpringBeans	查看 Spring Bean
 GoToSpringBean	跳转到 Spring Bean
+GoToRelated	转到相关符号
+GoToSuper	转到父方法或父类
+ShowMethodHierarchy	方法层级
 FindSpringInjections	查找 Spring 注入点
 SelectSpringLanguageServer	选择 Spring 语言服务器
 RestartSpringLanguageServer	重启 Spring 语言服务器
 Refactor	重构
 UndoRefactoring	撤销上次重构
 ShowJavaTests	打开 Java 测试
+RunMain	运行 Java 主类
+EditApplication	编辑 Java 应用运行配置
 DebugMain	调试 Java 主类
 RunJavaTests	运行 Java 测试
+RerunJavaTests	重新运行当前 Java 测试
+RerunFailedJavaTests	重跑失败的 Java 测试
+ToggleFailedJavaTests	切换仅显示失败的 Java 测试
 DebugJavaTests	调试 Java 测试
 InstallJavaDebugTools	安装 Java 调试和测试工具
 AttachJavaDebugger	附加 Java 调试器
 HotCodeReplace	热替换 Java 类
-ShowBootDashboard	打开 Spring Boot 工作台
+ShowBootDashboard	打开服务工具窗口（Spring Boot）
+OpenServiceSource	转到服务源码
+RerunService	重新运行服务
 ShowSpringBeanGraph	打开 Spring Bean 依赖图
 ShowSpringEndpoints	打开 Spring REST 端点浏览器
 ShowMicroservices	打开微服务浏览器
@@ -1242,3 +1259,49 @@ FindSymbol	查找符号
 FindText	查找文本
 ToggleFindPanel	切换查找工具窗口
 NewReplaceInDirectory	在文件夹中替换
+SelectRunConfiguration	选择运行配置
+RunSelectedConfiguration	运行选定配置
+ClearRunConfiguration	取消固定运行配置
+StructuralSearch	结构化搜索
+StructuralReplace	结构化替换
+TraceSymbolOrigins	追踪符号来源
+ShowValueSources	查看值来源
+ShowValueSinks	查看值去向
+NextView	下一个视图
+PreviousView	上一个视图
+ToggleCallSites	切换调用点分组
+CycleCallScope	切换调用范围
+PinCallSites	固定调用点
+CycleNavigationScope	切换导航范围
+PinNavigationResults	在查找窗口中固定结果
+lsp_locations	代码导航
+ChooseDebugConfiguration	选择并调试配置
+ChooseRunConfiguration	选择并运行配置
+DebugSelectedConfiguration	调试选定配置
+RunContextConfiguration	运行当前上下文
+DebugContextConfiguration	调试当前上下文
+StopActiveExecution	停止当前运行
+CompleteStatement	完成当前语句
+FindUsagesInFile	在文件中查找用法
+QuickDefinition	快速查看定义
+ShowUsages	显示用法
+SmartComplete	智能类型补全
+RecentChanges	最近更改
+RecentFiles	最近文件
+RecentLocations	最近位置
+ChangeSignature	更改签名
+ExtractMethod	提取方法
+Generate	生成
+Inline	内联
+IntroduceConstant	引入常量
+IntroduceField	引入字段
+IntroduceVariable	引入变量
+Move	移动
+NewElement	新建
+ShowRun	显示运行工具窗口
+RestartSelectedRun	重新运行所选实例
+StopSelectedRun	停止所选实例
+ToggleProblems	切换问题工具窗口
+RefactorThis	重构此处
+ApplySettings	应用设置
+AcceptSettings	应用设置并关闭

@@ -480,6 +480,7 @@ impl ButtonSize {
 #[derive(IntoElement, Documented, RegisterComponent)]
 pub struct ButtonLike {
     pub(super) base: Div,
+    pub(super) toolbar_icon: bool,
     id: ElementId,
     pub(super) style: ButtonStyle,
     pub(super) disabled: bool,
@@ -518,6 +519,7 @@ impl ButtonLike {
     pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
             base: div(),
+            toolbar_icon: false,
             id: id.into(),
             style: ButtonStyle::default(),
             disabled: false,
@@ -755,16 +757,30 @@ impl ParentElement for ButtonLike {
 }
 
 impl RenderOnce for ButtonLike {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        if self.toolbar_icon {
+            let extent = DynamicSpacing::Base24.rems(cx);
+            self.width = Some(extent.into());
+            self.height = Some(extent.into());
+            self.size = ButtonSize::None;
+            if self.disabled {
+                // This GPUI version has no disabled attribute. Keep a reason
+                // available even after the control leaves the keyboard order.
+                self.aria_description
+                    .get_or_insert_with(|| crate::t("Unavailable").into());
+                self.a11y_actions.clear();
+            }
+        }
         let style = self
             .selected_style
             .filter(|_| self.selected)
             .unwrap_or(self.style);
 
-        let is_outlined = matches!(
-            self.style,
-            ButtonStyle::Outlined | ButtonStyle::OutlinedGhost | ButtonStyle::OutlinedCustom(_)
-        );
+        let is_outlined = self.toolbar_icon
+            || matches!(
+                self.style,
+                ButtonStyle::Outlined | ButtonStyle::OutlinedGhost | ButtonStyle::OutlinedCustom(_)
+            );
 
         let enabled_style = style.enabled(self.layer, cx);
         let active_background = self

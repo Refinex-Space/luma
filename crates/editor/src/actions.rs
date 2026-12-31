@@ -48,6 +48,12 @@ actions!(
 actions!(
     java,
     [
+        /// Navigate to related Spring declarations, configuration and persistence mappings.
+        GoToRelated,
+        /// Go to the direct Java superclass, interface or overridden method.
+        GoToSuper,
+        /// Inspect the methods a Java declaration overrides and its overriding implementations.
+        ShowMethodHierarchy,
         /// Inspect persistence mappings for the active Java or XML file.
         ShowPersistence,
         /// Navigate between the selected persistence declaration and its mapping.
@@ -56,8 +62,26 @@ actions!(
         ShowAnnotationProcessing,
         /// Show project usages of the selected Java symbol and refresh them as files change.
         FindUsages,
+        /// Trace callers and related tests from the Java symbol at the cursor.
+        AnalyzeSymbolImpact,
         /// Choose a semantic Java refactoring for the current selection and preview its changes.
         Refactor,
+        /// Choose Java members to generate and review the resulting edits.
+        Generate,
+        /// Extract the selected expression or statements into a method.
+        ExtractMethod,
+        /// Introduce a local variable for the selected expression.
+        IntroduceVariable,
+        /// Introduce a field for the selected expression.
+        IntroduceField,
+        /// Introduce a constant for the selected expression.
+        IntroduceConstant,
+        /// Preview inlining the selected declaration or reference.
+        Inline,
+        /// Change the selected method's signature and review its callers.
+        ChangeSignature,
+        /// Choose a destination for the selected Java type or member.
+        Move,
         /// Preview reverting the most recent Java refactoring in this project.
         UndoRefactoring,
         /// Inspect Java compiler and SonarLint findings in the Code Quality panel.
@@ -79,6 +103,21 @@ pub struct OpenJavaLens {
     pub anchor: text::Anchor,
     pub server_id: lsp::LanguageServerId,
     pub kind: project::java_project::JavaUsageKind,
+}
+
+/// Opens test discovery for review. The receiver verifies the active source,
+/// module and exact test method again before selecting a row.
+#[derive(PartialEq, Clone, Action)]
+#[action(no_json, no_register)]
+pub struct ReviewJavaTest {
+    pub relation: project::java_context::TestRelation,
+}
+
+/// Reveals the verified module in Services without launching its application.
+#[derive(PartialEq, Clone, Action)]
+#[action(no_json, no_register)]
+pub struct RevealBootService {
+    pub target: project::spring::dashboard::BootTarget,
 }
 
 /// Selects the next occurrence of the current selection.
@@ -186,6 +225,7 @@ pub enum CodeActionSource {
     Indicator(DisplayRow),
     RunMenu(DisplayRow),
     QuickActionBar,
+    Refactor,
 }
 
 /// Confirms and accepts the currently selected completion suggestion.
@@ -764,6 +804,10 @@ actions!(
         MoveLineDown,
         /// Moves the current line up.
         MoveLineUp,
+        /// Moves complete statements or declarations down, preserving their structure.
+        MoveStatementDown,
+        /// Moves complete statements or declarations up, preserving their structure.
+        MoveStatementUp,
         /// Moves cursor right.
         MoveRight,
         /// Moves cursor to the beginning of the document.
@@ -817,6 +861,8 @@ actions!(
         NewlineAbove,
         /// Inserts a new line below the current line.
         NewlineBelow,
+        /// Completes the current statement and moves to the next editing position.
+        CompleteStatement,
         /// Navigates to the next edit prediction.
         NextEditPrediction,
         /// Scrolls to the next screen.
@@ -864,6 +910,8 @@ actions!(
         RedoSelection,
         /// Renames the symbol at cursor.
         Rename,
+        /// Show refactorings for this selection without fixes or run targets.
+        RefactorThis,
         /// Restarts the language server for the current file.
         RestartLanguageServer,
         /// Reverses the order of selected lines.
@@ -944,6 +992,8 @@ actions!(
         SelectUp,
         /// Shows code completion suggestions at the cursor position.
         ShowCompletions,
+        /// Show language completions that fit the expected type of the expression.
+        SmartComplete,
         /// Shows the system character palette.
         ShowCharacterPalette,
         /// Shows edit prediction at cursor.
@@ -980,6 +1030,8 @@ actions!(
         EditBookmark,
         /// Toggles a breakpoint at the current line.
         ToggleBreakpoint,
+        /// Toggles a temporary line breakpoint that is removed after its first hit.
+        ToggleTemporaryBreakpoint,
         /// Toggles the case of selected text.
         ToggleCase,
         /// Disables the breakpoint at the current line.
@@ -1039,6 +1091,14 @@ actions!(
         ToggleSoftWrap,
         /// Toggles the tab bar display.
         ToggleTabBar,
+        /// Reviews and restores local changes for the current file or selected project path.
+        ShowLocalHistory,
+        /// Traces the declarations, aliases and implementations of the selected symbol.
+        TraceSymbolOrigins,
+        /// Traces assignments, parameters and direct calls that supply the selected value.
+        ShowValueSources,
+        /// Traces reads, arguments and returns reached by the selected value.
+        ShowValueSinks,
         /// Transposes characters around cursor.
         Transpose,
         /// Undoes the last edit.

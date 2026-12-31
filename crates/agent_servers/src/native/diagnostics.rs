@@ -264,7 +264,7 @@ async fn inspect(
     launch: Launch,
     client_version: &str,
 ) -> Result<NativeConnectionReport> {
-    let params = json!({"cwd":launch.cwd,"executable":launch.executable});
+    let params = json!({"cwd":launch.protocol_cwd(),"executable":launch.executable});
     let mut wire = Wire::spawn(launch)?;
     let result = async {
         let (identity, probe, supports_project_overview) = match provider {

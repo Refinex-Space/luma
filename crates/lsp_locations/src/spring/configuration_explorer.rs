@@ -1,5 +1,5 @@
 use super::{State, editor_source};
-use editor::actions::{SelectSpringLanguageServer, ShowSpringConfiguration};
+use editor::actions::ShowSpringConfiguration;
 use gpui::{
     ClickEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, Modifiers,
     ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, canvas, uniform_list,
@@ -17,6 +17,16 @@ use ui::{ContextMenu, ListItem, PopoverMenu, Tooltip, WithScrollbar, prelude::*}
 use ui_input::{ErasedEditorEvent, InputField};
 use util::ResultExt as _;
 use workspace::{Item, Workspace};
+
+pub(super) fn binding_label(kind: BindingKind) -> &'static str {
+    match kind {
+        BindingKind::Field => ui::t("Field"),
+        BindingKind::Value => "@Value",
+        BindingKind::Prefix => "@ConfigurationProperties",
+        BindingKind::Enable => "@EnableConfigurationProperties",
+        BindingKind::PropertySource => "@PropertySource",
+    }
+}
 
 pub(super) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
@@ -1504,13 +1514,7 @@ impl ConfigurationExplorer {
             &setting.bindings,
             cx,
             |position, binding| {
-                let label = match binding.kind {
-                    BindingKind::Field => ui::t("Field"),
-                    BindingKind::Value => "@Value",
-                    BindingKind::Prefix => "@ConfigurationProperties",
-                    BindingKind::Enable => "@EnableConfigurationProperties",
-                    BindingKind::PropertySource => "@PropertySource",
-                };
+                let label = binding_label(binding.kind);
                 let tooltip = match &binding.ty {
                     Some(ty) => format!("{label}  ·  {ty}"),
                     None => label.to_owned(),
@@ -1846,8 +1850,7 @@ impl ConfigurationExplorer {
         match &self.state {
             State::Message(message) => message,
             State::Stale => ui::t("Spring results are out of date"),
-            State::Configure => ui::t("Set lsp.spring-boot.settings.server_jar or select a JAR"),
-            State::Failed => ui::t("Spring Tools failed"),
+            State::Setup(issue) => issue.message(),
             State::Indexed(..) => match &self.index {
                 None if self.loading.is_some() => ui::t("Indexing Spring configuration…"),
                 None => ui::t("Could not index Spring configuration"),
@@ -1878,7 +1881,10 @@ impl ConfigurationExplorer {
     }
 
     fn empty(&self, cx: &Context<Self>) -> Div {
-        let failed = matches!(self.state, State::Failed);
+        let failed = matches!(
+            self.state,
+            State::Setup(super::SetupIssue::ToolsFailed | super::SetupIssue::ImportFailed)
+        );
         let retry = matches!(self.state, State::Indexed(..))
             && self.loading.is_none()
             && self.index.is_none();
@@ -1911,31 +1917,12 @@ impl ConfigurationExplorer {
                     .text_center()
                     .line_clamp(3),
             )
-            .when(failed || matches!(self.state, State::Configure), |column| {
-                column.child(
-                    Button::new(
-                        "configuration-select-tools",
-                        ui::t("Select Spring Tools JAR"),
-                    )
-                    .style(ButtonStyle::Outlined)
-                    .tab_index(0_isize)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(SelectSpringLanguageServer), cx)
-                    }),
-                )
-            })
-            .when(failed || retry, |column| {
+            .children(self.state.setup_controls(&self.project, self.tree))
+            .when(retry, |column| {
                 column.child(
                     Button::new("configuration-retry", ui::t("Retry"))
                         .tab_index(0_isize)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(tree) = this.tree
-                                && matches!(this.state, State::Failed)
-                            {
-                                this.project.update(cx, |project, cx| {
-                                    project.restart_spring_tools(tree, cx)
-                                });
-                            }
                             this.reload(cx);
                         })),
                 )
@@ -2104,10 +2091,7 @@ pub fn ready(workspace: &Workspace, cx: &App) -> anyhow::Result<Option<Snapshot>
     }
     let (Some(index), Some(settings)) = (this.index.clone(), this.settings.clone()) else {
         anyhow::ensure!(
-            !matches!(
-                this.state,
-                State::Failed | State::Configure | State::Indexed(..)
-            ),
+            !matches!(this.state, State::Setup(_) | State::Indexed(..)),
             "{}",
             this.message()
         );

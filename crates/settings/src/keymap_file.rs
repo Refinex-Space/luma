@@ -11,7 +11,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::{any::TypeId, fmt::Write, rc::Rc, sync::Arc, sync::LazyLock};
-use util::ResultExt as _;
 use util::{
     asset_str,
     markdown::{MarkdownEscaped, MarkdownInlineCode, MarkdownString},
@@ -86,7 +85,8 @@ pub struct KeymapSection {
     /// the binding that occurs later in the file is preferred. For displaying keystrokes in the UI,
     /// the later binding for the same action is preferred.
     #[serde(default)]
-    bindings: Option<IndexMap<String, KeymapAction>>,
+    #[schemars(with = "Option<IndexMap<String, KeymapAction>>")]
+    bindings: Option<KeymapBindings>,
     #[serde(flatten)]
     unrecognized_fields: IndexMap<String, Value>,
     // This struct intentionally uses permissive types for its fields, rather than validating during
@@ -99,7 +99,42 @@ pub struct KeymapSection {
 
 impl KeymapSection {
     pub fn bindings(&self) -> impl DoubleEndedIterator<Item = (&String, &KeymapAction)> {
-        self.bindings.iter().flatten()
+        self.bindings.iter().flat_map(|bindings| &bindings.entries)
+    }
+}
+
+// The loader accepts duplicate JSON keys with last-entry precedence. A text edit
+// would instead replace the first occurrence, potentially changing another action.
+#[derive(Clone, Debug, Default)]
+struct KeymapBindings {
+    entries: IndexMap<String, KeymapAction>,
+    duplicate_keys: bool,
+}
+
+impl<'de> Deserialize<'de> for KeymapBindings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BindingsVisitor;
+        impl<'de> serde::de::Visitor<'de> for BindingsVisitor {
+            type Value = KeymapBindings;
+
+            fn expecting(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                output.write_str("a map of keystrokes to actions")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut bindings = KeymapBindings::default();
+                while let Some((keys, action)) = map.next_entry()? {
+                    if bindings.entries.insert(keys, action).is_some() {
+                        bindings.duplicate_keys = true;
+                    }
+                }
+                Ok(bindings)
+            }
+        }
+        deserializer.deserialize_map(BindingsVisitor)
     }
 }
 
@@ -340,7 +375,7 @@ impl KeymapFile {
             }
 
             if let Some(bindings) = bindings {
-                for (keystrokes, action) in bindings {
+                for (keystrokes, action) in &bindings.entries {
                     let result = Self::load_keybinding(
                         keystrokes,
                         action,
@@ -920,150 +955,204 @@ impl KeymapFile {
             _ => {}
         }
 
-        // Sanity check that keymap contents are valid, even though we only use it for Replace.
-        // We don't want to modify the file if it's invalid.
-        let keymap = Self::parse(&keymap_contents).context("Failed to parse keymap")?;
+        let keymap =
+            Self::parse(&keymap_contents).map_err(|_| anyhow::anyhow!("Failed to parse keymap"))?;
 
-        if let KeybindUpdateOperation::Remove {
-            target,
-            target_keybind_source,
-        } = &operation
-        {
-            if *target_keybind_source == KeybindSource::User {
-                let target_action_value = target
-                    .action_value()
-                    .context("Failed to generate target action JSON value")?;
-                let Some(binding_location) = find_binding(
-                    &keymap,
-                    target,
-                    &target_action_value,
-                    keyboard_mapper,
-                    deprecated_aliases,
-                    os,
-                ) else {
-                    anyhow::bail!("Failed to find keybinding to remove");
-                };
-                let is_only_binding = binding_location.is_only_entry_in_section(&keymap);
-                let key_path: &[&str] = if is_only_binding {
-                    &[]
-                } else {
-                    &[
-                        binding_location.kind.key_path(),
-                        binding_location.keystrokes_str,
-                    ]
-                };
-                let (replace_range, replace_value) = replace_top_level_array_value_in_json_text(
-                    &keymap_contents,
-                    key_path,
-                    None,
-                    None,
-                    binding_location.index,
-                    tab_size,
+        // Unbind entries suppress defaults. They are never editable bindings,
+        // even if their action, keys and context match an obsolete selection.
+        let matching_shortcuts =
+            |target: &KeybindUpdateTarget<'_>| -> Result<Vec<BindingLocation<'_>>> {
+                let context = target
+                    .context
+                    .filter(|text| !text.is_empty())
+                    .map(KeyBindingContextPredicate::parse)
+                    .transpose()
+                    .map_err(|_| anyhow::anyhow!("Invalid keybinding context"))?;
+                let mut found = Vec::new();
+                for (index, section) in keymap.sections().enumerate() {
+                    let Some(bindings) = &section.bindings else {
+                        continue;
+                    };
+                    let section_context = if section.context.is_empty() {
+                        None
+                    } else {
+                        let Ok(predicate) = KeyBindingContextPredicate::parse(&section.context)
+                        else {
+                            continue;
+                        };
+                        Some(predicate)
+                    };
+                    if context != section_context {
+                        continue;
+                    }
+                    for (keys, action) in &bindings.entries {
+                        let mut sequence = keys.split_whitespace();
+                        if !target.keystrokes.iter().all(|expected| {
+                            sequence
+                                .next()
+                                .and_then(|key| Keystroke::parse_with_os(key, os).ok())
+                                .is_some_and(|key| {
+                                    KeybindingKeystroke::new_with_mapper(
+                                        key,
+                                        section.use_key_equivalents,
+                                        keyboard_mapper,
+                                    ) == *expected
+                                })
+                        }) || sequence.next().is_some()
+                        {
+                            continue;
+                        }
+                        anyhow::ensure!(
+                            !bindings.duplicate_keys,
+                            "Duplicate keys in keymap section"
+                        );
+                        found.push(BindingLocation {
+                            index,
+                            section,
+                            keys,
+                            action: &action.0,
+                        });
+                    }
+                }
+                Ok(found)
+            };
+
+        let find_binding =
+            |target: &KeybindUpdateTarget<'_>| -> Result<Option<BindingLocation<'_>>> {
+                let value = target.action_value()?;
+                let mut matches = matching_shortcuts(target)?.into_iter().filter(|location| {
+                    action_value_matches_target(location.action, &value, deprecated_aliases)
+                });
+                let first = matches.next();
+                Ok(first.filter(|_| matches.next().is_none()))
+            };
+
+        let removal = match &operation {
+            KeybindUpdateOperation::RemoveUser { bindings, selected } => {
+                let target = bindings.get(*selected).context("No selected shortcut")?;
+                let entries = matching_shortcuts(target)?;
+                // The same chord may have a chain A, B, A. Removing the first A
+                // leaves a different effective action than removing the last A.
+                anyhow::ensure!(
+                    entries.len() == bindings.len(),
+                    "Shortcut assignments have changed"
                 );
-                keymap_contents.replace_range(replace_range, &replace_value);
-
-                return Ok(keymap_contents);
+                for (actual, expected) in entries.iter().zip(bindings) {
+                    anyhow::ensure!(
+                        expected.keystrokes == target.keystrokes
+                            && expected.context == target.context
+                            && action_value_matches_target(
+                                actual.action,
+                                &expected.action_value()?,
+                                deprecated_aliases
+                            ),
+                        "Shortcut assignments have changed"
+                    );
+                }
+                Some(
+                    entries
+                        .into_iter()
+                        .nth(*selected)
+                        .context("No selected shortcut")?,
+                )
             }
+            KeybindUpdateOperation::Remove {
+                target,
+                target_keybind_source: KeybindSource::User,
+            } => {
+                let value = target.action_value()?;
+                let entries = matching_shortcuts(target)?;
+                let mut matches = entries.iter().filter(|location| {
+                    action_value_matches_target(location.action, &value, deprecated_aliases)
+                });
+                let location = matches
+                    .next()
+                    .context("Could not find keybinding to remove")?;
+                // A caller without row identity may only remove indistinguishable copies.
+                anyhow::ensure!(
+                    matches.next().is_none()
+                        || entries.iter().all(|entry| {
+                            entry.keys == location.keys
+                                && entry.section.context == location.section.context
+                                && entry.section.use_key_equivalents
+                                    == location.section.use_key_equivalents
+                                && entry.is_only_entry()
+                                && entry.action == location.action
+                        }),
+                    "More than one binding matches the shortcut"
+                );
+                Some(*location)
+            }
+            _ => None,
+        };
+        if let Some(location) = removal {
+            let keys = ["bindings", location.keys];
+            let path: &[&str] = if location.is_only_entry() { &[] } else { &keys };
+            let (range, value) = replace_top_level_array_value_in_json_text(
+                &keymap_contents,
+                path,
+                None,
+                None,
+                location.index,
+                tab_size,
+            );
+            keymap_contents.replace_range(range, &value);
+            return Ok(keymap_contents);
         }
 
         if let KeybindUpdateOperation::Replace { source, target, .. } = operation {
-            let target_action_value = target
-                .action_value()
-                .context("Failed to generate target action JSON value")?;
-            let source_action_value = source
-                .action_value()
-                .context("Failed to generate source action JSON value")?;
-
-            if let Some(binding_location) = find_binding(
-                &keymap,
-                &target,
-                &target_action_value,
-                keyboard_mapper,
-                deprecated_aliases,
-                os,
-            ) {
-                if target.context == source.context {
-                    // if we are only changing the keybinding (common case)
-                    // not the context, etc. Then just update the binding in place
-
-                    let (replace_range, replace_value) = replace_top_level_array_value_in_json_text(
-                        &keymap_contents,
-                        &[
-                            binding_location.kind.key_path(),
-                            binding_location.keystrokes_str,
-                        ],
-                        Some(&source_action_value),
-                        Some(&source.keystrokes_unparsed(os)),
-                        binding_location.index,
-                        tab_size,
-                    );
-                    keymap_contents.replace_range(replace_range, &replace_value);
-
-                    return Ok(keymap_contents);
-                } else if binding_location.is_only_entry_in_section(&keymap) {
-                    // if we are replacing the only binding in the section,
-                    // just update the section in place, updating the context
-                    // and the binding
-
-                    let (replace_range, replace_value) = replace_top_level_array_value_in_json_text(
-                        &keymap_contents,
-                        &[
-                            binding_location.kind.key_path(),
-                            binding_location.keystrokes_str,
-                        ],
-                        Some(&source_action_value),
-                        Some(&source.keystrokes_unparsed(os)),
-                        binding_location.index,
-                        tab_size,
-                    );
-                    keymap_contents.replace_range(replace_range, &replace_value);
-
-                    let (replace_range, replace_value) = replace_top_level_array_value_in_json_text(
+            let location = find_binding(&target)?
+                .context("The original keybinding has changed. Reopen it before editing.")?;
+            let old_path = ["bindings", location.keys];
+            let same_context = target.context == source.context;
+            if same_context || location.is_only_entry() {
+                let keys = if source.keystrokes == target.keystrokes {
+                    location.keys.to_owned()
+                } else {
+                    source.keystrokes_unparsed(os)
+                };
+                anyhow::ensure!(
+                    keys == location.keys
+                        || !location.section.bindings().any(|(key, _)| key == &keys),
+                    "Shortcut already exists in this keymap section"
+                );
+                let (range, value) = replace_top_level_array_value_in_json_text(
+                    &keymap_contents,
+                    &old_path,
+                    Some(&source.action_value()?),
+                    Some(&keys),
+                    location.index,
+                    tab_size,
+                );
+                keymap_contents.replace_range(range, &value);
+                if !same_context {
+                    let (range, value) = replace_top_level_array_value_in_json_text(
                         &keymap_contents,
                         &["context"],
                         source.context.map(Into::into).as_ref(),
                         None,
-                        binding_location.index,
+                        location.index,
                         tab_size,
                     );
-                    keymap_contents.replace_range(replace_range, &replace_value);
-                    return Ok(keymap_contents);
-                } else {
-                    // if we are replacing one of multiple bindings in a section
-                    // with a context change, remove the existing binding from the
-                    // section, then treat this operation as an add operation of the
-                    // new binding with the updated context.
-
-                    let (replace_range, replace_value) = replace_top_level_array_value_in_json_text(
-                        &keymap_contents,
-                        &[
-                            binding_location.kind.key_path(),
-                            binding_location.keystrokes_str,
-                        ],
-                        None,
-                        None,
-                        binding_location.index,
-                        tab_size,
-                    );
-                    keymap_contents.replace_range(replace_range, &replace_value);
-                    operation = KeybindUpdateOperation::Add {
-                        source,
-                        from: Some(target),
-                    };
+                    keymap_contents.replace_range(range, &value);
                 }
-            } else {
-                log::warn!(
-                    "Failed to find keybinding to update `{:?} -> {}` creating new binding for `{:?} -> {}` instead",
-                    target.keystrokes,
-                    target_action_value,
-                    source.keystrokes,
-                    source_action_value,
-                );
-                operation = KeybindUpdateOperation::Add {
-                    source,
-                    from: Some(target),
-                };
+                return Ok(keymap_contents);
             }
+
+            // The other bindings must retain their original context.
+            let (range, value) = replace_top_level_array_value_in_json_text(
+                &keymap_contents,
+                &old_path,
+                None,
+                None,
+                location.index,
+                tab_size,
+            );
+            keymap_contents.replace_range(range, &value);
+            operation = KeybindUpdateOperation::Add {
+                source,
+                from: Some(target),
+            };
         }
 
         if let KeybindUpdateOperation::Add {
@@ -1075,12 +1164,12 @@ impl KeymapFile {
             if let Some(context) = keybinding.context {
                 value.insert("context".to_string(), context.into());
             }
-            let use_key_equivalents = from.and_then(|from| {
-                let action_value = from.action_value().context("Failed to serialize action value. `use_key_equivalents` on new keybinding may be incorrect.").log_err()?;
-                let binding_location =
-                    find_binding(&keymap, &from, &action_value, keyboard_mapper, deprecated_aliases, os)?;
-                Some(keymap.0[binding_location.index].use_key_equivalents)
-            }).unwrap_or(false);
+            let use_key_equivalents = from
+                .as_ref()
+                .map(find_binding)
+                .transpose()?
+                .flatten()
+                .is_some_and(|location| location.section.use_key_equivalents);
             if use_key_equivalents {
                 value.insert("use_key_equivalents".to_string(), true.into());
             }
@@ -1123,105 +1212,6 @@ impl KeymapFile {
 
         return Ok(keymap_contents);
 
-        fn find_binding<'a, 'b>(
-            keymap: &'b KeymapFile,
-            target: &KeybindUpdateTarget<'a>,
-            target_action_value: &Value,
-            keyboard_mapper: &dyn gpui::PlatformKeyboardMapper,
-            deprecated_aliases: &HashMap<&'static str, &'static str>,
-            os: gpui::OperatingSystem,
-        ) -> Option<BindingLocation<'b>> {
-            let target_context_parsed =
-                KeyBindingContextPredicate::parse(target.context.unwrap_or("")).ok();
-            for (index, section) in keymap.sections().enumerate() {
-                let section_context_parsed =
-                    KeyBindingContextPredicate::parse(&section.context).ok();
-                if section_context_parsed != target_context_parsed {
-                    continue;
-                }
-
-                if let Some(binding_location) = find_binding_in_entries(
-                    section.bindings.as_ref(),
-                    BindingKind::Binding,
-                    index,
-                    target,
-                    target_action_value,
-                    keyboard_mapper,
-                    deprecated_aliases,
-                    os,
-                    |action| &action.0,
-                ) {
-                    return Some(binding_location);
-                }
-
-                if let Some(binding_location) = find_binding_in_entries(
-                    section.unbind.as_ref(),
-                    BindingKind::Unbind,
-                    index,
-                    target,
-                    target_action_value,
-                    keyboard_mapper,
-                    deprecated_aliases,
-                    os,
-                    |action| &action.0,
-                ) {
-                    return Some(binding_location);
-                }
-            }
-            None
-        }
-
-        fn find_binding_in_entries<'a, 'b, T>(
-            entries: Option<&'b IndexMap<String, T>>,
-            kind: BindingKind,
-            index: usize,
-            target: &KeybindUpdateTarget<'a>,
-            target_action_value: &Value,
-            keyboard_mapper: &dyn gpui::PlatformKeyboardMapper,
-            deprecated_aliases: &HashMap<&'static str, &'static str>,
-            os: gpui::OperatingSystem,
-            action_value: impl Fn(&T) -> &Value,
-        ) -> Option<BindingLocation<'b>> {
-            let entries = entries?;
-            for (keystrokes_str, action) in entries {
-                let Ok(keystrokes) = keystrokes_str
-                    .split_whitespace()
-                    .map(|source| {
-                        let keystroke = Keystroke::parse_with_os(source, os)?;
-                        Ok(KeybindingKeystroke::new_with_mapper(
-                            keystroke,
-                            false,
-                            keyboard_mapper,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>, InvalidKeystrokeError>>()
-                else {
-                    continue;
-                };
-                if keystrokes.len() != target.keystrokes.len()
-                    || !keystrokes
-                        .iter()
-                        .zip(target.keystrokes)
-                        .all(|(a, b)| a.inner().should_match(b))
-                {
-                    continue;
-                }
-                if !action_value_matches_target(
-                    action_value(action),
-                    target_action_value,
-                    deprecated_aliases,
-                ) {
-                    continue;
-                }
-                return Some(BindingLocation {
-                    index,
-                    kind,
-                    keystrokes_str,
-                });
-            }
-            None
-        }
-
         /// Compares a keymap file entry's action value against the target action
         /// value. The target is built from a loaded binding's canonical action
         /// name, while the file entry may still use a deprecated alias.
@@ -1256,33 +1246,19 @@ impl KeymapFile {
             }
         }
 
-        #[derive(Copy, Clone)]
-        enum BindingKind {
-            Binding,
-            Unbind,
-        }
-
-        impl BindingKind {
-            fn key_path(self) -> &'static str {
-                match self {
-                    Self::Binding => "bindings",
-                    Self::Unbind => "unbind",
-                }
-            }
-        }
-
+        #[derive(Clone, Copy)]
         struct BindingLocation<'a> {
             index: usize,
-            kind: BindingKind,
-            keystrokes_str: &'a str,
+            section: &'a KeymapSection,
+            keys: &'a str,
+            action: &'a Value,
         }
 
         impl BindingLocation<'_> {
-            fn is_only_entry_in_section(&self, keymap: &KeymapFile) -> bool {
-                let section = &keymap.0[self.index];
-                let binding_count = section.bindings.as_ref().map_or(0, IndexMap::len);
-                let unbind_count = section.unbind.as_ref().map_or(0, IndexMap::len);
-                binding_count + unbind_count == 1
+            fn is_only_entry(&self) -> bool {
+                self.section.bindings().count() == 1
+                    && self.section.unbind.as_ref().is_none_or(IndexMap::is_empty)
+                    && self.section.unrecognized_fields.is_empty()
             }
         }
     }
@@ -1301,52 +1277,15 @@ pub enum KeybindUpdateOperation<'a> {
         source: KeybindUpdateTarget<'a>,
         from: Option<KeybindUpdateTarget<'a>>,
     },
+    /// The full group in file order, before the editor sorts and filters rows.
+    RemoveUser {
+        bindings: Vec<KeybindUpdateTarget<'a>>,
+        selected: usize,
+    },
     Remove {
         target: KeybindUpdateTarget<'a>,
         target_keybind_source: KeybindSource,
     },
-}
-
-impl KeybindUpdateOperation<'_> {
-    pub fn generate_telemetry(
-        &self,
-        os: gpui::OperatingSystem,
-    ) -> (
-        // The keybind that is created
-        String,
-        // The keybinding that was removed
-        String,
-        // The source of the keybinding
-        String,
-    ) {
-        let (new_binding, removed_binding, source) = match &self {
-            KeybindUpdateOperation::Replace {
-                source,
-                target,
-                target_keybind_source,
-            } => (Some(source), Some(target), Some(*target_keybind_source)),
-            KeybindUpdateOperation::Add { source, .. } => (Some(source), None, None),
-            KeybindUpdateOperation::Remove {
-                target,
-                target_keybind_source,
-            } => (None, Some(target), Some(*target_keybind_source)),
-        };
-
-        let new_binding = new_binding
-            .map(|binding| binding.telemetry_string(os))
-            .unwrap_or("null".to_owned());
-        let removed_binding = removed_binding
-            .map(|binding| binding.telemetry_string(os))
-            .unwrap_or("null".to_owned());
-
-        let source = source
-            .as_ref()
-            .map(KeybindSource::name)
-            .map(ToOwned::to_owned)
-            .unwrap_or("null".to_owned());
-
-        (new_binding, removed_binding, source)
-    }
 }
 
 impl<'a> KeybindUpdateOperation<'a> {
@@ -1392,30 +1331,20 @@ impl<'a> KeybindUpdateTarget<'a> {
         keystrokes.pop();
         keystrokes
     }
-
-    fn telemetry_string(&self, os: gpui::OperatingSystem) -> String {
-        format!(
-            "action_name: {}, context: {}, action_arguments: {}, keystrokes: {}",
-            self.action_name,
-            self.context.unwrap_or("global"),
-            self.action_arguments.unwrap_or("none"),
-            self.keystrokes_unparsed(os)
-        )
-    }
 }
 
+/// GPUI uses lower metadata indices for higher-priority bindings when applying
+/// a suppression. The keymap editor uses the same order to show conflicts.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum KeybindSource {
     User,
     Vim,
-    Base,
     #[default]
     Default,
     Unknown,
 }
 
 impl KeybindSource {
-    const BASE: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::Base as u32);
     const DEFAULT: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::Default as u32);
     const VIM: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::Vim as u32);
     const USER: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::User as u32);
@@ -1424,7 +1353,6 @@ impl KeybindSource {
         match self {
             KeybindSource::User => "User",
             KeybindSource::Default => "Default",
-            KeybindSource::Base => "Base",
             KeybindSource::Vim => "Vim",
             KeybindSource::Unknown => "Unknown",
         }
@@ -1434,7 +1362,6 @@ impl KeybindSource {
         match self {
             KeybindSource::User => Self::USER,
             KeybindSource::Default => Self::DEFAULT,
-            KeybindSource::Base => Self::BASE,
             KeybindSource::Vim => Self::VIM,
             KeybindSource::Unknown => KeyBindingMetaIndex(*self as u32),
         }
@@ -1443,7 +1370,6 @@ impl KeybindSource {
     pub fn from_meta(index: KeyBindingMetaIndex) -> Self {
         match index {
             Self::USER => KeybindSource::User,
-            Self::BASE => KeybindSource::Base,
             Self::DEFAULT => KeybindSource::Default,
             Self::VIM => KeybindSource::Vim,
             _ => KeybindSource::Unknown,
@@ -1584,11 +1510,86 @@ mod tests {
     use unindent::Unindent;
 
     use crate::{
-        KeybindSource, KeymapFile,
+        KeybindSource, KeymapFile, KeymapFileLoadResult,
         keymap_file::{KeybindUpdateOperation, KeybindUpdateTarget},
     };
 
     gpui::actions!(test_keymap_file, [StringAction, InputAction]);
+
+    #[test]
+    fn keymap_sources_keep_user_and_modal_precedence() {
+        for (source, name) in [
+            (KeybindSource::User, "User"),
+            (KeybindSource::Vim, "Vim"),
+            (KeybindSource::Default, "Default"),
+            (KeybindSource::Unknown, "Unknown"),
+        ] {
+            assert_eq!(source.name(), name);
+            assert_eq!(KeybindSource::from_meta(source.meta()), source);
+        }
+        assert!(KeybindSource::User.meta().0 < KeybindSource::Vim.meta().0);
+        assert!(KeybindSource::Vim.meta().0 < KeybindSource::Default.meta().0);
+        assert_eq!(
+            KeybindSource::from_meta(gpui::KeyBindingMetaIndex(u32::MAX)),
+            KeybindSource::Unknown
+        );
+    }
+
+    #[gpui::test]
+    fn keymap_retired_action_keeps_personal_bindings_and_suppressions(cx: &mut App) {
+        let KeymapFileLoadResult::SomeFailedToLoad {
+            mut key_bindings,
+            error_message,
+        } = KeymapFile::load(
+            r#"[{
+                "unbind": { "ctrl-a": "test_keymap_file::StringAction" },
+                "bindings": {
+                    "ctrl-b": "test_keymap_file::InputAction",
+                    "ctrl-d": "zed::ToggleBaseKeymapSelector",
+                    "ctrl-c": null
+                }
+            }]"#,
+            cx,
+        )
+        else {
+            panic!("the retired action should be the only invalid entry");
+        };
+        assert!(error_message.0.contains("zed::ToggleBaseKeymapSelector"));
+        assert_eq!(key_bindings.len(), 3);
+        for binding in &mut key_bindings {
+            binding.set_meta(KeybindSource::User.meta());
+        }
+
+        let defaults = ["ctrl-a", "ctrl-b", "ctrl-c", "ctrl-d"]
+            .into_iter()
+            .map(|key| {
+                gpui::KeyBinding::new(key, StringAction, None)
+                    .with_meta(KeybindSource::Default.meta())
+            })
+            .collect();
+        let mut keymap = gpui::Keymap::new(defaults);
+        keymap.add_bindings(key_bindings);
+        for (key, expected) in [
+            ("ctrl-a", None),
+            ("ctrl-b", Some((InputAction.name(), KeybindSource::User))),
+            ("ctrl-c", None),
+            (
+                "ctrl-d",
+                Some((StringAction.name(), KeybindSource::Default)),
+            ),
+        ] {
+            let (matches, pending) = keymap.bindings_for_input(&parse_keystrokes(key), &[]);
+            assert!(!pending, "{key}");
+            assert_eq!(
+                matches.first().map(|binding| (
+                    binding.action().name(),
+                    binding.meta().map(KeybindSource::from_meta)
+                )),
+                expected.map(|(name, source)| (name, Some(source))),
+                "{key}"
+            );
+        }
+    }
 
     #[test]
     fn can_deserialize_keymap_with_trailing_comma() {
@@ -2014,7 +2015,7 @@ mod tests {
                     context: None,
                     action_arguments: Some(r#"{"foo": "bar"}"#),
                 },
-                target_keybind_source: KeybindSource::Base,
+                target_keybind_source: KeybindSource::Default,
             },
             r#"[
                 {
@@ -2065,7 +2066,7 @@ mod tests {
                     context: None,
                     action_arguments: None,
                 },
-                target_keybind_source: KeybindSource::Base,
+                target_keybind_source: KeybindSource::Vim,
             },
             r#"[
                 {
@@ -2244,15 +2245,21 @@ mod tests {
             .unindent(),
         );
 
-        check_keymap_update(
-            r#"[
+        let current = r#"[
                 {
                     "bindings": {
                         "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
-            .unindent(),
+        .unindent();
+        let source = KeybindUpdateTarget {
+            keystrokes: &parse_keystrokes("ctrl-b"),
+            action_name: "zed::SomeOtherAction",
+            context: None,
+            action_arguments: None,
+        };
+        let stale = KeymapFile::update_keybinding(
             KeybindUpdateOperation::Replace {
                 target: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-a"),
@@ -2260,14 +2267,20 @@ mod tests {
                     context: None,
                     action_arguments: None,
                 },
-                source: KeybindUpdateTarget {
-                    keystrokes: &parse_keystrokes("ctrl-b"),
-                    action_name: "zed::SomeOtherAction",
-                    context: None,
-                    action_arguments: None,
-                },
+                source: source.clone(),
                 target_keybind_source: KeybindSource::User,
             },
+            current.clone(),
+            4,
+            &DummyKeyboardMapper,
+            &HashMap::default(),
+            gpui::OperatingSystem::Mac,
+        )
+        .expect_err("a replaced action must not be silently re-created");
+        assert!(!format!("{stale:#}").contains("SomeNonexistentAction"));
+        check_keymap_update(
+            current,
+            KeybindUpdateOperation::add(source),
             r#"[
                 {
                     "bindings": {
@@ -2632,6 +2645,126 @@ mod tests {
             ]"#
             .unindent(),
         );
+    }
+
+    #[test]
+    fn keymap_replace_requires_one_live_binding() {
+        let keys = parse_keystrokes("ctrl-k");
+        let replacement = parse_keystrokes("ctrl-j");
+        let target = KeybindUpdateTarget {
+            context: None,
+            keystrokes: &keys,
+            action_name: "test::Run",
+            action_arguments: Some(r#"{"task":"synthetic-argument"}"#),
+        };
+        let operation = KeybindUpdateOperation::Replace {
+            target: target.clone(),
+            source: KeybindUpdateTarget {
+                keystrokes: &replacement,
+                ..target
+            },
+            target_keybind_source: KeybindSource::User,
+        };
+        let aliases = HashMap::from_iter([("test::OldRun", "test::Run")]);
+        let update = |contents: &str| {
+            KeymapFile::update_keybinding(
+                operation.clone(),
+                contents.into(),
+                4,
+                &DummyKeyboardMapper,
+                &aliases,
+                gpui::OperatingSystem::Mac,
+            )
+        };
+        let entry = r#"["test::Run",{"task":"synthetic-argument"}]"#;
+        let section = format!(r#"{{"bindings":{{"ctrl-k":{entry}}}}}"#);
+        let valid = format!("[// keep this comment\n{section},]");
+        let updated = update(&valid).expect("one existing binding");
+        assert!(updated.contains("// keep this comment"));
+        assert!(updated.contains("synthetic-argument"));
+        assert!(updated.contains("ctrl-j"));
+        assert!(!updated.contains("ctrl-k"));
+
+        let alias = section.replace("test::Run", "test::OldRun");
+        for (case, text) in [
+            ("deleted", "[]".to_owned()),
+            (
+                "changed argument",
+                valid.replace("synthetic-argument", "other"),
+            ),
+            ("disabled", valid.replace("bindings", "unbind")),
+            ("changed action", valid.replace("test::Run", "test::Build")),
+            ("other key", valid.replace("ctrl-k", "ctrl-u")),
+            (
+                "different section",
+                format!(r#"[{{"context":"Editor","bindings":{{"ctrl-k":{entry}}}}}]"#),
+            ),
+            (
+                "malformed context",
+                format!(r#"[{{"context":"Editor &&","bindings":{{"ctrl-k":{entry}}}}}]"#),
+            ),
+            ("ambiguous", format!("[{section},{alias}]")),
+            (
+                "duplicate in one section",
+                format!(r#"[{{"bindings":{{"ctrl-k":{entry},"ctrl-k":{entry}}}}}]"#),
+            ),
+            (
+                "equivalent keys",
+                format!(r#"[{{"bindings":{{"ctrl-k":{entry}," ctrl-k ":{entry}}}}}]"#),
+            ),
+            (
+                "destination collision",
+                format!(r#"[{{"bindings":{{"ctrl-k":{entry},"ctrl-j":"test::Build"}}}}]"#),
+            ),
+        ] {
+            let error = update(&text).expect_err(case);
+            assert!(
+                !format!("{error:#}").contains("synthetic-argument"),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn keymap_user_edits_never_modify_a_suppression_entry() {
+        let contents = r#"[
+            { "unbind": { "ctrl-k": "test::Run" } },
+            { "bindings": { "ctrl-k": "test::Run", "ctrl-u": "test::Build" } }
+        ]"#;
+        let keys = parse_keystrokes("ctrl-k");
+        let replacement = parse_keystrokes("ctrl-j");
+        let target = KeybindUpdateTarget {
+            context: None,
+            keystrokes: &keys,
+            action_name: "test::Run",
+            action_arguments: None,
+        };
+        let remove = KeybindUpdateOperation::Remove {
+            target: target.clone(),
+            target_keybind_source: KeybindSource::User,
+        };
+        let replace = KeybindUpdateOperation::Replace {
+            target: target.clone(),
+            source: KeybindUpdateTarget {
+                keystrokes: &replacement,
+                ..target
+            },
+            target_keybind_source: KeybindSource::User,
+        };
+        for operation in [remove, replace] {
+            let updated = KeymapFile::update_keybinding(
+                operation,
+                contents.into(),
+                4,
+                &DummyKeyboardMapper,
+                &HashMap::default(),
+                gpui::OperatingSystem::Mac,
+            )
+            .expect("unique editable binding");
+            assert!(updated.contains(r#""unbind": { "ctrl-k": "test::Run" }"#));
+            assert_eq!(updated.matches("ctrl-k").count(), 1);
+            assert!(updated.contains("test::Build"));
+        }
     }
 
     #[test]

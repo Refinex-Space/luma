@@ -62,8 +62,9 @@ pub struct Endpoint {
     pub controller_location: Location,
     pub declaration: Location,
     pub contract: Option<Location>,
+    contract_declaration: Option<Location>,
     pub type_mapping: Option<Location>,
-    paths: Arc<[String]>,
+    pub(super) paths: Arc<[String]>,
 }
 
 pub struct EndpointIndex {
@@ -96,6 +97,7 @@ fn locations(rows: &[Endpoint]) -> BTreeMap<PathBuf, Vec<SourceRange>> {
         .into_iter()
         .chain(&row.type_mapping)
         .chain(&row.contract)
+        .chain(&row.contract_declaration)
         .chain(
             row.parameters
                 .iter()
@@ -124,6 +126,21 @@ fn locations(rows: &[Endpoint]) -> BTreeMap<PathBuf, Vec<SourceRange>> {
         }
     }
     files
+}
+
+pub(crate) fn route_template(value: &str) -> bool {
+    if value.len() > 512 || !value.starts_with('/') || value.contains("//") {
+        return false;
+    }
+    value.split('/').all(|segment| {
+        if let Some(variable) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            return crate::java_project::identifier(variable.strip_prefix('*').unwrap_or(variable));
+        }
+        !matches!(segment, "." | "..")
+            && segment
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '*'))
+    })
 }
 
 fn method_matches(endpoint: &Endpoint, method: &str) -> bool {
@@ -388,6 +405,7 @@ impl EndpointIndex {
                     mapping: location.clone(),
                     declaration: location.clone(),
                     contract: None,
+                    contract_declaration: None,
                     type_mapping: None,
                     location,
                     test: false,
@@ -524,6 +542,7 @@ fn indexed_mappings(index: &BeanIndex, replies: &super::Replies) -> (Vec<Endpoin
                     location: mapping.clone(),
                     declaration: mapping.clone(),
                     contract: None,
+                    contract_declaration: None,
                     type_mapping: None,
                     mapping,
                     controller_location: bean.location.clone(),

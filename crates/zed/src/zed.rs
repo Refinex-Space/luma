@@ -5,6 +5,7 @@ pub(crate) mod mac_only_instance;
 mod migrate;
 #[cfg(target_os = "macos")]
 pub(crate) mod move_to_applications;
+mod multibuffer_hint;
 mod open_listener;
 mod open_url_modal;
 mod quick_action_bar;
@@ -41,8 +42,8 @@ use gpui::{
     Action, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, DismissEvent,
     Element, Entity, FocusHandle, Focusable, Image, ImageFormat, KeyBinding, ParentElement,
     PathPromptOptions, PromptLevel, ReadGlobal, SharedString, Size, Task, TaskExt, TitlebarOptions,
-    UpdateGlobal, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    actions, image_cache, img, point, px, retain_all,
+    UpdateGlobal, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, actions,
+    image_cache, img, point, px, retain_all,
 };
 use image_viewer::ImageInfo;
 use language::Capability;
@@ -52,7 +53,7 @@ use language_tools::lsp_log_view::LspLogToolbarItemView;
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use migrate::{MigrationBanner, MigrationEvent, MigrationNotification, MigrationType};
 use migrator::migrate_keymap;
-use onboarding::multibuffer_hint::MultibufferHint;
+use multibuffer_hint::MultibufferHint;
 pub use open_listener::*;
 use outline_panel::OutlinePanel;
 use paths::{
@@ -70,9 +71,9 @@ use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use rope::Rope;
 use search::project_search::ProjectSearchBar;
 use settings::{
-    BaseKeymap, DEFAULT_KEYMAP_PATH, DefaultOpenBehavior, InvalidSettingsError, KeybindSource,
-    KeymapFile, KeymapFileLoadResult, MigrationStatus, SPECIFIC_OVERRIDES_KEYMAP_PATH, Settings,
-    SettingsFile, SettingsStore, VIM_KEYMAP_PATH, initial_local_debug_tasks_content,
+    DEFAULT_KEYMAP_PATH, DefaultOpenBehavior, InvalidSettingsError, KeybindSource, KeymapFile,
+    KeymapFileLoadResult, MigrationStatus, SPECIFIC_OVERRIDES_KEYMAP_PATH, Settings, SettingsFile,
+    SettingsStore, VIM_KEYMAP_PATH, initial_local_debug_tasks_content,
     initial_project_settings_content, initial_tasks_content, update_settings_file,
 };
 use sidebar::Sidebar;
@@ -429,6 +430,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
     })
     .detach();
 
+    multibuffer_hint::init(cx);
     init_cursor_hide_mode(cx);
     init_app_appearance(cx);
     init_reduce_motion(cx);
@@ -816,7 +818,13 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             initialize_agent_panel(workspace_handle.clone(), cx.clone()).map(|r| r.log_err()),
         );
 
-        workspace_handle.update(cx, |workspace, cx| {
+        workspace_handle.update_in(cx, |workspace, window, cx| {
+            terminal_panel::add_run_panel(
+                workspace,
+                debugger_ui::ChooseRunConfiguration,
+                window,
+                cx,
+            );
             workspace.finish_dock_restoration(cx);
         })?;
 
@@ -1803,18 +1811,7 @@ fn quit(_: &Quit, cx: &mut App) {
 
     let should_confirm = WorkspaceSettings::get_global(cx).confirm_quit;
     cx.spawn(async move |cx| {
-        let mut workspace_windows: Vec<WindowHandle<MultiWorkspace>> = cx.update(|cx| {
-            cx.windows()
-                .into_iter()
-                .filter_map(|window| window.downcast::<MultiWorkspace>())
-                .collect::<Vec<_>>()
-        });
-
-        // If multiple windows have unsaved changes, and need a save prompt,
-        // prompt in the active window before switching to a different window.
-        cx.update(|cx| {
-            workspace_windows.sort_by_key(|window| window.is_active(cx) == Some(false));
-        });
+        let workspace_windows = cx.update(workspace::workspace_windows_for_quit);
 
         if should_confirm && let Some(multi_workspace) = workspace_windows.first() {
             let answer = multi_workspace
@@ -2182,38 +2179,28 @@ pub fn handle_keymap_file_changes(
     user_keymap_watcher: gpui::Task<()>,
     cx: &mut App,
 ) {
-    let (base_keymap_tx, mut base_keymap_rx) = mpsc::unbounded();
-    let (keyboard_layout_tx, mut keyboard_layout_rx) = mpsc::unbounded();
-    let mut old_base_keymap = *BaseKeymap::get_global(cx);
+    let (reload_tx, mut reload_rx) = mpsc::unbounded();
+    let settings_tx = reload_tx.clone();
     let mut old_vim_enabled = VimModeSetting::get_global(cx).0;
     let mut old_helix_enabled = vim_mode_setting::HelixModeSetting::get_global(cx).0;
     let mut old_disable_ai = DisableAiSettings::get_global(cx).disable_ai;
     let mut old_collaboration = client::CollaborationSettings::get_global(cx).enabled;
 
     cx.observe_global::<SettingsStore>(move |cx| {
-        let new_base_keymap = *BaseKeymap::get_global(cx);
-        let new_vim_enabled = VimModeSetting::get_global(cx).0;
-        let new_helix_enabled = vim_mode_setting::HelixModeSetting::get_global(cx).0;
-        let new_disable_ai = DisableAiSettings::get_global(cx).disable_ai;
-
+        let vim_enabled = VimModeSetting::get_global(cx).0;
+        let helix_enabled = vim_mode_setting::HelixModeSetting::get_global(cx).0;
+        let disable_ai = DisableAiSettings::get_global(cx).disable_ai;
         let collaboration = client::CollaborationSettings::get_global(cx).enabled;
-        if new_disable_ai != old_disable_ai || collaboration != old_collaboration {
-            reload_menus(cx);
-        }
-
-        if new_base_keymap != old_base_keymap
-            || new_vim_enabled != old_vim_enabled
-            || new_helix_enabled != old_helix_enabled
-            || new_disable_ai != old_disable_ai
+        if vim_enabled != old_vim_enabled
+            || helix_enabled != old_helix_enabled
+            || disable_ai != old_disable_ai
             || collaboration != old_collaboration
         {
-            old_base_keymap = new_base_keymap;
-            old_vim_enabled = new_vim_enabled;
-            old_helix_enabled = new_helix_enabled;
-            old_disable_ai = new_disable_ai;
+            old_vim_enabled = vim_enabled;
+            old_helix_enabled = helix_enabled;
+            old_disable_ai = disable_ai;
             old_collaboration = collaboration;
-
-            base_keymap_tx.unbounded_send(()).unwrap();
+            settings_tx.unbounded_send(()).log_err();
         }
     })
     .detach();
@@ -2225,7 +2212,7 @@ pub fn handle_keymap_file_changes(
             let next_layout_id = cx.keyboard_layout().id();
             if next_layout_id != current_layout_id {
                 current_layout_id = next_layout_id.to_string();
-                keyboard_layout_tx.unbounded_send(()).ok();
+                reload_tx.unbounded_send(()).log_err();
             }
         })
         .detach();
@@ -2238,13 +2225,14 @@ pub fn handle_keymap_file_changes(
             let next_mapping = cx.keyboard_mapper().get_key_equivalents();
             if current_mapping.as_ref() != next_mapping {
                 current_mapping = next_mapping.cloned();
-                keyboard_layout_tx.unbounded_send(()).ok();
+                reload_tx.unbounded_send(()).log_err();
             }
         })
         .detach();
     }
 
     load_default_keymap(cx);
+    let mut initial_version = Some(cx.key_bindings().borrow().version());
 
     struct KeymapParseErrorNotification;
     let notification_id = NotificationId::unique::<KeymapParseErrorNotification>();
@@ -2253,14 +2241,14 @@ pub fn handle_keymap_file_changes(
         let _user_keymap_watcher = user_keymap_watcher;
         let mut user_keymap_content = String::new();
         let mut last_valid_bindings = Vec::new();
-        let mut collaboration_enabled = old_collaboration;
         let mut migrating_in_memory = false;
         loop {
+            let mut received_file = false;
             select_biased! {
-                _ = base_keymap_rx.next() => {},
-                _ = keyboard_layout_rx.next() => {},
+                _ = reload_rx.next() => {},
                 content = user_keymap_file_rx.next() => {
                     if let Some(content) = content {
+                        received_file = true;
                         if let Ok(Some(migrated_content)) = migrate_keymap(&content) {
                             user_keymap_content = migrated_content;
                             migrating_in_memory = true;
@@ -2268,9 +2256,12 @@ pub fn handle_keymap_file_changes(
                             user_keymap_content = content;
                             migrating_in_memory = false;
                         }
+                    } else {
+                        break;
                     }
                 }
             };
+            let defaults = initial_version.take().filter(|_| received_file);
             cx.update(|cx| {
                 if let Some(notifier) = MigrationNotification::try_global(cx) {
                     notifier.update(cx, |_, cx| {
@@ -2280,14 +2271,20 @@ pub fn handle_keymap_file_changes(
                         });
                     });
                 }
-                let enabled = client::CollaborationSettings::get_global(cx).enabled;
-                let collaboration_changed = enabled != collaboration_enabled;
-                collaboration_enabled = enabled;
                 let load_result = KeymapFile::load(&user_keymap_content, cx);
                 match load_result {
                     KeymapFileLoadResult::Success { key_bindings } => {
-                        last_valid_bindings = key_bindings.clone();
-                        reload_keymaps(cx, key_bindings);
+                        // Missing user files also deliver one empty update. Retain the
+                        // already installed defaults only on that first delivery, never
+                        // when clearing overrides or changing modes or layouts.
+                        if key_bindings.is_empty()
+                            && defaults == Some(cx.key_bindings().borrow().version())
+                        {
+                            publish_keymap_change(cx);
+                        } else {
+                            last_valid_bindings = key_bindings.clone();
+                            reload_keymaps(cx, key_bindings);
+                        }
                         dismiss_app_notification(&notification_id, cx);
                     }
                     KeymapFileLoadResult::SomeFailedToLoad {
@@ -2297,14 +2294,14 @@ pub fn handle_keymap_file_changes(
                         if !key_bindings.is_empty() {
                             last_valid_bindings = key_bindings.clone();
                             reload_keymaps(cx, key_bindings);
-                        } else if collaboration_changed {
+                        } else if !received_file {
                             reload_keymaps(cx, last_valid_bindings.clone());
                         }
                         show_keymap_file_load_error(notification_id.clone(), error_message, cx);
                     }
                     KeymapFileLoadResult::JsonParseFailure { error } => {
-                        // A malformed edit must not keep disabled collaboration shortcuts active.
-                        if collaboration_changed {
+                        // Invalid JSON must not freeze editing modes or leave disabled features bound.
+                        if !received_file {
                             reload_keymaps(cx, last_valid_bindings.clone());
                         }
                         show_keymap_file_json_error(notification_id.clone(), &error, cx)
@@ -2400,6 +2397,10 @@ fn reload_keymaps(cx: &mut App, mut user_key_bindings: Vec<KeyBinding>) {
     }
     cx.bind_keys(filter_disabled_bindings(user_key_bindings, cx));
     reload_menus(cx);
+    publish_keymap_change(cx);
+}
+
+fn publish_keymap_change(cx: &mut App) {
     // On Windows, this is set in the `update_jump_list` method of the `HistoryManager`.
     #[cfg(not(target_os = "windows"))]
     cx.set_dock_menu(vec![gpui::MenuItem::action(
@@ -2411,39 +2412,16 @@ fn reload_keymaps(cx: &mut App, mut user_key_bindings: Vec<KeyBinding>) {
 }
 
 pub fn load_default_keymap(cx: &mut App) {
-    let base_keymap = *BaseKeymap::get_global(cx);
-    if base_keymap == BaseKeymap::None {
-        return;
-    }
-
-    cx.bind_keys(filter_disabled_bindings(
-        KeymapFile::load_asset(DEFAULT_KEYMAP_PATH, Some(KeybindSource::Default), cx).unwrap(),
-        cx,
-    ));
-
-    if let Some(asset_path) = base_keymap.asset_path() {
-        cx.bind_keys(filter_disabled_bindings(
-            KeymapFile::load_asset(asset_path, Some(KeybindSource::Base), cx).unwrap(),
-            cx,
-        ));
-    }
-
+    let bind = |path, source, cx: &mut App| {
+        if let Some(bindings) = KeymapFile::load_asset(path, Some(source), cx).log_err() {
+            cx.bind_keys(filter_disabled_bindings(bindings, cx));
+        }
+    };
+    bind(DEFAULT_KEYMAP_PATH, KeybindSource::Default, cx);
     if VimModeSetting::get_global(cx).0 || vim_mode_setting::HelixModeSetting::get_global(cx).0 {
-        cx.bind_keys(filter_disabled_bindings(
-            KeymapFile::load_asset(VIM_KEYMAP_PATH, Some(KeybindSource::Vim), cx).unwrap(),
-            cx,
-        ));
+        bind(VIM_KEYMAP_PATH, KeybindSource::Vim, cx);
     }
-
-    cx.bind_keys(filter_disabled_bindings(
-        KeymapFile::load_asset(
-            SPECIFIC_OVERRIDES_KEYMAP_PATH,
-            Some(KeybindSource::Default),
-            cx,
-        )
-        .unwrap(),
-        cx,
-    ));
+    bind(SPECIFIC_OVERRIDES_KEYMAP_PATH, KeybindSource::Default, cx);
 }
 
 /// Namespaces of actions that are part of an AI feature. When the user opts out
@@ -2480,7 +2458,7 @@ fn filter_disabled_bindings(mut bindings: Vec<KeyBinding>, cx: &App) -> Vec<KeyB
 ///
 /// For `EmptyTab` this opens an empty buffer. For `Launchpad` the window is left
 /// without any items so the pane falls back to displaying the Launchpad.
-fn initialize_new_window(
+pub(crate) fn initialize_new_window(
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -3136,6 +3114,300 @@ mod tests {
         );
     }
 
+    fn wait_for_symbol_status(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(800));
+        cx.run_until_parked();
+    }
+
+    fn open_symbol_status(cx: &mut VisualTestContext) {
+        let trigger = cx
+            .debug_bounds("status-symbol-index")
+            .expect("visible symbol indexing tasks");
+        cx.simulate_click(trigger.center(), Modifiers::none());
+        focus_symbol_menu(cx);
+    }
+
+    fn focus_symbol_menu(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test(iterations = 3)]
+    async fn root_index_status_cancels_and_retries_only_the_selected_root(cx: &mut TestAppContext) {
+        use project::symbol_index::{RootIndexState, SymbolIndex};
+
+        let app = init_test(cx);
+        let fs = app.fs.as_fake();
+        fs.insert_tree(
+            path!("/parent"),
+            json!({"slow":{"a.rs":"struct Slow;"},"fast":{"b.rs":"struct Fast;"}}),
+        )
+        .await;
+        let project = Project::test(
+            app.fs.clone(),
+            [
+                path!("/parent/slow").as_ref(),
+                path!("/parent/fast").as_ref(),
+            ],
+            cx,
+        )
+        .await;
+        let [slow, fast] = project.read_with(cx, |project, cx| {
+            project.languages().add(language::rust_lang());
+            [path!("/parent/slow/a.rs"), path!("/parent/fast/b.rs")].map(|path| {
+                project
+                    .find_project_path(path, cx)
+                    .expect("root")
+                    .worktree_id
+            })
+        });
+        fs.before_load_bytes(
+            path!("/parent/slow/a.rs"),
+            Box::pin(futures::future::pending()),
+        );
+        let index = cx.update(|cx| SymbolIndex::shared(project.clone(), cx));
+        let (_, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(480.), px(480.)));
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("status-symbol-index").is_none());
+        wait_for_symbol_status(cx);
+        let root = |id, cx: &VisualTestContext| {
+            index.read_with(cx, |index, _| index.root_progress(id).expect("root status"))
+        };
+        let finished = root(fast, cx);
+        assert_eq!(finished.state, RootIndexState::Ready);
+        assert_eq!(root(slow, cx).state, RootIndexState::Scanning);
+        let status = cx.debug_bounds("status-symbol-index").expect("slow task");
+        let diagnostics = cx
+            .debug_bounds("status-project-diagnostics")
+            .expect("diagnostics");
+        assert!(diagnostics.right() <= status.left() && status.right() <= px(480.));
+        let focus = cx.update(|window, cx| {
+            let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+            let nodes = tree["nodes"].as_object().expect("status bar nodes");
+            assert!(nodes.values().any(|node| {
+                node["aria"]["role"] == "Button"
+                    && node["aria"]["label"] == ui::t("Local symbol index")
+                    && node["aria"]["value"]
+                        .as_str()
+                        .is_some_and(|value| value.contains("1/2"))
+            }));
+            window.focused(cx).expect("workspace focus")
+        });
+        open_symbol_status(cx);
+        assert!(cx.debug_bounds("MENU_ITEM-fast · Ready · 1/1").is_some());
+        cx.update(|window, _| {
+            assert!(!focus.is_focused(window));
+            let tree = window.debug_a11y_tree_json().expect("task menu");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+            let nodes = tree["nodes"].as_object().expect("task rows");
+            assert!(
+                nodes.values().any(|node| {
+                    node["aria"]["role"] == "Label" && node["aria"]["label"] == "fast · Ready · 1/1"
+                }),
+                "expected a status label for the completed root"
+            );
+            let labels = nodes
+                .values()
+                .filter(|node| node["aria"]["role"] == "MenuItem")
+                .filter_map(|node| node["aria"]["label"].as_str())
+                .collect::<Vec<_>>();
+            assert!(
+                labels.iter().any(|label| label.contains("slow")
+                    && label.contains("Scanning")
+                    && label.contains("Cancel")),
+                "{labels:?}"
+            );
+            assert!(labels.iter().all(|label| !label.contains("parent")
+                && !label.contains("a.rs")
+                && !label.contains("fast")));
+        });
+        cx.dispatch_action(menu::SelectFirst);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(focus.is_focused(window)));
+        assert_eq!(root(slow, cx).state, RootIndexState::Cancelled);
+        assert_eq!(root(fast, cx), finished);
+        open_symbol_status(cx);
+        let retry = cx
+            .debug_bounds("MENU_ITEM-Retry · slow · Cancelled")
+            .expect("retry slow root");
+        cx.simulate_mouse_down(retry.center(), gpui::MouseButton::Left, Modifiers::none());
+        // Another window has already retried and cancelled a replacement scan.
+        let cancelled = root(slow, cx);
+        index.update(cx, |index, cx| {
+            assert!(index.retry_root(slow, cancelled.generation, cx));
+            let current = index.root_progress(slow).expect("retry");
+            assert_ne!(current.generation, cancelled.generation);
+            assert!(index.cancel_root(slow, current.generation, cx));
+        });
+        cx.run_until_parked();
+        let replacement = root(slow, cx);
+        cx.simulate_mouse_up(retry.center(), gpui::MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(root(slow, cx), replacement);
+        open_symbol_status(cx);
+        let retry = cx
+            .debug_bounds("MENU_ITEM-Retry · slow · Cancelled")
+            .expect("retry current task");
+        cx.simulate_click(retry.center(), Modifiers::none());
+        wait_for_symbol_status(cx);
+        assert_eq!(root(slow, cx).state, RootIndexState::Ready);
+        let unchanged = root(fast, cx);
+        assert_eq!(unchanged.state, RootIndexState::Ready);
+        assert_eq!(unchanged.generation, finished.generation);
+        assert_eq!(
+            unchanged.progress.declarations,
+            finished.progress.declarations
+        );
+        assert!(cx.debug_bounds("status-symbol-index").is_none());
+    }
+
+    #[gpui::test]
+    async fn root_index_status_distinguishes_failed_and_partial_analysis(cx: &mut TestAppContext) {
+        let app = init_test(cx);
+        let fs = app.fs.as_fake();
+        fs.insert_tree(
+            path!("/partial"),
+            json!({"ok.rs":"struct Kept;","gone.rs":"struct Lost;"}),
+        )
+        .await;
+        fs.insert_tree(path!("/failed"), json!({"gone.rs":"struct Lost;"}))
+            .await;
+        let project = Project::test(
+            app.fs.clone(),
+            [path!("/partial").as_ref(), path!("/failed").as_ref()],
+            cx,
+        )
+        .await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(language::rust_lang())
+        });
+        // Make the files disappear between discovery and reading their contents.
+        fs.pause_events();
+        let unavailable = [path!("/partial/gone.rs"), path!("/failed/gone.rs")];
+        for path in unavailable {
+            fs.remove_file(path.as_ref(), Default::default())
+                .await
+                .expect("unavailable source");
+        }
+        let (_, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        wait_for_symbol_status(cx);
+        open_symbol_status(cx);
+        let failed = cx
+            .debug_bounds("MENU_ITEM-Retry · failed · Failed")
+            .expect("failed root");
+        assert!(
+            cx.debug_bounds("MENU_ITEM-Retry · partial · Partial results · 1 skipped")
+                .is_some()
+        );
+        for path in unavailable {
+            fs.insert_file(path, b"struct Restored;".to_vec()).await;
+        }
+        cx.simulate_click(failed.center(), Modifiers::none());
+        wait_for_symbol_status(cx);
+        open_symbol_status(cx);
+        assert!(cx.debug_bounds("MENU_ITEM-failed · Ready · 1/1").is_some());
+        let partial = cx
+            .debug_bounds("MENU_ITEM-Retry · partial · Partial results · 1 skipped")
+            .expect("partial still needs retry");
+        cx.simulate_click(partial.center(), Modifiers::none());
+        wait_for_symbol_status(cx);
+        assert!(cx.debug_bounds("status-symbol-index").is_none());
+        fs.unpause_events_and_flush();
+        wait_for_symbol_status(cx);
+        assert!(cx.debug_bounds("status-symbol-index").is_none());
+    }
+
+    #[gpui::test]
+    async fn root_index_status_keyboard_preserves_deferred_scan_notice_and_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let app = init_test(cx);
+        set_file_scan_depth(cx, 1);
+        let fs = app.fs.as_fake();
+        fs.insert_tree(
+            path!("/work"),
+            json!({"slow.rs":"struct Slow;", "other":{"nested":{"deep":{"file.txt":""}}}}),
+        )
+        .await;
+        let project = Project::test(app.fs.clone(), [path!("/work").as_ref()], cx).await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(language::rust_lang())
+        });
+        let (release, blocked) = futures::channel::oneshot::channel();
+        fs.before_load_bytes(
+            path!("/work/slow.rs"),
+            Box::pin(async move {
+                blocked.await.expect("release slow task");
+            }),
+        );
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_accessibility_activation();
+        wait_for_symbol_status(cx);
+        let trigger = cx
+            .update(|window, cx| {
+                let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+                assert!(tree.contains("Partial file index"));
+                let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+                let count = tree["frame"]["tab_stop_count"].as_u64().expect("tab stops");
+                let workspace = multi.read(cx).workspace().read(cx);
+                window.focus(&workspace.status_bar().focus_handle(cx), cx);
+                for _ in 0..=count {
+                    window.focus_next(cx);
+                    window.draw(cx).clear(cx);
+                    let json = window.debug_a11y_tree_json().expect("focused status bar");
+                    let tree: serde_json::Value = serde_json::from_str(&json).expect("valid tree");
+                    if let Some(id) = tree["gpui_focus"].as_str()
+                        && tree["nodes"][id]["aria"]["label"] == ui::t("Local symbol index")
+                    {
+                        return window.focused(cx);
+                    }
+                }
+                None
+            })
+            .expect("keyboard access to symbol tasks");
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").expect("Enter"),
+        });
+        focus_symbol_menu(cx);
+        cx.update(|window, _| {
+            assert!(!trigger.is_focused(window));
+            assert!(
+                window
+                    .debug_a11y_tree_json()
+                    .expect("task menu")
+                    .contains("work · Scanning")
+            );
+        });
+        release.send(()).expect("resume file read");
+        wait_for_symbol_status(cx);
+        cx.update(|window, cx| {
+            assert!(trigger.is_focused(window));
+            window.focus_next(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("status-symbol-index").is_none());
+        cx.update(|window, _| {
+            assert!(
+                window
+                    .debug_a11y_tree_json()
+                    .expect("status bar")
+                    .contains("Partial file index")
+            );
+        });
+    }
+
     #[gpui::test]
     async fn test_partial_file_index_status_bar_message(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
@@ -3402,7 +3674,24 @@ mod tests {
 
     #[gpui::test]
     async fn test_open_paths_action(cx: &mut TestAppContext) {
+        check_open_paths_action(false, cx).await;
+    }
+
+    #[gpui::test]
+    async fn open_paths_respects_right_project_dock(cx: &mut TestAppContext) {
+        check_open_paths_action(true, cx).await;
+    }
+
+    async fn check_open_paths_action(right_dock: bool, cx: &mut TestAppContext) {
         let app_state = init_test(cx);
+        if right_dock {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project_panel.get_or_insert_default().dock =
+                        Some(settings::DockSide::Right);
+                });
+            });
+        }
         app_state
             .fs
             .as_fake()
@@ -3467,7 +3756,17 @@ mod tests {
             .update(cx, |multi_workspace, window, cx| {
                 multi_workspace.workspace().update(cx, |workspace, cx| {
                     assert_eq!(workspace.worktrees(cx).count(), 2);
-                    assert!(workspace.right_dock().read(cx).is_open());
+                    let dock = if right_dock {
+                        workspace.right_dock()
+                    } else {
+                        workspace.left_dock()
+                    };
+                    assert!(dock.read(cx).is_open());
+                    assert!(
+                        dock.read(cx)
+                            .visible_panel()
+                            .is_some_and(|panel| panel.persistent_name() == "Project Panel")
+                    );
                     assert!(
                         workspace
                             .active_pane()
@@ -5381,27 +5680,8 @@ mod tests {
             .unwrap();
         let cx = &mut VisualTestContext::from_window(*window, cx);
 
-        let mouse_position = point(px(250.), px(250.));
-
-        let event_modifiers = {
-            #[cfg(target_os = "macos")]
-            {
-                Modifiers {
-                    platform: true,
-                    ..Modifiers::default()
-                }
-            }
-
-            #[cfg(not(target_os = "macos"))]
-            {
-                Modifiers {
-                    control: true,
-                    ..Modifiers::default()
-                }
-            }
-        };
-
-        workspace
+        let event_modifiers = cx.read(|cx| Modifiers::secondary_key(cx));
+        let editor = workspace
             .update_in(cx, |workspace, window, cx| {
                 workspace.open_abs_path(
                     PathBuf::from(path!("/root/file.txt")),
@@ -5418,6 +5698,11 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
+
+        let mouse_position = editor.read_with(cx, |editor, _| {
+            editor.last_bounds().expect("editor has rendered").center()
+        });
+        cx.simulate_mouse_move(mouse_position, None, Modifiers::none());
 
         // mouse_wheel_zoom is disabled by default — zoom should not work.
         let initial_font_size =
@@ -6053,394 +6338,11 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             client::init(&app_state.client, cx);
             workspace::init(app_state.clone(), cx);
-            onboarding::init(cx);
             app_state
         })
     }
 
-    actions!(test_only, [ActionA, ActionB]);
-
-    /// The actions the emacs keymap resolves for `keystroke` in `context`.
-    fn emacs_bindings_for(keystroke: &str, context: &str, cx: &mut TestAppContext) -> Vec<String> {
-        base_keymap_bindings_for(
-            "keymaps/default-linux.json",
-            "keymaps/linux/emacs.json",
-            keystroke,
-            context,
-            cx,
-        )
-    }
-
-    /// The actions `base_keymap`, layered over `default_keymap`, resolves for `keystroke` in
-    /// `context_stack`, which lists contexts outermost first, separated by ` > `.
-    fn base_keymap_bindings_for(
-        default_keymap: &str,
-        base_keymap: &str,
-        keystroke: &str,
-        context_stack: &str,
-        cx: &mut TestAppContext,
-    ) -> Vec<String> {
-        cx.update(|cx| {
-            let mut bindings =
-                settings::KeymapFile::load_asset_allow_partial_failure(default_keymap, cx).unwrap();
-            for binding in &mut bindings {
-                binding.set_meta(settings::KeybindSource::Default.meta());
-            }
-            let mut base_bindings =
-                settings::KeymapFile::load_asset_allow_partial_failure(base_keymap, cx).unwrap();
-            for binding in &mut base_bindings {
-                binding.set_meta(settings::KeybindSource::Base.meta());
-            }
-            bindings.extend(base_bindings);
-
-            let contexts = context_stack
-                .split(" > ")
-                .map(|context| gpui::KeyContext::parse(context).unwrap())
-                .collect::<Vec<_>>();
-            gpui::Keymap::new(bindings)
-                .bindings_for_input(
-                    &[gpui::Keystroke::parse_with_os(keystroke, cx.platform_info().os).unwrap()],
-                    &contexts,
-                )
-                .0
-                .iter()
-                .map(|binding| binding.action().name().to_string())
-                .collect()
-        })
-    }
-
-    /// `editor::MoveDown` and `editor::MoveUp` propagate when the cursor doesn't move, which at the
-    /// ends of a buffer let `ctrl-n` and `ctrl-p` fall through to the default bindings and open a
-    /// new file / the file finder.
-    #[gpui::test]
-    fn test_emacs_cursor_keys_do_not_fall_back_to_default_bindings(cx: &mut TestAppContext) {
-        init_keymap_test(cx);
-
-        let ctrl_n = emacs_bindings_for("ctrl-n", "Workspace Editor", cx);
-        assert!(
-            ctrl_n.contains(&"editor::MoveDown".to_string()),
-            "ctrl-n should still move down, got {ctrl_n:?}"
-        );
-        assert!(
-            !ctrl_n.contains(&"workspace::NewFile".to_string()),
-            "ctrl-n should not fall through to workspace::NewFile, got {ctrl_n:?}"
-        );
-
-        let ctrl_p = emacs_bindings_for("ctrl-p", "Workspace Editor", cx);
-        assert!(
-            ctrl_p.contains(&"editor::MoveUp".to_string()),
-            "ctrl-p should still move up, got {ctrl_p:?}"
-        );
-        assert!(
-            !ctrl_p.contains(&"file_finder::Toggle".to_string()),
-            "ctrl-p should not fall through to file_finder::Toggle, got {ctrl_p:?}"
-        );
-    }
-
-    /// The unbind above only targets `workspace::NewFile` / `file_finder::Toggle`, so the narrower
-    /// `ctrl-n` and `ctrl-p` bindings still win where they apply.
-    #[gpui::test]
-    fn test_emacs_cursor_keys_keep_narrower_bindings(cx: &mut TestAppContext) {
-        init_keymap_test(cx);
-
-        let completions = "Workspace Editor showing_completions";
-        assert_eq!(
-            emacs_bindings_for("ctrl-n", completions, cx).first(),
-            Some(&"editor::ContextMenuNext".to_string())
-        );
-        assert_eq!(
-            emacs_bindings_for("ctrl-p", completions, cx).first(),
-            Some(&"editor::ContextMenuPrevious".to_string())
-        );
-
-        let selection_mode = "Workspace Editor selection_mode";
-        assert_eq!(
-            emacs_bindings_for("ctrl-n", selection_mode, cx).first(),
-            Some(&"editor::SelectDown".to_string())
-        );
-        assert_eq!(
-            emacs_bindings_for("ctrl-p", selection_mode, cx).first(),
-            Some(&"editor::SelectUp".to_string())
-        );
-    }
-
-    /// The jetbrains keymap's `"shift-escape": null` has no context, so it matches at the focused
-    /// element and hides any binding that only matches an ancestor, such as the panel around a
-    /// focused child.
-    #[gpui::test]
-    fn test_jetbrains_shift_escape_closes_active_dock(cx: &mut TestAppContext) {
-        init_keymap_test(cx);
-
-        for (default_keymap, jetbrains_keymap) in [
-            ("keymaps/default-linux.json", "keymaps/linux/jetbrains.json"),
-            ("keymaps/default-macos.json", "keymaps/macos/jetbrains.json"),
-        ] {
-            for context_stack in [
-                "Workspace > Dock > ProjectPanel",
-                "Workspace > Dock > GitPanel",
-                "Workspace > Dock > GitPanel CommitEditor > Editor",
-                "Workspace > Dock > DebugPanel > DebugSessionItem > Pane > DebugConsole > Editor",
-                "Workspace > Dock > DebugPanel > DebugSessionItem > Pane > VariableList",
-            ] {
-                let bindings = base_keymap_bindings_for(
-                    default_keymap,
-                    jetbrains_keymap,
-                    "shift-escape",
-                    context_stack,
-                    cx,
-                );
-                assert_eq!(
-                    bindings,
-                    ["workspace::CloseActiveDock"],
-                    "{jetbrains_keymap} in {context_stack}"
-                );
-            }
-        }
-    }
-
-    #[gpui::test]
-    async fn test_base_keymap(cx: &mut gpui::TestAppContext) {
-        let executor = cx.executor();
-        let app_state = init_keymap_test(cx);
-        let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let window =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = window
-            .read_with(cx, |mw, _| mw.workspace().clone())
-            .unwrap();
-
-        // From the Atom keymap
-        use workspace::ActivatePreviousPane;
-        // From the JetBrains keymap
-        use workspace::ActivatePreviousItem;
-        // From the VSCode keymap
-        use debugger_ui::Start;
-
-        app_state
-            .fs
-            .save(
-                paths::settings_file(),
-                &r#"{"base_keymap": "Atom"}"#.into(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-
-        app_state
-            .fs
-            .save(
-                "/keymap.json".as_ref(),
-                &r#"[{"bindings": {"backspace": "test_only::ActionA"}}]"#.into(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-        executor.run_until_parked();
-        cx.update(|cx| {
-            let (keymap_rx, keymap_watcher) = watch_config_file(
-                &executor,
-                app_state.fs.clone(),
-                PathBuf::from("/keymap.json"),
-            );
-            watch_settings_files(app_state.fs.clone(), cx);
-            handle_keymap_file_changes(keymap_rx, keymap_watcher, cx);
-        });
-        window
-            .update(cx, |_, _, cx| {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.register_action(|_, _: &ActionA, _window, _cx| {});
-                    workspace.register_action(|_, _: &ActionB, _window, _cx| {});
-                    workspace.register_action(|_, _: &ActivatePreviousPane, _window, _cx| {});
-                    workspace.register_action(|_, _: &ActivatePreviousItem, _window, _cx| {});
-                    cx.notify();
-                });
-            })
-            .unwrap();
-        executor.run_until_parked();
-        // Test loading the keymap base at all
-        assert_key_bindings_for(
-            window.into(),
-            cx,
-            vec![("backspace", &ActionA), ("k", &ActivatePreviousPane)],
-            line!(),
-        );
-
-        // Test modifying the users keymap, while retaining the base keymap
-        app_state
-            .fs
-            .save(
-                "/keymap.json".as_ref(),
-                &r#"[{"bindings": {"backspace": "test_only::ActionB"}}]"#.into(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-
-        executor.run_until_parked();
-
-        assert_key_bindings_for(
-            window.into(),
-            cx,
-            vec![("backspace", &ActionB), ("k", &ActivatePreviousPane)],
-            line!(),
-        );
-
-        // Test modifying the base, while retaining the users keymap
-        app_state
-            .fs
-            .save(
-                paths::settings_file(),
-                &r#"{"base_keymap": "JetBrains"}"#.into(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-
-        executor.run_until_parked();
-
-        assert_key_bindings_for(
-            window.into(),
-            cx,
-            vec![
-                ("backspace", &ActionB),
-                ("{", &ActivatePreviousItem::default()),
-            ],
-            line!(),
-        );
-
-        // Test the VSCode keymap overlay
-        app_state
-            .fs
-            .save(
-                paths::settings_file(),
-                &r#"{"base_keymap": "VSCode"}"#.into(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-
-        executor.run_until_parked();
-
-        window
-            .update(cx, |_, _, cx| {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.register_action(|_, _: &Start, _window, _cx| {});
-                    cx.notify();
-                });
-            })
-            .unwrap();
-        executor.run_until_parked();
-
-        assert_key_bindings_for(
-            window.into(),
-            cx,
-            vec![("backspace", &ActionB), ("f5", &Start)],
-            line!(),
-        );
-    }
-
-    #[gpui::test]
-    async fn test_disabled_keymap_binding(cx: &mut gpui::TestAppContext) {
-        let executor = cx.executor();
-        let app_state = init_keymap_test(cx);
-        let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let window =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = window
-            .read_with(cx, |mw, _| mw.workspace().clone())
-            .unwrap();
-
-        // From the Atom keymap
-        use workspace::ActivatePreviousPane;
-        // From the JetBrains keymap
-        use diagnostics::Deploy;
-
-        window
-            .update(cx, |_, _, cx| {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.register_action(|_, _: &ActionA, _window, _cx| {});
-                    workspace.register_action(|_, _: &ActionB, _window, _cx| {});
-                    workspace.register_action(|_, _: &Deploy, _window, _cx| {});
-                    cx.notify();
-                });
-            })
-            .unwrap();
-        app_state
-            .fs
-            .save(
-                paths::settings_file(),
-                &r#"{"base_keymap": "Atom"}"#.into(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-        app_state
-            .fs
-            .save(
-                "/keymap.json".as_ref(),
-                &r#"[{"bindings": {"backspace": "test_only::ActionA"}}]"#.into(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-
-        cx.update(|cx| {
-            let (keymap_rx, keymap_watcher) = watch_config_file(
-                &executor,
-                app_state.fs.clone(),
-                PathBuf::from("/keymap.json"),
-            );
-
-            watch_settings_files(app_state.fs.clone(), cx);
-            handle_keymap_file_changes(keymap_rx, keymap_watcher, cx);
-        });
-
-        cx.background_executor.run_until_parked();
-
-        cx.background_executor.run_until_parked();
-        // Test loading the keymap base at all
-        assert_key_bindings_for(
-            window.into(),
-            cx,
-            vec![("backspace", &ActionA), ("k", &ActivatePreviousPane)],
-            line!(),
-        );
-
-        // Test disabling the key binding for the base keymap
-        app_state
-            .fs
-            .save(
-                "/keymap.json".as_ref(),
-                &r#"[{"bindings": {"backspace": null}}]"#.into(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-
-        cx.background_executor.run_until_parked();
-
-        assert_key_bindings_for(
-            window.into(),
-            cx,
-            vec![("k", &ActivatePreviousPane)],
-            line!(),
-        );
-
-        // Test modifying the base, while retaining the users keymap
-        app_state
-            .fs
-            .save(
-                paths::settings_file(),
-                &r#"{"base_keymap": "JetBrains"}"#.into(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-
-        cx.background_executor.run_until_parked();
-
-        assert_key_bindings_for(window.into(), cx, vec![("6", &Deploy)], line!());
-    }
+    mod native_keymap;
 
     #[gpui::test]
     async fn test_generate_keymap_json_schema_for_registered_actions(
@@ -6490,6 +6392,7 @@ mod tests {
             assert_eq!(actions_without_namespace, Vec::<&str>::new());
 
             let expected_namespaces = vec![
+                "Maven",
                 "action",
                 "activity_indicator",
                 "agent",
@@ -6498,14 +6401,16 @@ mod tests {
                 "assistant",
                 "assistant2",
                 "auto_update",
-                "branch_picker",
                 "bedrock",
+                "branch_picker",
                 "branches",
+                "browser",
                 "buffer_search",
                 "call_hierarchy",
                 "channel_modal",
                 "cli",
                 "client",
+                "code_quality",
                 "collab",
                 "collab_panel",
                 "command_palette",
@@ -6513,6 +6418,7 @@ mod tests {
                 "context_server",
                 "copilot",
                 "copilot_edit_predictions",
+                "database",
                 "debug_panel",
                 "debugger",
                 "dev",
@@ -6524,19 +6430,24 @@ mod tests {
                 "file_finder",
                 "git",
                 "git_graph",
+                "git_log",
                 "git_panel",
                 "git_picker",
                 "go_to_line",
+                "gradle",
                 "highlights_tree_view",
                 "icon_theme_selector",
                 "image_viewer",
+                "java",
+                "jdk",
                 "journal",
+                "jvm",
                 "keymap_editor",
                 "keystroke_input",
                 "language_selector",
-                "welcome",
                 "line_ending_selector",
                 "lsp_command_selector",
+                "lsp_locations",
                 "lsp_tool",
                 "markdown",
                 "menu",
@@ -6557,10 +6468,12 @@ mod tests {
                 "remote_debug",
                 "repl",
                 "search",
+                "servers",
                 "settings_editor",
                 "settings_profile_selector",
                 "skill_creator",
                 "snippets",
+                "spring",
                 "stash_picker",
                 "svg",
                 "syntax_tree_view",
@@ -6576,6 +6489,7 @@ mod tests {
                 "toolchain",
                 "variable_list",
                 "vim",
+                "welcome",
                 "which_key",
                 "window",
                 "workspace",
@@ -8860,6 +8774,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn first_empty_keymap_preserves_defaults_but_clearing_user_bindings_reloads(
+        cx: &mut TestAppContext,
+    ) {
+        let _state = init_keymap_test(cx);
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        let initial = cx.update(|cx| {
+            handle_keymap_file_changes(receiver, Task::ready(()), cx);
+            reload_menus(cx);
+            cx.key_bindings().borrow().version()
+        });
+        sender
+            .unbounded_send(String::new())
+            .expect("watch initial keymap");
+        cx.executor().run_until_parked();
+        cx.update(|cx| {
+            assert!(cx.key_bindings().borrow().version() == initial);
+            assert!(has_view_item(cx, "Diagnostics"));
+        });
+        sender
+            .unbounded_send(r#"[{"bindings":{"ctrl-9":"workspace::NewWindow"}}]"#.to_owned())
+            .expect("install binding");
+        cx.executor().run_until_parked();
+        let custom = cx.update(|cx| cx.key_bindings().borrow().version());
+        assert!(initial != custom);
+        sender
+            .unbounded_send(String::new())
+            .expect("clear bindings");
+        cx.executor().run_until_parked();
+        cx.update(|cx| assert!(cx.key_bindings().borrow().version() != custom));
+    }
+
+    #[gpui::test]
     fn test_reload_keymaps_rebuilds_menus(cx: &mut TestAppContext) {
         init_keymap_test(cx);
 
@@ -9049,10 +8995,288 @@ mod tests {
         });
     }
 
+    #[test]
+    fn welcome_actions_do_not_expose_retired_onboarding_or_imports() {
+        let names = gpui::generate_list_of_all_registered_actions()
+            .flat_map(|action| {
+                std::iter::once(action.name).chain(action.deprecated_aliases.iter().copied())
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for retired in [
+            "zed::OpenOnboarding",
+            "zed::ToggleBaseKeymapSelector",
+            "zed::ImportVsCodeSettings",
+            "zed::ImportCursorSettings",
+            "onboarding::SignIn",
+            "onboarding::OpenAccount",
+            "onboarding::Finish",
+        ] {
+            assert!(!names.contains(retired), "{retired} remains callable");
+        }
+        for current in [
+            "zed::ShowWelcome",
+            "workspace::NewProject",
+            "workspace::Open",
+            "zed::OpenSettings",
+            "zed::OpenKeymap",
+            "search::SearchEverywhere",
+        ] {
+            assert!(names.contains(current), "{current} missing");
+        }
+    }
+
+    #[gpui::test]
+    async fn welcome_recent_open_does_not_replace_a_new_project_dialog(cx: &mut TestAppContext) {
+        let app = init_test(cx);
+        cx.update(load_default_keymap);
+        let root = PathBuf::from(path!("/work/Inventory"));
+        app.fs.as_fake().insert_tree(&root, json!({"src":{}})).await;
+        let project = open_test_workspace_paths(vec![root.clone()], app.clone(), cx).await;
+        flush_workspace_serialization(&project.window, cx).await;
+        project
+            .window
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("close");
+        drop(project);
+        cx.run_until_parked();
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.restore_on_startup =
+                    Some(workspace::RestoreOnStartupBehavior::Launchpad);
+            });
+        });
+        crate::restore_or_create_workspace(app.clone(), &mut cx.to_async())
+            .await
+            .expect("project home");
+        cx.run_until_parked();
+        let handle = cx.windows().into_iter().next().expect("home");
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_accessibility_activation();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        let controls = window.update(|window, _| window.debug_a11y_tree_json().expect("projects"));
+        assert!(controls.contains("Inventory"));
+        window.update(|window, cx| {
+            window.dispatch_action(
+                Box::new(workspace::welcome::OpenRecentProject { index: 0 }),
+                cx,
+            );
+            window.dispatch_action(Box::new(workspace::welcome::NewProject), cx);
+        });
+        window.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        assert!(window.update(|window, _| {
+            window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains("NewProject"))
+        }));
+        assert_eq!(startup_windows(cx), vec![(Vec::new(), Vec::new())]);
+        window.simulate_keystrokes("escape");
+        window.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-f"
+        } else {
+            "ctrl-f"
+        });
+        window.simulate_input("inventory");
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        assert_eq!(startup_windows(cx), vec![(vec![root], Vec::new())]);
+    }
+
+    #[gpui::test]
+    async fn welcome_new_project_uses_the_chosen_parent_and_keeps_existing_files(
+        cx: &mut TestAppContext,
+    ) {
+        let app = init_test(cx);
+        cx.update(load_default_keymap);
+        let parent = PathBuf::from(path!("/work/Projects"));
+        let existing = parent.join("existing/notes.txt");
+        let fs = app.fs.as_fake();
+        fs.insert_tree(&parent, json!({"existing":{"notes.txt":"unchanged"}}))
+            .await;
+        let writes = fs.write_count_for_path(&existing);
+        crate::restore_or_create_workspace(app.clone(), &mut cx.to_async())
+            .await
+            .expect("open");
+        cx.run_until_parked();
+        let handle = cx.windows().into_iter().next().expect("home");
+        let mut window = VisualTestContext::from_window(handle, cx);
+        window.simulate_accessibility_activation();
+        let new = if cfg!(target_os = "macos") {
+            "cmd-n"
+        } else {
+            "ctrl-n"
+        };
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        let browse = |window: &mut VisualTestContext| {
+            window.simulate_keystrokes("tab tab enter");
+            assert!(window.did_prompt_for_paths(), "choose a project directory");
+        };
+        let pick = |window: &mut VisualTestContext| {
+            window.simulate_path_prompt_response(|options| {
+                assert!(options.directories && !options.files && !options.multiple);
+                Some(vec![parent.clone()])
+            });
+            window.run_until_parked();
+        };
+        window.simulate_keystrokes(new);
+        window.simulate_input("cancelled");
+        browse(&mut window);
+        window.simulate_keystrokes("escape");
+        pick(&mut window);
+        assert!(!fs.path_exists(&parent.join("cancelled")));
+        window.simulate_keystrokes(new);
+        window.simulate_input("existing");
+        browse(&mut window);
+        pick(&mut window);
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        let accessible =
+            window.update(|window, _| window.debug_a11y_tree_json().expect("new project"));
+        assert!(accessible.contains(ui::t("A file or folder with this name already exists.")));
+        assert_eq!(fs.write_count_for_path(&existing), writes);
+        assert_eq!(fs.load(&existing).await.expect("original"), "unchanged");
+        window.simulate_keystrokes(select_all);
+        window.simulate_input("Inventory 目录");
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        let created = parent.join("Inventory 目录");
+        assert!(fs.is_dir(&created).await);
+        assert_eq!(fs.write_count_for_path(&existing), writes);
+        assert_eq!(cx.windows().len(), 1);
+        let roots = handle
+            .downcast::<MultiWorkspace>()
+            .expect("workspace")
+            .read_with(cx, |multi, cx| {
+                multi
+                    .workspace()
+                    .read(cx)
+                    .root_paths(cx)
+                    .iter()
+                    .map(|path| path.to_path_buf())
+                    .collect::<Vec<_>>()
+            })
+            .expect("roots");
+        assert_eq!(roots, vec![created]);
+    }
+
+    #[gpui::test]
+    async fn welcome_keyboard_traversal_opens_user_settings(cx: &mut TestAppContext) {
+        let app = init_test(cx);
+        cx.update(settings_ui::init);
+        cx.update(load_default_keymap);
+        crate::restore_or_create_workspace(app, &mut cx.to_async())
+            .await
+            .expect("project home");
+        cx.run_until_parked();
+        let home = cx.windows().into_iter().next().expect("window");
+        let mut window = VisualTestContext::from_window(home, cx);
+        window.simulate_accessibility_activation();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        let tree = |window: &mut VisualTestContext| {
+            window.update(|window, _| {
+                let data = window
+                    .debug_a11y_tree_json()
+                    .expect("welcome accessibility");
+                serde_json::from_str::<serde_json::Value>(&data).expect("welcome tree")
+            })
+        };
+        for label in [ui::t("Customize"), ui::t("Open Settings")] {
+            let count = tree(&mut window)["frame"]["tab_stop_count"]
+                .as_u64()
+                .expect("tab stops");
+            let reached = (0..=count).any(|_| {
+                window.simulate_keystrokes("tab");
+                window.run_until_parked();
+                let tree = tree(&mut window);
+                tree["gpui_focus"]
+                    .as_str()
+                    .is_some_and(|id| tree["nodes"][id]["aria"]["label"] == label)
+            });
+            assert!(reached, "cannot reach {label} using Tab");
+            window.simulate_keystrokes("enter");
+            window.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").expect("Enter"),
+            });
+            window.run_until_parked();
+        }
+        assert!(
+            cx.windows()
+                .into_iter()
+                .any(|handle| handle.downcast::<settings_ui::SettingsWindow>().is_some())
+        );
+        assert_eq!(cx.windows().len(), 2);
+    }
+
+    #[gpui::test]
+    async fn welcome_is_the_project_home_from_first_launch(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        let database = cx.update(|cx| db::kvp::KeyValueStore::global(cx));
+        assert_eq!(database.read_kvp("first_open").expect("first launch"), None);
+        crate::restore_or_create_workspace(app_state, &mut cx.to_async())
+            .await
+            .expect("first window");
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        let handle = cx
+            .windows()
+            .into_iter()
+            .next()
+            .expect("window")
+            .downcast::<MultiWorkspace>()
+            .expect("workspace");
+        let mut window = VisualTestContext::from_window(handle.into(), cx);
+        window.simulate_accessibility_activation();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        let labels = window.update(|window, _| {
+            window
+                .debug_a11y_tree_json()
+                .expect("accessible project home")
+        });
+        assert!(labels.contains(ui::t("Open Project")));
+        assert!(labels.contains(ui::t("New Project")));
+        for retired in ["VS Code", "Cursor", "Zed", "Base Keymap", "Import Settings"] {
+            assert!(
+                !labels.contains(retired),
+                "retired onboarding entry {retired}"
+            );
+        }
+        for _ in 0..2 {
+            window.dispatch_action(workspace::welcome::ShowWelcome);
+            window.run_until_parked();
+        }
+        handle
+            .update(&mut window, |multi, _, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert!(
+                    workspace
+                        .items_of_type::<workspace::welcome::WelcomePage>(cx)
+                        .count()
+                        <= 1
+                );
+                assert!(workspace.items_of_type::<Editor>(cx).next().is_none());
+            })
+            .expect("workspace");
+        assert_eq!(
+            database.read_kvp("first_open").expect("no setup write"),
+            None
+        );
+    }
+
+    // Exercise saved sessions from profiles which already completed the old setup.
     async fn init_startup_test(cx: &mut TestAppContext) -> Arc<AppState> {
         let app_state = init_test(cx);
         cx.update(|cx| db::kvp::KeyValueStore::global(cx))
-            .write_kvp(onboarding::FIRST_OPEN.to_owned(), "false".to_owned())
+            .write_kvp("first_open".to_owned(), "false".to_owned())
             .await
             .unwrap();
         app_state
@@ -9615,6 +9839,172 @@ mod tests {
                 (Vec::new(), vec![("UNSAVED".to_owned(), true)]),
             ]
         );
+    }
+
+    #[gpui::test]
+    async fn split_dock_project_session_restores_both_real_tools_and_remembers_a_closed_peer(
+        cx: &mut TestAppContext,
+    ) {
+        use workspace::{DockData, DockSplitData, dock::DockPosition};
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path!("/grouped"), json!({"view.txt":"note"}))
+            .await;
+        let opened = open_test_workspace_paths(
+            vec![PathBuf::from(path!("/grouped"))],
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let id = opened
+            .workspace
+            .read_with(cx, |workspace, _| workspace.database_id())
+            .expect("saved project");
+        let expected = DockData {
+            visible: true,
+            active_panel: Some("FindPanel".into()),
+            zoom: false,
+            split: Some(DockSplitData {
+                secondary_panels: vec!["GitLogPanel".into()],
+                primary: Some("FindPanel".into()),
+                secondary: Some("GitLogPanel".into()),
+                primary_open: true,
+                secondary_open: true,
+                active_secondary: false,
+                proportion: 0.42,
+            }),
+        };
+        for both in [true, false] {
+            let window = cx
+                .windows()
+                .first()
+                .and_then(|handle| handle.downcast::<MultiWorkspace>())
+                .expect("one project window");
+            let mut state = expected.clone();
+            state.split.as_mut().expect("paired").secondary_open = both;
+            window
+                .update(cx, |multi, window, cx| {
+                    multi.workspace().update(cx, |workspace, cx| {
+                        workspace.restore_dock_state(
+                            DockPosition::Bottom,
+                            state.clone(),
+                            window,
+                            cx,
+                        )
+                    });
+                })
+                .expect("apply");
+            cx.run_until_parked();
+            restart_startup_test_session(&app_state, cx).await;
+            let (request, _cli) = cli_request(&[], cli::OpenBehavior::Default);
+            open_on_startup(request, &app_state, cx).await;
+            assert_eq!(cx.windows().len(), 1);
+            let restored = cx
+                .windows()
+                .first()
+                .and_then(|handle| handle.downcast::<MultiWorkspace>())
+                .expect("restored");
+            let mut visual = VisualTestContext::from_window(restored.into(), cx);
+            visual.simulate_resize(gpui::size(px(1180.), px(830.)));
+            cx.run_until_parked();
+            assert_eq!(visual.debug_bounds("dock-Bottom-divider").is_some(), both);
+            restored
+                .update(cx, |multi, window, cx| {
+                    let workspace = multi.workspace().read(cx);
+                    assert_eq!(workspace.database_id(), Some(id));
+                    assert_eq!(workspace.dock_state(DockPosition::Bottom, cx), state);
+                    let bottom = workspace.bottom_dock().read(cx);
+                    assert!(
+                        bottom
+                            .panel_index_for_persistent_name("GitLogPanel", cx)
+                            .is_some()
+                    );
+                    let find = workspace
+                        .panel::<search::find_panel::FindPanel>(cx)
+                        .expect("find panel");
+                    assert!(workspace.is_panel_visible(find.entity_id(), cx));
+                    assert!(find.focus_handle(cx).is_rendered(window));
+                })
+                .expect("layout");
+        }
+    }
+
+    #[gpui::test]
+    async fn move_project_action_keeps_one_dirty_draft_after_session_restart(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_startup_test(cx).await;
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "other":{"note.txt":"note"}, "project":{"file.txt":"project file"}
+                }),
+            )
+            .await;
+        let source =
+            open_test_workspace_paths(vec![PathBuf::from(path!("/other"))], app_state.clone(), cx)
+                .await
+                .window;
+        source
+            .update(cx, |multi, _, cx| multi.open_sidebar(cx))
+            .expect("sidebar");
+        let original = cx
+            .update(|cx| {
+                Workspace::new_local(
+                    vec![PathBuf::from(path!("/project"))],
+                    app_state.clone(),
+                    Some(source),
+                    None,
+                    None,
+                    workspace::OpenMode::Activate,
+                    cx,
+                )
+            })
+            .await
+            .expect("second folder")
+            .workspace;
+        add_unsaved_buffer(source, "project draft", cx).await;
+        source
+            .read_with(cx, |multi, _| {
+                assert_eq!(multi.workspace(), &original);
+                assert_eq!(multi.project_group_keys().len(), 2);
+            })
+            .expect("source");
+        let database = original
+            .read_with(cx, |workspace, _| workspace.database_id())
+            .expect("persistent id");
+        cx.dispatch_action(source.into(), workspace::MoveProjectToNewWindow);
+        cx.run_until_parked();
+        let expected = vec![
+            other_window(),
+            project_window_with(&[("project draft", true)]),
+        ];
+        assert_eq!(startup_windows(cx), expected);
+        let destination = cx
+            .windows()
+            .into_iter()
+            .find(|window| window.window_id() != source.window_id())
+            .and_then(|window| window.downcast::<MultiWorkspace>())
+            .expect("destination");
+        destination
+            .read_with(cx, |multi, cx| {
+                let target = multi.workspace().read(cx);
+                assert_eq!(target.database_id(), Some(database));
+                assert_eq!(target.project(), original.read(cx).project());
+                assert!(original.read(cx).database_id().is_none());
+                assert!(target.panel::<TerminalPanel>(cx).is_some());
+            })
+            .expect("loaded project");
+        drop(original);
+        restart_startup_test_session(&app_state, cx).await;
+        let (request, _cli) = cli_request(&[], cli::OpenBehavior::Default);
+        open_on_startup(request, &app_state, cx).await;
+        assert_eq!(startup_windows(cx), expected);
     }
 
     #[gpui::test]
@@ -11000,28 +11390,37 @@ mod tests {
     async fn test_startup_file_request_restores_the_window_it_opens_in_last(
         cx: &mut TestAppContext,
     ) {
-        for file in [path!("/other/note.txt"), path!("/project/file.txt")] {
-            let app_state = save_project_and_other_session(cx).await;
-            let restored_roots = Rc::new(RefCell::new(Vec::new()));
-            let _subscription = cx.update(|cx| {
-                let restored_roots = restored_roots.clone();
-                cx.observe_new::<MultiWorkspace>(move |multi_workspace, _, cx| {
-                    let roots = multi_workspace.workspace().read(cx).root_paths(cx);
-                    restored_roots.borrow_mut().push(roots);
-                })
-            });
-            let (request, _cli) = cli_request(&[file], cli::OpenBehavior::Default);
-            open_on_startup(request, &app_state, cx).await;
+        assert_requested_window_restored_last(path!("/other/note.txt"), cx).await;
+    }
 
-            let restored_roots = restored_roots.borrow();
-            assert_eq!(restored_roots.len(), 2);
-            assert!(Path::new(file).starts_with(&restored_roots[1][0]));
-            for window in cx.windows() {
-                cx.update_window(window, |_, window, _| window.remove_window())
-                    .unwrap();
-            }
-            cx.run_until_parked();
+    #[gpui::test]
+    async fn startup_file_request_restores_project_window_last(cx: &mut TestAppContext) {
+        assert_requested_window_restored_last(path!("/project/file.txt"), cx).await;
+    }
+
+    // Each session needs its own App: init_startup_test registers workspace
+    // observers (including tool windows) for the lifetime of that App.
+    async fn assert_requested_window_restored_last(file: &str, cx: &mut TestAppContext) {
+        let app_state = save_project_and_other_session(cx).await;
+        let restored_roots = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let restored_roots = restored_roots.clone();
+            cx.observe_new::<MultiWorkspace>(move |multi_workspace, _, cx| {
+                let roots = multi_workspace.workspace().read(cx).root_paths(cx);
+                restored_roots.borrow_mut().push(roots);
+            })
+        });
+        let (request, _cli) = cli_request(&[file], cli::OpenBehavior::Default);
+        open_on_startup(request, &app_state, cx).await;
+
+        let restored_roots = restored_roots.borrow();
+        assert_eq!(restored_roots.len(), 2);
+        assert!(Path::new(file).starts_with(&restored_roots[1][0]));
+        for window in cx.windows() {
+            cx.update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
         }
+        cx.run_until_parked();
     }
 
     fn has_view_item(cx: &mut App, item_name: &str) -> bool {

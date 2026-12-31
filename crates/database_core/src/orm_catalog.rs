@@ -18,17 +18,38 @@ pub struct MappingTarget<'a> {
     pub column: Option<&'a str>,
 }
 
+/// The spelling in the selected catalog, including its original case.
+/// This borrows the metadata so it cannot keep a session or a grant alive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedMapping<'a> {
+    pub table: &'a str,
+    pub column: Option<&'a str>,
+}
+
 impl MappingTarget<'_> {
     /// For local UI use only. Supply the active session's unfiltered catalog and
     /// already available column metadata, never a loader or an Agent result.
     pub fn check<'a>(
         &self,
         session: &Session,
-        objects: &Page,
+        objects: &'a Page,
         cached_columns: impl FnOnce(&str) -> Option<&'a [(String, String)]>,
     ) -> MappingStatus {
+        match self.resolve(session, objects, cached_columns) {
+            Ok(_) => MappingStatus::Matched,
+            Err(status) => status,
+        }
+    }
+
+    /// Resolve against a single complete snapshot without starting a lookup.
+    pub fn resolve<'a>(
+        &self,
+        session: &Session,
+        objects: &'a Page,
+        cached_columns: impl FnOnce(&str) -> Option<&'a [(String, String)]>,
+    ) -> Result<ResolvedMapping<'a>, MappingStatus> {
         if !session.active() {
-            return MappingStatus::Disconnected;
+            return Err(MappingStatus::Disconnected);
         }
         let source = session.source();
         if source.production
@@ -37,13 +58,13 @@ impl MappingTarget<'_> {
             || objects.next.is_some()
             || objects.columns != ["name", "type"]
         {
-            return MappingStatus::Unknown;
+            return Err(MappingStatus::Unknown);
         }
         let status = self.compare(source.engine, objects, cached_columns);
         if session.active() {
             status
         } else {
-            MappingStatus::Disconnected
+            Err(MappingStatus::Disconnected)
         }
     }
 
@@ -73,56 +94,53 @@ impl MappingTarget<'_> {
     fn compare<'a>(
         &self,
         engine: Engine,
-        objects: &Page,
+        objects: &'a Page,
         cached_columns: impl FnOnce(&str) -> Option<&'a [(String, String)]>,
-    ) -> MappingStatus {
+    ) -> Result<ResolvedMapping<'a>, MappingStatus> {
         use MappingStatus::*;
-        let Some(table) = identifier(engine, self.table) else {
-            return Unknown;
-        };
+        let table = identifier(engine, self.table).ok_or(Unknown)?;
         let mut found = None;
         for row in &objects.rows {
             let [Some(name), Some(kind)] = row.as_slice() else {
-                return Unknown;
+                return Err(Unknown);
             };
             if name.is_empty() || kind.is_empty() {
-                return Unknown;
+                return Err(Unknown);
             }
             if same_identifier(engine, &table, name) && found.replace((name, kind)).is_some() {
-                return Ambiguous;
+                return Err(Ambiguous);
             }
         }
-        let Some((name, kind)) = found else {
-            return MissingTable;
-        };
+        let (name, kind) = found.ok_or(MissingTable)?;
         if !kind.eq_ignore_ascii_case("table") && !kind.eq_ignore_ascii_case("base table") {
-            return Unknown;
+            return Err(Unknown);
         }
         // MySQL's lower_case_table_names is not part of the cached metadata.
         if matches!(engine, Engine::Mysql | Engine::Mariadb) && name != &table {
-            return Unknown;
+            return Err(Unknown);
         }
         let Some(column) = self.column else {
-            return Matched;
+            return Ok(ResolvedMapping {
+                table: name,
+                column: None,
+            });
         };
-        let Some(column) = identifier(engine, column) else {
-            return Unknown;
-        };
-        let Some(columns) = cached_columns(name) else {
-            return Unknown;
-        };
+        let column = identifier(engine, column).ok_or(Unknown)?;
+        let columns = cached_columns(name).ok_or(Unknown)?;
         if columns.is_empty() || columns.iter().any(|(name, _)| name.is_empty()) {
-            return Unknown;
+            return Err(Unknown);
         }
-        match columns
+        let mut matches = columns
             .iter()
-            .filter(|(name, _)| same_identifier(engine, &column, name))
-            .count()
-        {
-            0 => MissingColumn,
-            1 => Matched,
-            _ => Ambiguous,
+            .filter(|(name, _)| same_identifier(engine, &column, name));
+        let (column, _) = matches.next().ok_or(MissingColumn)?;
+        if matches.next().is_some() {
+            return Err(Ambiguous);
         }
+        Ok(ResolvedMapping {
+            table: name,
+            column: Some(column),
+        })
     }
 }
 
@@ -202,6 +220,53 @@ mod tests {
             table: "books",
             column: None,
         }
+    }
+
+    #[test]
+    fn navigation_uses_the_actual_names_and_refuses_ambiguous_or_closed_snapshots() {
+        let session = Session::new(source(Engine::Sqlite), Grant::None);
+        let objects = catalog(&["Books"]);
+        let mut target = books();
+        let table = target.resolve(&session, &objects, |_| panic!("Table needs no columns"));
+        assert!(matches!(
+            table,
+            Ok(ResolvedMapping {
+                table: "Books",
+                column: None
+            })
+        ));
+        target.column = Some("[title]");
+        let columns = [("Title".to_owned(), "TEXT".to_owned())];
+        let column = target.resolve(&session, &objects, |table| {
+            assert_eq!(table, "Books");
+            Some(&columns)
+        });
+        assert!(matches!(
+            column,
+            Ok(ResolvedMapping {
+                table: "Books",
+                column: Some("Title")
+            })
+        ));
+        let duplicates = [
+            ("Title".into(), "TEXT".into()),
+            ("title".into(), "INT".into()),
+        ];
+        assert!(matches!(
+            target.resolve(&session, &objects, |_| Some(&duplicates)),
+            Err(Ambiguous)
+        ));
+        assert!(matches!(
+            target.resolve(&session, &objects, |_| {
+                session.close();
+                Some(&columns)
+            }),
+            Err(Disconnected)
+        ));
+        assert!(matches!(
+            target.resolve(&session, &objects, |_| panic!("Closed session")),
+            Err(Disconnected)
+        ));
     }
 
     #[test]

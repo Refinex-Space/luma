@@ -413,7 +413,7 @@ impl Host {
         Ok(())
     }
     pub fn may_store_password(&self) -> bool {
-        self.auth == Auth::Password && self.via.is_empty()
+        matches!(self.auth, Auth::Automatic | Auth::Password) && self.via.is_empty()
     }
     pub fn session_id(&self) -> String {
         let mut hash = Sha256::new();
@@ -603,6 +603,27 @@ pub fn ssh_program() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn password_preference_is_available_for_direct_auto_and_password_only() -> Result<()> {
+        let mut host = Host::parse("ops@dev.example")?;
+        host.remember = true;
+        for auth in [Auth::Automatic, Auth::Password] {
+            host.auth = auth;
+            host.validate()?;
+            let stored: Host = serde_json::from_str(&serde_json::to_string(&host)?)?;
+            assert!(stored.remember);
+            assert_eq!(host.credential_key(), stored.credential_key());
+            host.via = "jump.example".into();
+            assert!(host.validate().is_err());
+            host.via.clear();
+        }
+        for auth in [Auth::Alias, Auth::Agent, Auth::Certificate, Auth::Key] {
+            host.auth = auth;
+            assert!(!host.may_store_password());
+        }
+        Ok(())
+    }
+
     #[test]
     fn groups_can_precede_hosts_and_preserve_their_routes_when_removed() {
         let mut catalog = Catalog::default();

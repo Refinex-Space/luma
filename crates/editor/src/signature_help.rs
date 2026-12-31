@@ -2,15 +2,16 @@ use crate::actions::ShowSignatureHelp;
 use crate::hover_popover::open_markdown_url;
 use crate::{BufferOffset, Editor, EditorSettings, ToggleAutoSignatureHelp, hover_markdown_style};
 use gpui::{
-    App, Context, Entity, HighlightStyle, MouseButton, ScrollHandle, Size, StyledText, Task,
-    TextStyle, Window, combine_highlights,
+    App, Context, Entity, HighlightStyle, MouseButton, ScrollHandle, Size, StyledText,
+    Subscription, Task, TextStyle, Window, combine_highlights,
 };
-use language::BufferSnapshot;
-
+use language::{BufferSnapshot, Language};
 use markdown::{CopyButtonVisibility, Markdown, MarkdownElement};
 use multi_buffer::{Anchor, MultiBufferOffset, ToOffset};
+use project::lsp_command::signature_help::SignatureHelpData;
 use settings::Settings;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 use theme_settings::ThemeSettings;
 use ui::{
@@ -20,8 +21,19 @@ use ui::{
     WithScrollbar, div, relative,
 };
 
+#[cfg(test)]
+mod tests;
+
 // Language-specific settings may define quotes as "brackets", so filter them out separately.
-const QUOTE_PAIRS: [(&str, &str); 3] = [("'", "'"), ("\"", "\""), ("`", "`")];
+fn not_quote_like_brackets(
+    buffer: &BufferSnapshot,
+    start: Range<BufferOffset>,
+    end: Range<BufferOffset>,
+) -> bool {
+    [start, end]
+        .into_iter()
+        .all(|range| !matches!(buffer.chars_for_range(range).next(), Some('\'' | '"' | '`')))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SignatureHelpHiddenBy {
@@ -57,8 +69,7 @@ impl Editor {
         cx: &mut Context<Self>,
         signature_help_hidden_by: SignatureHelpHiddenBy,
     ) -> bool {
-        if self.signature_help_state.is_shown() {
-            self.signature_help_state.task = None;
+        if self.signature_help_state.is_active() {
             self.signature_help_state.hide(signature_help_hidden_by);
             cx.notify();
             true
@@ -80,7 +91,7 @@ impl Editor {
         old_cursor_position: &Anchor,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !(self.signature_help_state.is_shown() || self.auto_signature_help_enabled(cx)) {
+        if !(self.signature_help_state.is_active() || self.auto_signature_help_enabled(cx)) {
             return false;
         }
         let newest_selection = self
@@ -88,77 +99,46 @@ impl Editor {
             .newest::<MultiBufferOffset>(&self.display_snapshot(cx));
         let head = newest_selection.head();
 
-        if !newest_selection.is_empty() && head != newest_selection.tail() {
+        if !newest_selection.is_empty() {
             self.signature_help_state
                 .hide(SignatureHelpHiddenBy::Selection);
             return false;
         }
 
         let buffer_snapshot = self.buffer().read(cx).snapshot(cx);
-        let bracket_range = |position: MultiBufferOffset| {
-            let range = match (position, position + 1usize) {
-                (MultiBufferOffset(0), b) if b <= buffer_snapshot.len() => MultiBufferOffset(0)..b,
-                (MultiBufferOffset(0), b) => MultiBufferOffset(0)..b - 1,
-                (a, b) if b <= buffer_snapshot.len() => a - 1..b,
-                (a, b) => a - 1..b - 1,
-            };
-            let start = buffer_snapshot.clip_offset(range.start, text::Bias::Left);
-            let end = buffer_snapshot.clip_offset(range.end, text::Bias::Right);
-            start..end
+        let enclosing = |position: MultiBufferOffset| {
+            let start = MultiBufferOffset(position.0.saturating_sub(1));
+            let end = (position + 1usize).min(buffer_snapshot.len());
+            let range = buffer_snapshot.clip_offset(start, text::Bias::Left)
+                ..buffer_snapshot.clip_offset(end, text::Bias::Right);
+            buffer_snapshot
+                .innermost_enclosing_bracket_ranges(range, Some(&not_quote_like_brackets))
+                .filter(|(open, close)| open.start != position && close.end != position)
         };
-        let not_quote_like_brackets =
-            |buffer: &BufferSnapshot, start: Range<BufferOffset>, end: Range<BufferOffset>| {
-                let text_start = buffer.text_for_range(start).collect::<String>();
-                let text_end = buffer.text_for_range(end).collect::<String>();
-                QUOTE_PAIRS
-                    .into_iter()
-                    .all(|(start, end)| text_start != start && text_end != end)
-            };
-
-        let previous_position = old_cursor_position.to_offset(&buffer_snapshot);
-        let previous_brackets_range = bracket_range(previous_position);
-        let previous_brackets_surround = buffer_snapshot
-            .innermost_enclosing_bracket_ranges(
-                previous_brackets_range,
-                Some(&not_quote_like_brackets),
-            )
-            .filter(|(start_bracket_range, end_bracket_range)| {
-                start_bracket_range.start != previous_position
-                    && end_bracket_range.end != previous_position
-            });
-        let current_brackets_range = bracket_range(head);
-        let current_brackets_surround = buffer_snapshot
-            .innermost_enclosing_bracket_ranges(
-                current_brackets_range,
-                Some(&not_quote_like_brackets),
-            )
-            .filter(|(start_bracket_range, end_bracket_range)| {
-                start_bracket_range.start != head && end_bracket_range.end != head
-            });
-
-        match (previous_brackets_surround, current_brackets_surround) {
-            (None, None) => {
-                self.signature_help_state
-                    .hide(SignatureHelpHiddenBy::AutoClose);
-                false
+        let previous_brackets_surround = enclosing(old_cursor_position.to_offset(&buffer_snapshot));
+        let current_brackets_surround = enclosing(head);
+        // Typing an opening bracket requests help inside the input transaction.
+        // The deferred selection event for that very cursor must not cancel it
+        // or replace it with a delayed automatic request.
+        let requested_here = self
+            .signature_help_state
+            .task
+            .as_ref()
+            .is_some_and(|(position, _)| *position == self.selections.newest_anchor().head());
+        if current_brackets_surround.is_none()
+            || current_brackets_surround != previous_brackets_surround
+        {
+            if requested_here {
+                self.signature_help_state.popover = None;
+                return false;
             }
-            (Some(_), None) => {
-                self.signature_help_state
-                    .hide(SignatureHelpHiddenBy::AutoClose);
-                false
-            }
-            (None, Some(_)) => true,
-            (Some(previous), Some(current)) => {
-                let condition = self.signature_help_state.hidden_by_selection()
-                    || previous != current
-                    || (previous == current && self.signature_help_state.is_shown());
-                if !condition {
-                    self.signature_help_state
-                        .hide(SignatureHelpHiddenBy::AutoClose);
-                }
-                condition
-            }
+            self.signature_help_state
+                .hide(SignatureHelpHiddenBy::AutoClose);
+            return current_brackets_surround.is_some();
         }
+        !requested_here
+            && (self.signature_help_state.hidden_by_selection()
+                || self.signature_help_state.is_active())
     }
 
     pub fn show_signature_help(
@@ -180,23 +160,38 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_rename.is_some() || self.has_visible_completions_menu() {
+        if !self.is_focused(window)
+            || self.pending_rename.is_some()
+            || self.has_visible_completions_menu()
+        {
+            self.hide_signature_help(cx, SignatureHelpHiddenBy::AutoClose);
             return;
         }
 
-        // If there's an already running signature
-        // help task, this will drop it.
-        self.signature_help_state.task = None;
-
-        let position = self.selections.newest_anchor().head();
+        let selection = self.selections.newest_anchor();
+        let position = selection.head();
+        let tail = selection.tail();
         let Some((buffer, buffer_position)) =
             self.buffer.read(cx).text_anchor_for_position(position, cx)
         else {
+            self.hide_signature_help(cx, SignatureHelpHiddenBy::AutoClose);
             return;
         };
         let Some(lsp_store) = self.project().map(|p| p.read(cx).lsp_store()) else {
+            self.hide_signature_help(cx, SignatureHelpHiddenBy::AutoClose);
             return;
         };
+        let documentation = self.project().and_then(|project| {
+            project::lsp_store::DocumentationContext::capture(project, &buffer, cx)
+        });
+        let version = buffer.read(cx).version();
+        // A tab can lose and regain focus while the same request is in flight.
+        if self.signature_help_state.blur_subscription.is_none() {
+            self.signature_help_state.blur_subscription =
+                Some(cx.on_blur(&self.focus_handle, window, |editor, _, cx| {
+                    editor.hide_signature_help(cx, SignatureHelpHiddenBy::AutoClose);
+                }));
+        }
         let lsp_task = lsp_store.update(cx, |lsp_store, cx| {
             lsp_store.signature_help(&buffer, buffer_position, cx)
         });
@@ -208,8 +203,9 @@ impl Editor {
             0
         };
 
-        self.signature_help_state
-            .set_task(cx.spawn_in(window, async move |editor, cx| {
+        self.signature_help_state.set_task(
+            position,
+            cx.spawn_in(window, async move |editor, cx| {
                 if signature_help_delay_ms > 0 {
                     cx.background_executor()
                         .timer(Duration::from_millis(signature_help_delay_ms))
@@ -219,30 +215,40 @@ impl Editor {
                 let signature_help = lsp_task.await;
 
                 editor
-                    .update(cx, |editor, cx| {
+                    .update_in(cx, |editor, window, cx| {
+                        let selection = editor.selections.newest_anchor();
+                        let snapshot = editor.buffer.read(cx).snapshot(cx);
+                        let cursor = editor
+                            .buffer
+                            .read(cx)
+                            .text_anchor_for_position(selection.head(), cx);
+                        if !editor.is_focused(window)
+                            || editor.pending_rename.is_some()
+                            || editor.has_visible_completions_menu()
+                            || selection.tail().to_offset(&snapshot) != tail.to_offset(&snapshot)
+                            || buffer.read(cx).version() != version
+                            || documentation
+                                .as_ref()
+                                .is_some_and(|request| !request.current(cx))
+                            || cursor != Some((buffer.clone(), buffer_position))
+                        {
+                            editor.hide_signature_help(cx, SignatureHelpHiddenBy::AutoClose);
+                            return;
+                        }
                         let Some(mut signature_help) =
                             signature_help.unwrap_or_default().into_iter().next()
                         else {
-                            editor
-                                .signature_help_state
-                                .hide(SignatureHelpHiddenBy::AutoClose);
+                            editor.hide_signature_help(cx, SignatureHelpHiddenBy::AutoClose);
                             return;
                         };
 
-                        if let Some(language) = language {
-                            for signature in &mut signature_help.signatures {
-                                let highlights = language
-                                    .highlight_text(
-                                        signature.label.as_str(),
-                                        0..signature.label.len(),
-                                    )
-                                    .flat_map(|(range, highlight_id)| {
-                                        Some((range, *cx.theme().syntax().get(highlight_id)?))
-                                    });
-                                signature.highlights =
-                                    combine_highlights(signature.highlights.clone(), highlights)
-                                        .collect();
-                            }
+                        if language
+                            .as_ref()
+                            .is_some_and(|language| language.name() == "Java")
+                            && let Some(jdt) =
+                                crate::completions::java::server(editor.project(), &buffer, cx)
+                        {
+                            signature_help.refine_jdt_call(jdt, buffer.read(cx), buffer_position);
                         }
                         let settings = ThemeSettings::get_global(cx);
                         let style = TextStyle {
@@ -259,33 +265,29 @@ impl Editor {
                         let signatures = signature_help
                             .signatures
                             .into_iter()
-                            .map(|s| SignatureHelp {
-                                label: s.label,
-                                documentation: s.documentation,
-                                highlights: s.highlights,
-                                active_parameter: s.active_parameter,
-                                parameter_documentation: s
-                                    .active_parameter
-                                    .and_then(|idx| s.parameters.get(idx))
-                                    .and_then(|param| param.documentation.clone()),
+                            .map(|signature| {
+                                SignatureHelp::from_project(signature, language.as_ref(), cx)
                             })
                             .collect::<Vec<_>>();
 
                         if signatures.is_empty() {
-                            editor
-                                .signature_help_state
-                                .hide(SignatureHelpHiddenBy::AutoClose);
+                            editor.hide_signature_help(cx, SignatureHelpHiddenBy::AutoClose);
                             return;
                         }
 
-                        let current_signature = signature_help
-                            .active_signature
-                            .min(signatures.len().saturating_sub(1));
+                        let chosen = editor
+                            .signature_help_state
+                            .popover
+                            .as_ref()
+                            .and_then(|popover| popover.chosen_signature(&signatures));
+                        let current_signature = chosen.unwrap_or(signature_help.active_signature);
 
                         let signature_help_popover = SignatureHelpPopover {
                             style,
                             signatures,
                             current_signature,
+                            automatic_signature: chosen.is_none().then_some(current_signature),
+                            rendered_signature: None,
                             scroll_handle,
                         };
                         editor
@@ -294,20 +296,22 @@ impl Editor {
                         cx.notify();
                     })
                     .ok();
-            }));
+            }),
+        );
     }
 }
 
 #[derive(Default, Debug)]
 pub struct SignatureHelpState {
-    task: Option<Task<()>>,
+    task: Option<(Anchor, Task<()>)>,
+    blur_subscription: Option<Subscription>,
     popover: Option<SignatureHelpPopover>,
     hidden_by: Option<SignatureHelpHiddenBy>,
 }
 
 impl SignatureHelpState {
-    fn set_task(&mut self, task: Task<()>) {
-        self.task = Some(task);
+    fn set_task(&mut self, position: Anchor, task: Task<()>) {
+        self.task = Some((position, task));
         self.hidden_by = None;
     }
 
@@ -321,15 +325,20 @@ impl SignatureHelpState {
     }
 
     fn set_popover(&mut self, popover: SignatureHelpPopover) {
+        self.task = None;
         self.popover = Some(popover);
         self.hidden_by = None;
     }
 
     fn hide(&mut self, hidden_by: SignatureHelpHiddenBy) {
-        if self.hidden_by.is_none() {
-            self.popover = None;
-            self.hidden_by = Some(hidden_by);
-        }
+        self.task = None;
+        self.blur_subscription = None;
+        self.popover = None;
+        self.hidden_by.get_or_insert(hidden_by);
+    }
+
+    fn is_active(&self) -> bool {
+        self.is_shown() || self.task.is_some()
     }
 
     fn hidden_by_selection(&self) -> bool {
@@ -350,7 +359,7 @@ impl SignatureHelpState {
 #[cfg(test)]
 impl SignatureHelpState {
     pub fn task(&self) -> Option<&Task<()>> {
-        self.task.as_ref()
+        self.task.as_ref().map(|(_, task)| task)
     }
 }
 
@@ -360,7 +369,46 @@ pub struct SignatureHelp {
     documentation: Option<Entity<Markdown>>,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     active_parameter: Option<usize>,
+    active_parameter_start: Option<usize>,
     parameter_documentation: Option<Entity<Markdown>>,
+}
+
+impl SignatureHelp {
+    fn from_project(
+        signature: SignatureHelpData,
+        language: Option<&Arc<Language>>,
+        cx: &App,
+    ) -> Self {
+        let active = signature.highlights.first().cloned();
+        let highlights = if let Some(language) = language {
+            let syntax = language
+                .highlight_text(signature.label.as_str(), 0..signature.label.len())
+                .filter_map(|(range, id)| Some((range, *cx.theme().syntax().get(id)?)));
+            combine_highlights(signature.highlights, syntax)
+                .map(|(range, mut style)| {
+                    if let Some((parameter, highlight)) = &active
+                        && parameter.contains(&range.start)
+                    {
+                        style.font_weight = highlight.font_weight;
+                    }
+                    (range, style)
+                })
+                .collect()
+        } else {
+            signature.highlights
+        };
+        Self {
+            label: signature.label,
+            documentation: signature.documentation,
+            highlights,
+            active_parameter: signature.active_parameter,
+            active_parameter_start: active.map(|(range, _)| range.start),
+            parameter_documentation: signature
+                .active_parameter
+                .and_then(|index| signature.parameters.get(index))
+                .and_then(|parameter| parameter.documentation.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -368,10 +416,31 @@ pub struct SignatureHelpPopover {
     pub style: TextStyle,
     pub signatures: Vec<SignatureHelp>,
     pub current_signature: usize,
+    automatic_signature: Option<usize>,
+    rendered_signature: Option<usize>,
     scroll_handle: ScrollHandle,
 }
 
 impl SignatureHelpPopover {
+    fn chosen_signature(&self, updated: &[SignatureHelp]) -> Option<usize> {
+        if self.automatic_signature == Some(self.current_signature) {
+            return None;
+        }
+        // LSP has no stable overload ID. An ambiguous label cannot identify the
+        // user's choice after a reorder, and old documentation may be stale.
+        let label = &self.signatures.get(self.current_signature)?.label;
+        let unique_index = |signatures: &[SignatureHelp]| {
+            let mut matching = signatures
+                .iter()
+                .enumerate()
+                .filter(|(_, signature)| &signature.label == label);
+            let (index, _) = matching.next()?;
+            matching.next().is_none().then_some(index)
+        };
+        unique_index(&self.signatures)?;
+        unique_index(updated)
+    }
+
     pub fn render(
         &mut self,
         max_size: Size<Pixels>,
@@ -382,23 +451,41 @@ impl SignatureHelpPopover {
             return div().into_any_element();
         };
 
+        let label = StyledText::new(signature.label.clone())
+            .with_default_highlights(&self.style, signature.highlights.iter().cloned());
+        let mut container = div();
+        if self.rendered_signature.replace(self.current_signature) != Some(self.current_signature) {
+            self.scroll_handle.set_offset(Default::default());
+            if let Some(start) = signature.active_parameter_start {
+                // Wrapping depends on the actual popup width. Reveal the active
+                // line once after layout so manual scrolling remains possible.
+                let layout = label.layout().clone();
+                let scroll = self.scroll_handle.clone();
+                container = container.on_children_prepainted(move |_, window, cx| {
+                    if let Some(position) = layout.position_for_index(start) {
+                        let overflow = position.y + layout.line_height() - scroll.bounds().bottom();
+                        if overflow > Pixels::ZERO {
+                            let mut offset = scroll.offset();
+                            offset.y -= overflow;
+                            scroll.set_offset(offset);
+                            window.defer(cx, |window, _| window.refresh());
+                        }
+                    }
+                });
+            }
+        }
         let editor = cx.weak_entity();
         let main_content = div()
             .occlude()
             .p_2()
             .child(
-                div()
+                container
                     .id("signature_help_container")
                     .overflow_y_scroll()
                     .max_w(max_size.width)
                     .max_h(max_size.height)
                     .track_scroll(&self.scroll_handle)
-                    .child(
-                        StyledText::new(signature.label.clone()).with_default_highlights(
-                            &self.style,
-                            signature.highlights.iter().cloned(),
-                        ),
-                    )
+                    .child(label)
                     .when_some(
                         signature.parameter_documentation.clone(),
                         |this, param_doc| {

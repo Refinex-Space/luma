@@ -1,8 +1,12 @@
+mod signature;
+
 use crate::{java_project::parse_java_uri, java_runtime::JDTLS};
 use anyhow::{Context as _, Result, bail, ensure};
 use i18n::t;
 use lsp::{CodeActionParams, CodeActionProviderCapability, LanguageServer, LanguageServerId};
 use serde_json::{Value, json};
+use signature::signature_form;
+pub use signature::{SignatureDraft, SignatureField, SignatureParameter};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 // Keep WorkspaceEdit on the wire until Plan checks the unnormalized URIs,
@@ -31,6 +35,12 @@ query!(ListMethods, "java/listOverridableMethods");
 query!(AddMethods, "java/addOverridableMethods");
 query!(ListAccessors, "java/resolveUnimplementedAccessors");
 query!(GenerateAccessors, "java/generateAccessors");
+query!(CheckEquality, "java/checkHashCodeEqualsStatus");
+query!(GenerateEquality, "java/generateHashCodeEquals");
+query!(CheckToString, "java/checkToStringStatus");
+query!(GenerateToString, "java/generateToString");
+query!(CheckDelegates, "java/checkDelegateMethodsStatus");
+query!(GenerateDelegates, "java/generateDelegateMethods");
 query!(CheckInterface, "java/checkExtractInterfaceStatus");
 query!(MoveDestinations, "java/getMoveDestinations");
 query!(Move, "java/move");
@@ -73,6 +83,12 @@ pub struct Candidate {
     origin: Arc<Origin>,
 }
 
+impl Candidate {
+    pub(super) fn enabled(&self) -> bool {
+        self.raw["disabled"].is_null()
+    }
+}
+
 #[derive(Clone)]
 pub struct Field {
     pub label: String,
@@ -91,10 +107,13 @@ pub struct Form {
 
 #[derive(Clone)]
 enum Operation {
-    Signature(Value),
+    Signature(Box<SignatureDraft>),
     Constructors { count: usize },
     Methods,
     Accessors,
+    Equality { regenerate: bool },
+    ToString { regenerate: bool },
+    Delegates,
     Interface { destination: Value },
     MoveFile,
     MoveMethod,
@@ -337,6 +356,34 @@ fn move_params(params: &CodeActionParams, file: bool) -> Value {
     }
 }
 
+fn selectable_member(member: &Value, field: bool) -> Result<String> {
+    text(&member["bindingKey"])?;
+    ensure!(member["isField"].as_bool() == Some(field), incomplete());
+    let name = if field {
+        text(&member["name"])?.to_owned()
+    } else {
+        method_display(member)?
+    };
+    Ok(format!("{} {name}", text(&member["type"])?))
+}
+
+fn delegate_form(origin: Arc<Origin>, info: &Value) -> Result<Form> {
+    let mut form = Form::new(origin, Operation::Delegates);
+    for group in array(&info["delegateFields"])? {
+        let field = &group["field"];
+        let label = selectable_member(field, true)?;
+        for method in array(&group["delegateMethods"])? {
+            ensure!(form.items.len() < MAX_CHOICES, incomplete());
+            text(&method["bindingKey"])?;
+            form.add(
+                format!("{label} · {}", method_display(method)?),
+                &json!({"field":field, "delegateMethod":method}),
+            );
+        }
+    }
+    Ok(form)
+}
+
 async fn prepare_form(
     server: &LanguageServer,
     candidate: &Candidate,
@@ -355,6 +402,9 @@ async fn prepare_form(
         ("java.action.generateConstructorsPrompt", [context]) => ("constructors", context, &[][..]),
         ("java.action.overrideMethodsPrompt", [context]) => ("overrides", context, &[][..]),
         ("java.action.generateAccessorsPrompt", [context]) => ("accessors", context, &[][..]),
+        ("java.action.hashCodeEqualsPrompt", [context]) => ("equality", context, &[][..]),
+        ("java.action.generateToStringPrompt", [context]) => ("toString", context, &[][..]),
+        ("java.action.generateDelegateMethodsPrompt", [context]) => ("delegates", context, &[][..]),
         _ => bail!(unsupported()),
     };
     // Rebuild requests using the original context. No URI, selection or
@@ -449,6 +499,37 @@ async fn prepare_form(
                 );
             }
             form
+        }
+        ("equality", "source.generate.hashCodeEquals", []) => {
+            let info = request::<CheckEquality>(server, json!(params), timeout).await?;
+            let existing = array(&info["existingMethods"])?;
+            for name in existing {
+                text(name)?;
+            }
+            let mut form = Form::new(
+                origin,
+                Operation::Equality {
+                    regenerate: !existing.is_empty(),
+                },
+            );
+            for field in array(&info["fields"])? {
+                form.add(selectable_member(field, true)?, field);
+            }
+            form
+        }
+        ("toString", "source.generate.toString", []) => {
+            let info = request::<CheckToString>(server, json!(params), timeout).await?;
+            let regenerate = info["exists"].as_bool().context(incomplete())?;
+            let mut form = Form::new(origin, Operation::ToString { regenerate });
+            for member in array(&info["fields"])? {
+                let field = member["isField"].as_bool().context(incomplete())?;
+                form.add(selectable_member(member, field)?, member);
+            }
+            form
+        }
+        ("delegates", "source.generate.delegateMethods", []) => {
+            let info = request::<CheckDelegates>(server, json!(params), timeout).await?;
+            delegate_form(origin, &info)?
         }
         ("extractInterface", "refactor.extract.interface", []) => {
             let info = request::<CheckInterface>(server, json!(params), timeout).await?;
@@ -567,6 +648,13 @@ impl Form {
         self.items.push(item.clone());
     }
 
+    pub fn replaces_existing_methods(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::Equality { regenerate: true } | Operation::ToString { regenerate: true }
+        )
+    }
+
     pub fn initial_selection(&self) -> Vec<usize> {
         self.items
             .iter()
@@ -577,6 +665,9 @@ impl Form {
                         (index == 0 && count == 1) || item["isSelected"] == true
                     }
                     Operation::Methods => item["unimplemented"] == true,
+                    Operation::Equality { .. } | Operation::ToString { .. } => {
+                        item["isSelected"] == true
+                    }
                     _ => false,
                 };
                 selected.then_some(index)
@@ -613,208 +704,6 @@ fn identifier(name: &str) -> bool {
             .any(|keyword| keyword == name)
 }
 
-fn visibility(value: &str) -> bool {
-    matches!(value, "" | "public" | "protected" | "private")
-}
-
-fn signature_form(origin: Arc<Origin>, info: Value) -> Result<Form> {
-    let method = text(&info["methodName"])?;
-    let modifier = info["modifier"].as_str().context(incomplete())?;
-    let handle = text(&info["methodIdentifier"])?;
-    let source = origin
-        .params
-        .text_document
-        .uri
-        .to_file_path()
-        .ok()
-        .context(incomplete())?;
-    let file = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context(incomplete())?;
-    ensure!(
-        identifier(method)
-            && visibility(modifier)
-            && handle
-                .split_once(&format!("{{{file}["))
-                .and_then(|(_, part)| part.split('~').nth(1))
-                == Some(method),
-        incomplete()
-    );
-    let mut parameters = Vec::new();
-    for (index, param) in array(&info["parameters"])?.iter().enumerate() {
-        let name = text(&param["name"])?;
-        let ty = text(&param["type"])?;
-        ensure!(
-            identifier(name)
-                && param["originalIndex"] == index
-                && param["defaultValue"].is_string(),
-            incomplete()
-        );
-        parameters.push(format!("#{} {ty} {name}", index + 1));
-    }
-    for exception in array(&info["exceptions"])? {
-        text(&exception["type"])?;
-        text(&exception["typeHandleIdentifier"])?;
-    }
-    let parameters = parameters.join(", ");
-    ensure!(parameters.len() <= MAX_FIELD, incomplete());
-    let fields = vec![
-        Field {
-            label: t("Name").into(),
-            value: method.into(),
-        },
-        Field {
-            label: t("Visibility").into(),
-            value: modifier.into(),
-        },
-        Field {
-            label: t("Return type").into(),
-            value: text(&info["returnType"])?.into(),
-        },
-        Field {
-            label: t("Parameters in order · #1 Type name, Type newName = value").into(),
-            value: parameters,
-        },
-    ];
-    let mut form = Form::new(origin, Operation::Signature(info));
-    form.fields = fields;
-    Ok(form)
-}
-
-// A comma inside a generic type, string or argument list is not a parameter
-// separator. Leave Java name binding and type compatibility to JDT.
-fn parameter_rows(value: &str) -> Result<Vec<&str>> {
-    if value.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut rows = Vec::new();
-    let mut closing = Vec::new();
-    let mut quote = None;
-    let mut escaped = false;
-    let mut start = 0;
-    for (offset, ch) in value.char_indices() {
-        if let Some(end) = quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == end {
-                quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' => quote = Some(ch),
-            '<' => closing.push('>'),
-            '[' => closing.push(']'),
-            '(' => closing.push(')'),
-            '>' | ']' | ')' => ensure!(closing.pop() == Some(ch), invalid()),
-            ';' | '{' | '}' | '\\' | '/' => bail!(invalid()),
-            ',' if closing.is_empty() => {
-                rows.push(value.get(start..offset).context(invalid())?.trim());
-                start = offset + 1;
-            }
-            _ => {}
-        }
-    }
-    ensure!(closing.is_empty() && quote.is_none(), invalid());
-    rows.push(value.get(start..).context(invalid())?.trim());
-    ensure!(rows.len() <= 255, invalid());
-    Ok(rows)
-}
-
-fn java_type(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || "_$.,<>?[] ".contains(ch))
-}
-
-fn parameters(original: &[Value], value: &str) -> Result<Vec<Value>> {
-    let mut indices = BTreeSet::new();
-    let mut names = BTreeSet::new();
-    let rows = parameter_rows(value)?;
-    let mut result = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        // User-facing ordinals start at one. JDT uses zero-based indices to
-        // preserve argument identity across reordering, renames and removal.
-        let (declaration, mut parameter) = if let Some(existing) = row.strip_prefix('#') {
-            let (number, declaration) = existing.split_once(' ').context(invalid())?;
-            let ordinal = number
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .context(invalid())?;
-            ensure!(indices.insert(ordinal), invalid());
-            (
-                declaration,
-                original.get(ordinal).context(invalid())?.clone(),
-            )
-        } else {
-            let (declaration, default) = row.split_once('=').context(invalid())?;
-            let default = default.trim();
-            ensure!(!default.is_empty(), invalid());
-            (
-                declaration,
-                json!({"originalIndex": -1, "defaultValue": default}),
-            )
-        };
-        let (ty, name) = declaration.trim().rsplit_once(' ').context(invalid())?;
-        let ty = ty.trim();
-        ensure!(
-            identifier(name)
-                && names.insert(name)
-                && java_type(ty)
-                && ty != "void"
-                && (!ty.ends_with("...") || index + 1 == rows.len()),
-            invalid()
-        );
-        parameter["type"] = json!(ty);
-        parameter["name"] = json!(name);
-        result.push(parameter);
-    }
-    Ok(result)
-}
-
-fn signature_arguments(info: &Value, values: &[&str]) -> Result<Value> {
-    let &[name, modifier, return_type, rows] = values else {
-        bail!(invalid())
-    };
-    ensure!(
-        identifier(name)
-            && visibility(modifier)
-            && java_type(return_type)
-            && parameter_rows(return_type)?.len() == 1,
-        invalid()
-    );
-    let handle = text(&info["methodIdentifier"])?;
-    let original = text(&info["methodName"])?;
-    if handle.contains(&format!("[{original}~{original}")) && info["returnType"] == "void" {
-        ensure!(name == original && return_type == "void", invalid());
-    }
-    let parameters = parameters(array(&info["parameters"])?, rows)?;
-    ensure!(
-        name != original
-            || info["modifier"] != modifier
-            || info["returnType"] != return_type
-            || info["parameters"].as_array() != Some(&parameters),
-        invalid()
-    );
-    // JDT's last flag only adds a blank confirmation annotation. Luma always
-    // previews the complete WorkspaceEdit and asks before committing it.
-    Ok(json!([
-        handle,
-        false,
-        name,
-        modifier,
-        return_type,
-        parameters,
-        info["exceptions"],
-        false
-    ]))
-}
-
 fn submission(form: &Form, values: &[String], selected: Vec<usize>) -> Result<Value> {
     let params = &form.origin.params;
     ensure!(
@@ -827,8 +716,9 @@ fn submission(form: &Form, values: &[String], selected: Vec<usize>) -> Result<Va
     let values = values.iter().map(|value| value.trim()).collect::<Vec<_>>();
     let items = form.selection(selected)?;
     match &form.operation {
-        Operation::Signature(info) => {
-            let arguments = signature_arguments(info, &values)?;
+        Operation::Signature(draft) => {
+            ensure!(values.is_empty() && items.is_empty(), invalid());
+            let arguments = draft.arguments()?;
             Ok(
                 json!({"command": "changeSignature", "context": params, "commandArguments": arguments}),
             )
@@ -854,6 +744,22 @@ fn submission(form: &Form, values: &[String], selected: Vec<usize>) -> Result<Va
         }
         Operation::Methods => Ok(json!({"context": params, "overridableMethods": items})),
         Operation::Accessors => Ok(json!({"context": params, "accessors": items})),
+        Operation::Equality { regenerate } => {
+            Ok(json!({"context":params,"fields":items,"regenerate":regenerate}))
+        }
+        Operation::ToString { .. } => Ok(json!({"context":params,"fields":items})),
+        Operation::Delegates => {
+            // Two different fields can offer the same method. A Java class
+            // cannot implement both delegations with the same signature.
+            let mut signatures = BTreeSet::new();
+            for item in &items {
+                ensure!(
+                    signatures.insert(method_display(&item["delegateMethod"])?),
+                    t("Choose only one delegate for each method signature.")
+                );
+            }
+            Ok(json!({"context":params,"delegateEntries":items}))
+        }
         Operation::MoveFile | Operation::MoveMethod => {
             let &[destination] = items.as_slice() else {
                 bail!(invalid())
@@ -947,6 +853,15 @@ pub(super) async fn submit(
         }
         Operation::Accessors => {
             workspace_edit(request::<GenerateAccessors>(server, input.clone(), timeout).await?)?
+        }
+        Operation::Equality { .. } => {
+            workspace_edit(request::<GenerateEquality>(server, input.clone(), timeout).await?)?
+        }
+        Operation::ToString { .. } => {
+            workspace_edit(request::<GenerateToString>(server, input.clone(), timeout).await?)?
+        }
+        Operation::Delegates => {
+            workspace_edit(request::<GenerateDelegates>(server, input.clone(), timeout).await?)?
         }
     };
     check_resource(form, &input, &edit)?;
@@ -1061,6 +976,157 @@ mod tests {
         }
     }
 
+    #[test]
+    fn generate_delegates_rejects_duplicate_signatures_and_incomplete_bindings() {
+        let entry = |name: &str| {
+            json!({
+                "field":{"name":name,"type":"String","bindingKey":name,"isField":true},
+                "delegateMethods":[{"bindingKey":"String.isEmpty","name":"isEmpty","parameters":[]}]
+            })
+        };
+        let mut info = json!({"delegateFields":[entry("from"),entry("to")]});
+        let form = delegate_form(origin(), &info).expect("delegates");
+        assert!(submission(&form, &[], vec![0, 1]).is_err());
+        let payload = submission(&form, &[], vec![1]).expect("one candidate");
+        assert_eq!(payload["delegateEntries"][0]["field"]["name"], "to");
+        info["delegateFields"][1]["delegateMethods"][0]["bindingKey"] = Value::Null;
+        assert!(delegate_form(origin(), &info).is_err());
+        let mut equality = Form::new(origin(), Operation::Equality { regenerate: true });
+        equality.add("field".into(), &json!({"isSelected":true}));
+        assert!(equality.replaces_existing_methods());
+        assert_eq!(
+            submission(&equality, &[], equality.initial_selection()).expect("equality")["regenerate"],
+            true
+        );
+    }
+
+    #[gpui::test]
+    async fn generate_members_keeps_the_original_context_and_only_selected_bindings(
+        cx: &mut TestAppContext,
+    ) {
+        for (kind, prompt, check, generate) in [
+            (
+                "source.generate.hashCodeEquals",
+                "java.action.hashCodeEqualsPrompt",
+                "java/checkHashCodeEqualsStatus",
+                "java/generateHashCodeEquals",
+            ),
+            (
+                "source.generate.toString",
+                "java.action.generateToStringPrompt",
+                "java/checkToStringStatus",
+                "java/generateToString",
+            ),
+            (
+                "source.generate.delegateMethods",
+                "java.action.generateDelegateMethodsPrompt",
+                "java/checkDelegateMethodsStatus",
+                "java/generateDelegateMethods",
+            ),
+        ] {
+            let (client, server) = jdt(cx);
+            let origin = origin();
+            let params = &origin.params;
+            let mut candidate = Candidate {
+                title: "Generate".into(),
+                kind: kind.into(),
+                origin: origin.clone(),
+                raw: json!({"title":"Generate","kind":kind,"command":{"command":prompt,"arguments":[params]}}),
+            };
+            let field = json!({"bindingKey":"LAccount;.name)Ljava/lang/String;","name":"name","isField":true,"type":"String","isSelected":true});
+            let other = json!({"bindingKey":"LAccount;.value)I","name":"value","isField":true,"type":"int","isSelected":false});
+            let method = json!({"bindingKey":"Ljava/lang/String;.isEmpty()Z","name":"isEmpty","parameters":[]});
+            let status = match check {
+                "java/checkHashCodeEqualsStatus" => {
+                    json!({"type":"Account","fields":[field,other],"existingMethods":[]})
+                }
+                "java/checkToStringStatus" => {
+                    json!({"type":"Account","fields":[field,other],"exists":false})
+                }
+                _ => json!({"delegateFields":[{"field":field,"delegateMethods":[method]}]}),
+            };
+            macro_rules! handler {
+                ($ty:ident,$wire:literal,$expected:expr,$reply:expr) => {{
+                    query!($ty, $wire);
+                    let expected = $expected;
+                    let reply = $reply;
+                    server.set_request_handler::<$ty, _, _>(move |value, _| {
+                        assert_eq!(value, expected);
+                        let reply = reply.clone();
+                        async move { Ok(reply) }
+                    });
+                }};
+            }
+            match check {
+                "java/checkHashCodeEqualsStatus" => handler!(
+                    CheckHash,
+                    "java/checkHashCodeEqualsStatus",
+                    json!(params),
+                    status
+                ),
+                "java/checkToStringStatus" => {
+                    handler!(CheckText, "java/checkToStringStatus", json!(params), status)
+                }
+                _ => handler!(
+                    CheckMethods,
+                    "java/checkDelegateMethodsStatus",
+                    json!(params),
+                    status
+                ),
+            }
+            let edit = json!({"changes":{(params.text_document.uri.as_str()):[{"range":params.range,"newText":"generated"}]}});
+            match generate {
+                "java/generateHashCodeEquals" => handler!(
+                    Hash,
+                    "java/generateHashCodeEquals",
+                    json!({"context":params,"fields":[field],"regenerate":false}),
+                    edit.clone()
+                ),
+                "java/generateToString" => handler!(
+                    Text,
+                    "java/generateToString",
+                    json!({"context":params,"fields":[field]}),
+                    edit.clone()
+                ),
+                _ => handler!(
+                    Methods,
+                    "java/generateDelegateMethods",
+                    json!({"context":params,"delegateEntries":[{"field":field,"delegateMethod":method}]}),
+                    edit.clone()
+                ),
+            }
+            let Resolution::Form(form) = resolve(&client, params, &candidate, TIMEOUT)
+                .await
+                .expect(kind)
+            else {
+                panic!("expected member selection")
+            };
+            assert_eq!(
+                form.choices.len(),
+                if generate == "java/generateDelegateMethods" {
+                    1
+                } else {
+                    2
+                }
+            );
+            assert!(
+                form.choices
+                    .first()
+                    .is_some_and(|label| label.contains("name"))
+            );
+            assert!(submission(&form, &[], vec![]).is_err());
+            assert!(submission(&form, &[], vec![0, 0]).is_err());
+            assert_eq!(
+                submit(&client, params, &form, Vec::new(), vec![0], TIMEOUT)
+                    .await
+                    .expect("confirm"),
+                edit
+            );
+            candidate.raw["command"]["arguments"][0]["range"]["end"]["character"] = json!(99);
+            assert!(resolve(&client, params, &candidate, TIMEOUT).await.is_err());
+        }
+    }
+
     #[gpui::test]
     async fn binds_generators_to_the_original_document_and_selection(cx: &mut TestAppContext) {
         let (client, server) = jdt(cx);
@@ -1116,58 +1182,166 @@ mod tests {
         assert!(resolve(&client, params, &candidate, TIMEOUT).await.is_err());
     }
 
-    #[test]
-    fn preserves_signature_parameter_identity_and_defaults() -> Result<()> {
-        let info = json!({
+    fn signature_info() -> Value {
+        json!({
             "methodIdentifier":"=project/src<{Account.java[Account~find~I~QString;",
             "methodName":"find","modifier":"","returnType":"String",
             "parameters":[
-                {"type":"int","name":"id","originalIndex":0,"defaultValue":""},
-                {"type":"String","name":"key","originalIndex":1,"defaultValue":""}
+                {"type":"int","name":"id","originalIndex":0,"defaultValue":"","bindingKey":"first"},
+                {"type":"String","name":"key","originalIndex":1,"defaultValue":"null"}
             ],
             "exceptions":[{"type":"java.io.IOException","typeHandleIdentifier":"=java/IOException"}]
+        })
+    }
+
+    #[test]
+    fn preserves_signature_parameter_identity_and_defaults() -> Result<()> {
+        let info = signature_info();
+        let mut form = signature_form(origin(), info.clone())?;
+        assert!(form.is_signature());
+        assert!(form.fields.is_empty() && form.initial_selection().is_empty());
+        assert!(submission(&form, &[], vec![]).is_err());
+
+        let mut draft = form.signature().expect("signature").clone();
+        draft.parameters.swap(0, 1);
+        let renamed = draft.parameters.last_mut().expect("id");
+        renamed.parameter_type = "long".into();
+        renamed.name = "index".into();
+        draft.parameters.push(SignatureParameter {
+            parameter_type: "Map<String, List<Integer>>".into(),
+            name: "options".into(),
+            default_value: "Map.of(\"one,two\", List.of(1, 2))".into(),
+            ..Default::default()
         });
-        let form = signature_form(origin(), info.clone())?;
-        let mut values = form
-            .fields
-            .iter()
-            .map(|field| field.value.clone())
-            .collect::<Vec<_>>();
-        assert!(submission(&form, &values, vec![]).is_err());
-        let rows = values.last_mut().expect("parameter field");
-        assert_eq!(rows, "#1 int id, #2 String key");
-        *rows =
-            "#2 String key, #1 long index, Map<String, Integer> options = Map.of(\"one,two\", 1)"
-                .into();
-        let payload = submission(&form, &values, vec![])?;
+        assert_eq!(
+            draft.preview(),
+            "String find(String key, long index, Map<String, List<Integer>> options) throws java.io.IOException"
+        );
+        form.set_signature(draft)?;
+        assert!(submission(&form, &["#1 int n".into()], vec![]).is_err());
+        assert!(submission(&form, &[], vec![0]).is_err());
+        let payload = submission(&form, &[], vec![])?;
         let arguments = &payload["commandArguments"];
         assert_eq!(arguments[0], info["methodIdentifier"]);
         assert_eq!(
             arguments[5],
             json!([
-                {"type":"String","name":"key","originalIndex":1,"defaultValue":""},
-                {"type":"long","name":"index","originalIndex":0,"defaultValue":""},
-                {"type":"Map<String, Integer>","name":"options","originalIndex":-1,"defaultValue":"Map.of(\"one,two\", 1)"}
+                {"type":"String","name":"key","originalIndex":1,"defaultValue":"null"},
+                {"type":"long","name":"index","originalIndex":0,"defaultValue":"","bindingKey":"first"},
+                {"type":"Map<String, List<Integer>>","name":"options","originalIndex":-1,"defaultValue":"Map.of(\"one,two\", List.of(1, 2))"}
             ])
         );
         assert_eq!(arguments[6], info["exceptions"]);
-        for bad in [
-            "#0 int n",
-            "#3 int n",
-            "#1 int n, #1 int i",
-            "#1 long n, #2 String n",
-            "#2 String name = null",
-            "boolean value",
-            "boolean true = true",
-            "int i = ",
-            "int x = (0",
-            "int i = 0;",
-        ] {
-            assert!(
-                signature_arguments(&info, &["find", "public", "String", bad]).is_err(),
+        Ok(())
+    }
+
+    #[test]
+    fn signature_rejects_malformed_rows_and_foreign_drafts() -> Result<()> {
+        let mut form = signature_form(origin(), signature_info())?;
+        let original = form.signature().expect("signature").clone();
+        let mut other = signature_form(origin(), signature_info())?;
+        let mut draft = original.clone();
+        draft.visibility = "public".into();
+        assert!(other.set_signature(draft).is_err());
+
+        let mut reject = |update: fn(&mut SignatureParameter), field| {
+            let mut draft = original.clone();
+            update(draft.parameters.first_mut().expect("id"));
+            assert_eq!(draft.validation_error().map(|error| error.0), Some(field));
+            assert!(form.set_signature(draft).is_err());
+        };
+        use SignatureField::{DefaultValue, ParameterName, ParameterType};
+        reject(|row| row.original_index = Some(2), ParameterType(0));
+        reject(|row| row.default_value = "null".into(), DefaultValue(0));
+        reject(|row| row.name = "key".into(), ParameterName(1));
+        reject(|row| row.name = "true".into(), ParameterName(0));
+        reject(|row| row.parameter_type = "void".into(), ParameterType(0));
+        reject(|row| row.parameter_type = "int...".into(), ParameterType(0));
+        reject(|row| row.parameter_type = "Map<x".into(), ParameterType(0));
+        let mut draft = original.clone();
+        draft.parameters.push(SignatureParameter {
+            name: "copy".into(),
+            ..draft.parameters.first().expect("id").clone()
+        });
+        assert!(form.set_signature(draft).is_err());
+        for bad in ["", " ", "(0", "0;", "null, 1", "a\nb", "0 //", "\""] {
+            let mut draft = original.clone();
+            draft.parameters.push(SignatureParameter {
+                name: "count".into(),
+                parameter_type: "int".into(),
+                default_value: bad.into(),
+                ..Default::default()
+            });
+            assert_eq!(
+                draft.validation_error().map(|error| error.0),
+                Some(DefaultValue(2)),
                 "{bad}"
             );
+            assert!(form.set_signature(draft).is_err());
         }
+        assert_eq!(form.signature(), Some(&original));
+
+        let mut draft = original;
+        draft.name = "lookup".into();
+        draft.visibility = "private".into();
+        draft.return_type = "List<Map<String, Integer>>".into();
+        draft.parameters.remove(0);
+        draft.parameters.first_mut().expect("key").parameter_type = "String...".into();
+        form.set_signature(draft)?;
+        let payload = submission(&form, &[], vec![])?;
+        let arguments = &payload["commandArguments"];
+        assert_eq!(arguments[2], "lookup");
+        assert_eq!(arguments[3], "private");
+        assert_eq!(arguments[4], "List<Map<String, Integer>>");
+        assert_eq!(
+            arguments[5],
+            json!([
+                {"type":"String...","name":"key","originalIndex":1,"defaultValue":"null"}
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn signature_checks_jdt_identity_limits_and_defaults() -> Result<()> {
+        let mut whitespace = signature_info();
+        whitespace["methodName"] = json!(" find");
+        whitespace["methodIdentifier"] =
+            json!("=project/src<{Account.java[Account~ find~I~QString;");
+        assert!(signature_form(origin(), whitespace).is_err());
+        for (field, value) in [
+            ("originalIndex", json!(-1)),
+            ("originalIndex", json!(1)),
+            ("defaultValue", Value::Null),
+            ("name", json!("class")),
+            ("type", json!("String\n")),
+        ] {
+            let mut info = signature_info();
+            info["parameters"][0][field] = value;
+            assert!(signature_form(origin(), info).is_err(), "{field}");
+        }
+        let mut info = signature_info();
+        info["exceptions"][0]["typeHandleIdentifier"] = Value::Null;
+        assert!(signature_form(origin(), info).is_err());
+        let mut form = signature_form(origin(), signature_info())?;
+        for bad in ["public\n", "static", "package-private"] {
+            let mut draft = form.signature().expect("signature").clone();
+            draft.visibility = bad.into();
+            assert!(form.set_signature(draft).is_err(), "{bad}");
+        }
+        for bad in ["", "List<", "int, String", "long...", "String\n"] {
+            let mut draft = form.signature().expect("signature").clone();
+            draft.return_type = bad.into();
+            assert!(form.set_signature(draft).is_err(), "{bad}");
+        }
+        let mut draft = form.signature().expect("signature").clone();
+        draft.parameters.push(SignatureParameter {
+            parameter_type: "int".into(),
+            name: "count".into(),
+            default_value: "0".repeat(MAX_FIELD),
+            ..Default::default()
+        });
+        assert!(form.set_signature(draft).is_err());
         Ok(())
     }
 
@@ -1179,11 +1353,22 @@ mod tests {
             "parameters":[{"type":"String[]","name":"names","originalIndex":0,"defaultValue":""}],
             "exceptions":[]
         });
-        signature_form(origin(), info.clone())?;
-        assert!(signature_arguments(&info, &["Other", "public", "void", ""]).is_err());
-        assert!(signature_arguments(&info, &["Account", "public", "String", ""]).is_err());
-        let arguments = signature_arguments(&info, &["Account", "public", "void", ""])?;
-        assert_eq!(arguments[5], json!([]));
+        let mut form = signature_form(origin(), info.clone())?;
+        let mut draft = form.signature().expect("signature").clone();
+        assert!(draft.is_constructor());
+        assert_eq!(draft.preview(), "public Account(String[] names)");
+        draft.parameters.clear();
+        draft.name = "Other".into();
+        assert!(form.set_signature(draft.clone()).is_err());
+        draft.name = "Account".into();
+        draft.return_type = "String".into();
+        assert!(form.set_signature(draft.clone()).is_err());
+        draft.return_type = "void".into();
+        form.set_signature(draft)?;
+        assert_eq!(
+            submission(&form, &[], vec![])?["commandArguments"][5],
+            json!([])
+        );
         info["methodIdentifier"] = json!("=project/src<{Else.java[Else~Account");
         assert!(signature_form(origin(), info).is_err());
         Ok(())

@@ -1,5 +1,6 @@
 mod render;
 mod replace;
+mod structural;
 
 use crate::{
     NextHistoryQuery, PreviousHistoryQuery, ReplaceAll, ReplaceNext, SearchOption, SearchOptions,
@@ -38,11 +39,41 @@ actions!(
         OpenResults,
         /// Clears the scope and file filters.
         ResetFilters,
+        /// Searches the current language by syntax tree and named captures.
+        StructuralSearch,
+        /// Previews syntax-aware edits in the current language.
+        StructuralReplace,
     ]
 );
 
 pub(crate) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(|workspace, _: &StructuralSearch, window, cx| {
+            FindDialog::open(
+                workspace,
+                false,
+                Some(OpenFindInFiles {
+                    context: SearchContext::Structural,
+                    ..Default::default()
+                }),
+                None,
+                window,
+                cx,
+            );
+        });
+        workspace.register_action(|workspace, _: &StructuralReplace, window, cx| {
+            FindDialog::open(
+                workspace,
+                true,
+                Some(OpenFindInFiles {
+                    context: SearchContext::Structural,
+                    ..Default::default()
+                }),
+                None,
+                window,
+                cx,
+            );
+        });
         workspace.register_action(|workspace, _: &FindInFiles, window, cx| {
             FindDialog::open(workspace, false, None, None, window, cx);
         });
@@ -108,7 +139,7 @@ impl SyntaxFilter {
                         SearchContext::Code => true,
                         SearchContext::Comments | SearchContext::ExceptComments => comment,
                         SearchContext::Strings | SearchContext::ExceptStrings => string,
-                        SearchContext::Anywhere => false,
+                        SearchContext::Anywhere | SearchContext::Structural => false,
                     };
                     if relevant {
                         filter.spans.push(node.byte_range());
@@ -155,6 +186,8 @@ impl SyntaxFilter {
 }
 
 struct Filter {
+    pattern: Option<Arc<language::structural::Pattern>>,
+    input: String,
     context: SearchContext,
     query: SearchQuery,
 }
@@ -317,6 +350,7 @@ struct FindDialog {
     preserve_case: bool,
     use_mask: bool,
     filter: Option<Filter>,
+    structural_inputs: Option<structural::Inputs>,
     phase: Phase,
     error: Option<SharedString>,
     generation: usize,
@@ -324,7 +358,6 @@ struct FindDialog {
     applying: Option<Task<()>>,
     confirming: bool,
     confirmation_focus: FocusHandle,
-    resume: Option<replace::Resume>,
     results: Results,
     scroll: UniformListScrollHandle,
     preview: Arc<dyn PreviewBackend>,
@@ -342,6 +375,7 @@ impl ModalView for FindDialog {
     fn on_before_dismiss(&mut self, _: &mut Window, cx: &mut Context<Self>) -> DismissDecision {
         self.search.take();
         self.applying.take();
+        self.structural_inputs = None;
         self.remember(cx);
         DismissDecision::Dismiss(true)
     }
@@ -365,6 +399,13 @@ impl FindDialog {
         if let Some(dialog) = workspace.active_modal::<Self>(cx) {
             dialog.update(cx, |dialog, cx| {
                 dialog.set_replace(replace, window, cx);
+                if seed
+                    .as_ref()
+                    .is_some_and(|seed| seed.context == SearchContext::Structural)
+                {
+                    dialog.context = SearchContext::Structural;
+                    dialog.schedule(window, cx);
+                }
                 dialog.focus_query(window, cx);
             });
             return;
@@ -435,6 +476,56 @@ impl FindDialog {
                 })
                 .unzip();
             let mut subscriptions = Vec::new();
+            if let Some(trust) = project::trusted_worktrees::TrustedWorktrees::try_get_global(cx) {
+                subscriptions.push(cx.subscribe_in(
+                    &trust,
+                    window,
+                    |dialog: &mut Self, _, event, window, cx| {
+                        if let project::trusted_worktrees::TrustedWorktreesEvent::Restricted(
+                            owner,
+                            _,
+                        ) = event
+                            && *owner == dialog.project.read(cx).worktree_store().downgrade()
+                        {
+                            dialog.clear_structural_results(window, cx);
+                        }
+                    },
+                ));
+            }
+            subscriptions.push(cx.subscribe_in(
+                &project,
+                window,
+                |dialog: &mut Self, _, event, window, cx| {
+                    if matches!(
+                        event,
+                        project::Event::RemoteIdChanged(_)
+                            | project::Event::Closed
+                            | project::Event::WorktreeRemoved(_)
+                            | project::Event::WorktreeAdded(_)
+                            | project::Event::WorktreePathsChanged { .. }
+                    ) {
+                        dialog.clear_structural_results(window, cx);
+                    }
+                },
+            ));
+            subscriptions.push(cx.observe_global_in::<settings::SettingsStore>(
+                window,
+                |dialog: &mut Self, window, cx| {
+                    if dialog.context == SearchContext::Structural
+                        && dialog.phase != Phase::Empty
+                        && (dialog.confirming
+                            || dialog.applying.is_some()
+                            || dialog.pattern_input(cx).is_err()
+                            || dialog
+                                .results
+                                .files
+                                .iter()
+                                .any(|file| !dialog.structural_current(file, cx)))
+                    {
+                        dialog.clear_structural_results(window, cx);
+                    }
+                },
+            ));
             let mut field = |placeholder, value: &str, multiline, replacement| {
                 let editor = cx.new(|cx| {
                     let mut editor = if multiline {
@@ -480,7 +571,16 @@ impl FindDialog {
                 ));
                 editor
             };
-            let query = field(ui::t("Find"), &initial, true, false);
+            let query = field(
+                if preset.context == SearchContext::Structural {
+                    ui::t("Code pattern · call($value$)")
+                } else {
+                    ui::t("Find")
+                },
+                &initial,
+                true,
+                false,
+            );
             let replacement = field(
                 ui::t("Replace"),
                 preset.replacement.as_deref().unwrap_or_default(),
@@ -516,6 +616,7 @@ impl FindDialog {
                 preserve_case: preset.preserve_case,
                 use_mask: preset.mask.is_some(),
                 filter: None,
+                structural_inputs: None,
                 phase: Phase::Empty,
                 error: None,
                 generation: 0,
@@ -523,7 +624,6 @@ impl FindDialog {
                 applying: None,
                 confirming: false,
                 confirmation_focus: cx.focus_handle(),
-                resume: None,
                 results: Results::default(),
                 scroll: UniformListScrollHandle::new(),
                 preview,
@@ -581,7 +681,10 @@ impl FindDialog {
 
     fn remember(&self, cx: &mut App) {
         let text = self.query.read(cx).text(cx);
-        if text.is_empty() || self.phase == Phase::Invalid {
+        if text.is_empty()
+            || self.phase == Phase::Invalid
+            || self.context == SearchContext::Structural
+        {
             return;
         }
         self.project.update(cx, |project, _| {
@@ -630,7 +733,11 @@ impl FindDialog {
             .collect()
     }
 
-    fn build_filter(&self, cx: &App) -> anyhow::Result<Filter> {
+    fn build_filter(
+        &self,
+        pattern: Option<Arc<language::structural::Pattern>>,
+        cx: &App,
+    ) -> anyhow::Result<Filter> {
         let root = if self.scope == Scope::Directory {
             let worktree_id = self
                 .project
@@ -655,14 +762,19 @@ impl FindDialog {
         } else {
             (PathMatcher::default(), PathMatcher::default())
         };
-        let query = self.options.build_query(
-            self.query.read(cx).text(cx),
-            include,
-            exclude,
-            false,
-            buffers,
-        )?;
+        let input = self.query.read(cx).text(cx);
+        anyhow::ensure!(
+            pattern.is_some() == (self.context == SearchContext::Structural),
+            structural::invalid()
+        );
+        let (options, seed) = match &pattern {
+            Some(pattern) => (SearchOptions::CASE_SENSITIVE, pattern.seed()),
+            None => (self.options, input.as_str()),
+        };
+        let query = options.build_query(seed, include, exclude, false, buffers)?;
         Ok(Filter {
+            input,
+            pattern,
             context: self.context,
             query: if let Some(root) = root {
                 query.with_directory(root)
@@ -682,13 +794,22 @@ impl FindDialog {
     }
 
     fn schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.schedule_with_resume(None, window, cx);
+    }
+
+    fn schedule_with_resume(
+        &mut self,
+        resume: Option<replace::Resume>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.generation += 1;
         let generation = self.generation;
         self.cancel_confirmation(cx);
         self.search.take();
         self.filter = None;
+        self.structural_inputs = None;
         self.error = None;
-        self.resume = None;
         self.results = Results::default();
         self.preview_task.take();
         self.replacement_preview = None;
@@ -698,39 +819,72 @@ impl FindDialog {
             return;
         }
 
+        if self.context == SearchContext::Structural {
+            self.structural_inputs = Some(structural::Inputs::capture(&self.project, window, cx));
+        }
         self.phase = Phase::Waiting;
         self.search = Some(cx.spawn_in(window, async move |dialog, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(95))
                 .await;
-            let Ok(Some((search, context))) = dialog.update(cx, |dialog, cx| {
-                if generation != dialog.generation {
-                    return None;
+            let Ok(input) = dialog.read_with(cx, |dialog, cx| dialog.pattern_input(cx)) else {
+                return;
+            };
+            let compiled = match input {
+                Ok(Some((language, source))) => {
+                    cx.background_spawn(async move {
+                        language::structural::Pattern::compile(language, &source)
+                            .map(|pattern| Some(Arc::new(pattern)))
+                            .map_err(|_| anyhow::anyhow!(structural::invalid()))
+                    })
+                    .await
                 }
-                cx.notify();
-                match dialog.build_filter(cx) {
-                    Err(error) => {
-                        dialog.phase = Phase::Invalid;
-                        dialog.error = Some(error.to_string().into());
-                        None
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            let Ok(Some((search, context, pattern))) =
+                dialog.update_in(cx, |dialog, window, cx| {
+                    if generation != dialog.generation {
+                        return None;
                     }
-                    Ok(filter) => {
-                        let context = filter.context;
-                        let search = dialog
-                            .project
-                            .update(cx, |project, cx| project.search(filter.query.clone(), cx));
-                        dialog.phase = Phase::Scanning;
-                        dialog.filter = Some(filter);
-                        Some((search, context))
+                    cx.notify();
+                    match compiled.and_then(|pattern| dialog.build_filter(pattern, cx)) {
+                        Err(error) => {
+                            dialog.phase = Phase::Invalid;
+                            dialog.error = Some(error.to_string().into());
+                            None
+                        }
+                        Ok(filter) => {
+                            let context = filter.context;
+                            if context == SearchContext::Structural {
+                                if !dialog.structural_roots_current(cx) {
+                                    dialog.invalidate_structural_results(window, cx);
+                                    return None;
+                                }
+                                dialog.track_structural_editors(window, cx);
+                            }
+                            let pattern = filter.pattern.clone();
+                            let search = dialog.project.update(cx, |project, cx| {
+                                if context == SearchContext::Anywhere {
+                                    project.search_for_text_matches(filter.query.clone(), cx)
+                                } else {
+                                    project.search(filter.query.clone(), cx)
+                                }
+                            });
+                            dialog.phase = Phase::Scanning;
+                            dialog.filter = Some(filter);
+                            Some((search, context, pattern))
+                        }
                     }
-                }
-            }) else {
+                })
+            else {
                 return;
             };
             let mut chunks = std::pin::pin!(search.rx.clone().ready_chunks(48));
             let mut limited = false;
             let mut seen_files = 0;
             let mut seen_hits = 0;
+            let mut incomplete_syntax = false;
             while let Some(batch) = chunks.next().await {
                 let mut incoming = Vec::new();
                 for result in batch {
@@ -749,6 +903,12 @@ impl FindDialog {
                             }
                             seen_hits += ranges.len();
                             if context != SearchContext::Anywhere {
+                                if cx
+                                    .update(|_, cx| Buffer::ensure_syntax(&buffer, cx))
+                                    .is_err()
+                                {
+                                    return;
+                                }
                                 buffer
                                     .read_with(cx, |buffer, _| buffer.parsing_idle())
                                     .await;
@@ -768,6 +928,16 @@ impl FindDialog {
                         .filter_map(|(buffer, ranges)| {
                             let key = PathKey::for_buffer(&buffer, cx);
                             if !filter.includes(&key) {
+                                return None;
+                            }
+                            if let Some(pattern) = &pattern
+                                && !structural::eligible(
+                                    project,
+                                    buffer.read(cx),
+                                    pattern.language(),
+                                    cx,
+                                )
+                            {
                                 return None;
                             }
                             let snapshot = buffer.read(cx).snapshot();
@@ -810,12 +980,32 @@ impl FindDialog {
                     return;
                 };
                 let Some(files) = files else { return };
-                let batch = cx
+                let pattern = pattern.clone();
+                let (batch, partial) = cx
                     .background_spawn(async move {
-                        files
+                        let mut partial = false;
+                        let batch = files
                             .into_iter()
                             .filter_map(|(file, ranges)| {
                                 let snapshot = &file.snapshot;
+                                if let Some(pattern) = &pattern {
+                                    let hits = match structural::find(
+                                        pattern,
+                                        snapshot,
+                                        ranges.len().saturating_add(1),
+                                    ) {
+                                        Ok(hits) => hits,
+                                        Err(_) => {
+                                            partial = true;
+                                            return None;
+                                        }
+                                    };
+                                    if hits.len() > ranges.len() {
+                                        partial = true;
+                                        return None;
+                                    }
+                                    return (!hits.is_empty()).then_some((file, hits));
+                                }
                                 let syntax = SyntaxFilter::new(context, snapshot);
                                 let hits = ranges
                                     .filter_map(|range| {
@@ -834,16 +1024,29 @@ impl FindDialog {
                                     .collect::<Vec<_>>();
                                 (!hits.is_empty()).then_some((file, hits))
                             })
-                            .collect::<Vec<_>>()
+                            .collect::<Vec<_>>();
+                        (batch, partial)
                     })
                     .await;
+                incomplete_syntax |= partial;
                 if !batch.is_empty() {
                     let Ok(true) = dialog.update_in(cx, |dialog, window, cx| {
                         if generation != dialog.generation {
                             return false;
                         }
+                        if context == SearchContext::Structural
+                            && batch.iter().any(|(file, _)| {
+                                !file.current(cx) || !dialog.structural_current(file, cx)
+                            })
+                        {
+                            dialog.invalidate_structural_results(window, cx);
+                            return false;
+                        }
                         let start = dialog.results.hits.len();
                         for (file, mut hits) in batch {
+                            if context == SearchContext::Structural {
+                                dialog.watch_structural_file(&file, window, cx);
+                            }
                             for hit in &mut hits {
                                 hit.file = dialog.results.files.len();
                             }
@@ -851,8 +1054,7 @@ impl FindDialog {
                             dialog.results.hits.append(&mut hits);
                         }
                         dialog.results.append_rows(start, dialog.replace);
-                        let restored = dialog
-                            .resume
+                        let restored = resume
                             .as_ref()
                             .and_then(|resume| resume.restore(&mut dialog.results, start));
                         if start == 0 || restored.is_some() {
@@ -869,10 +1071,20 @@ impl FindDialog {
                 }
                 smol::future::yield_now().await;
             }
-            let incomplete = search.incomplete();
+            let incomplete = search.incomplete() || incomplete_syntax;
             if dialog
-                .update(cx, |dialog, cx| {
+                .update_in(cx, |dialog, window, cx| {
                     if dialog.generation == generation {
+                        if context == SearchContext::Structural
+                            && (!dialog.structural_roots_current(cx)
+                                || dialog.pattern_input(cx).is_err()
+                                || dialog.results.files.iter().any(|file| {
+                                    !file.current(cx) || !dialog.structural_current(file, cx)
+                                }))
+                        {
+                            dialog.invalidate_structural_results(window, cx);
+                            return;
+                        }
                         dialog.phase = if limited {
                             Phase::Limited
                         } else if incomplete {
@@ -895,12 +1107,26 @@ impl FindDialog {
             return;
         }
         self.results.selected = index;
-        self.update_replacement_preview(cx);
         self.scroll
             .scroll_to_item(self.results.selected_row(), ScrollStrategy::Nearest);
+        if self.phase == Phase::Invalid {
+            cx.notify();
+            return;
+        }
+        if self.context == SearchContext::Structural
+            && self
+                .results
+                .selected()
+                .is_none_or(|(file, _)| !file.current(cx) || !self.structural_current(file, cx))
+        {
+            self.invalidate_structural_results(window, cx);
+            return;
+        }
+        self.update_replacement_preview(cx);
         if self.show_preview
             && let Some((file, hit)) = self.results.selected()
         {
+            Buffer::ensure_syntax(&file.buffer, cx);
             self.preview.update(
                 PreviewUpdate {
                     source: PreviewSource::Buffer(file.buffer.clone()),
@@ -933,9 +1159,12 @@ impl FindDialog {
         }
     }
 
-    fn toggle_excluded(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.replace {
+    fn toggle_excluded(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.replace || self.phase == Phase::Invalid {
             return;
+        }
+        if self.confirmation_focus.is_focused(window) {
+            window.focus(&self.query.focus_handle(cx), cx);
         }
         self.cancel_confirmation(cx);
         if let Some(hit) = self.results.hits.get_mut(index) {
@@ -970,10 +1199,13 @@ impl FindDialog {
     }
 
     fn jump(&mut self, split: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phase == Phase::Invalid {
+            return;
+        }
         let Some((file, hit)) = self.results.selected() else {
             return;
         };
-        if !file.current(cx) {
+        if !file.current(cx) || !self.structural_current(file, cx) {
             self.error = Some(ui::t("Files changed. Refresh the search.").into());
             cx.notify();
             return;

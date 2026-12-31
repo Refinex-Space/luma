@@ -4,6 +4,7 @@ use crate::{
     java_runtime::JDTLS,
     trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
 };
+use anyhow::{Context as _, ensure};
 use gpui::{App, AppContext as _, Context, Task};
 use lsp::{LanguageServer, LanguageServerId};
 use serde_json::Value;
@@ -26,8 +27,47 @@ pub enum JavaImportStatus {
     Restricted,
 }
 
+/// Generated sources may change without a classpath import. Compare the whole
+/// version before consuming a result, even when the source buffer is untouched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JavaSemanticVersion {
+    pub tree: WorktreeId,
+    pub server: LanguageServerId,
+    session: u64,
+    pub import: u64,
+    pub generated: u64,
+}
+
+impl serde::Serialize for JavaSemanticVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::Serialize::serialize(
+            &(
+                self.tree,
+                self.server.0,
+                self.session,
+                self.import,
+                self.generated,
+            ),
+            serializer,
+        )
+    }
+}
+
+/// A failed import can retain a snapshot for inspection. It cannot certify a new query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum JavaSemanticState {
+    Untracked,
+    Loading,
+    AwaitingBuildSync,
+    Restricted,
+    Ambiguous,
+    Failed,
+    Ready(JavaSemanticVersion),
+}
+
 pub struct JavaProjectState {
     tree: WorktreeId,
+    session: u64,
     status: JavaImportStatus,
     snapshot: Option<Arc<JavaProjectSnapshot>>,
     // Retain JDT's inputs separately. A clean build or a new profile must
@@ -37,7 +77,8 @@ pub struct JavaProjectState {
     gradle: Option<Arc<[u8]>>,
     generated_revision: u64,
     generated_watch: Option<Task<()>>,
-    generated_cache: super::generated::Cache,
+    pub(super) generated_cache: super::generated::Cache,
+    pub(super) generated_retry: BTreeSet<PathBuf>,
     held_roots: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     root: Arc<Path>,
     server: Weak<LanguageServer>,
@@ -48,15 +89,79 @@ pub struct JavaProjectState {
     awaiting_sync: BTreeSet<PathBuf>,
     deleted: BTreeSet<PathBuf>,
     default_sdk: Option<PathBuf>,
+    reimport: Weak<Reimport>,
+    confirmed_reload: bool,
 }
 
 impl JavaProjectState {
+    pub(crate) fn semantic_state(&self, server: LanguageServerId) -> JavaSemanticState {
+        match self.status() {
+            JavaImportStatus::Loading => JavaSemanticState::Loading,
+            JavaImportStatus::AwaitingBuildSync => JavaSemanticState::AwaitingBuildSync,
+            JavaImportStatus::Restricted => JavaSemanticState::Restricted,
+            JavaImportStatus::Failed(_) => JavaSemanticState::Failed,
+            JavaImportStatus::Ready => {
+                let Some(snapshot) = self.snapshot() else {
+                    return JavaSemanticState::Failed;
+                };
+                JavaSemanticState::Ready(JavaSemanticVersion {
+                    tree: self.tree,
+                    server,
+                    session: self.session,
+                    import: snapshot.revision,
+                    generated: self.generated_revision,
+                })
+            }
+        }
+    }
+
     pub fn generated_revision(&self) -> u64 {
         self.generated_revision
     }
 
+    pub(super) fn deliver_generated(
+        &mut self,
+        cache: super::generated::Cache,
+        delta: &[lsp::FileEvent],
+        mut send: impl FnMut(lsp::DidChangeWatchedFilesParams) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if !delta.is_empty() || !self.generated_retry.is_empty() {
+            self.generated_revision += 1;
+        }
+        for (sent, batch) in delta.chunks(512).enumerate() {
+            if let Err(error) = send(lsp::DidChangeWatchedFilesParams {
+                changes: batch.to_vec(),
+            }) {
+                // Retain only acknowledged work, including same-stamp changes.
+                super::generated::acknowledge(
+                    &mut self.generated_cache,
+                    &cache,
+                    &delta[..sent * 512],
+                );
+                self.generated_retry.extend(
+                    delta
+                        .iter()
+                        .filter_map(|event| event.uri.to_file_path().ok()),
+                );
+                self.generated_watch = None;
+                self.generation += 1;
+                self.task = None;
+                self.status =
+                    JavaImportStatus::Failed("Could not refresh JDT generated sources".into());
+                return Err(error);
+            }
+        }
+        self.generated_cache = cache;
+        self.generated_retry.clear();
+        Ok(())
+    }
+
     pub fn status(&self) -> &JavaImportStatus {
-        &self.status
+        if self.status == JavaImportStatus::Ready && !self.generated_retry.is_empty() {
+            &JavaImportStatus::Loading
+        } else {
+            &self.status
+        }
     }
 
     /// The last successful import can still be inspected after a failed refresh.
@@ -77,6 +182,7 @@ impl JavaProjectState {
         self.gradle = None;
         self.generated_watch = None;
         self.generated_cache.clear();
+        self.generated_retry.clear();
         self.held_roots.clear();
         self.generated_revision += 1;
         self.pending = None;
@@ -88,13 +194,36 @@ impl JavaProjectState {
 
 #[derive(Default)]
 pub(crate) struct JavaProjects {
-    servers: BTreeMap<LanguageServerId, JavaProjectState>,
+    next_session: u64,
+    source_revisions: BTreeMap<WorktreeId, u64>,
+    pub(super) servers: BTreeMap<LanguageServerId, JavaProjectState>,
     protected: BTreeMap<WorktreeId, BTreeSet<PathBuf>>,
     markers: BTreeMap<WorktreeId, BTreeSet<Arc<RelPath>>>,
 }
 
 impl JavaProjects {
+    pub(crate) fn is_source_input(path: &RelPath) -> bool {
+        path.extension() == Some("java")
+            || path.file_name() == Some("pom.xml")
+            || matches!(
+                path.as_unix_str(),
+                ".mvn/extensions.xml" | ".mvn/maven.config" | ".mvn/jvm.config"
+            )
+    }
+
+    pub(crate) fn source_changed(&mut self, tree: WorktreeId) {
+        *self.source_revisions.entry(tree).or_default() += 1;
+    }
+
+    pub(super) fn source_revision(&self, tree: WorktreeId) -> u64 {
+        self.source_revisions
+            .get(&tree)
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn remove_worktree(&mut self, id: WorktreeId) {
+        self.source_revisions.remove(&id);
         self.servers.retain(|_, state| state.tree != id);
         self.markers.remove(&id);
     }
@@ -135,6 +264,12 @@ impl lsp::notification::Notification for ServerStatus {
     const METHOD: &'static str = "language/status";
 }
 
+enum ConfigurationUpdate {}
+impl lsp::notification::Notification for ConfigurationUpdate {
+    type Params = Value;
+    const METHOD: &'static str = "java/projectConfigurationsUpdate";
+}
+
 enum Refresh {
     Read,
     BuildChanged {
@@ -147,6 +282,161 @@ enum Refresh {
     Deleted(BTreeSet<PathBuf>),
 }
 
+/// Bound before the confirmation dialog. A newly opened project at the
+/// same path cannot inherit approval from an earlier JDT session.
+pub struct JavaModelReload {
+    tree: WorktreeId,
+    root: Arc<Path>,
+    server: Weak<LanguageServer>,
+    session: u64,
+    generation: u64,
+    trust: crate::trusted_worktrees::WorktreeTrustVersion,
+}
+
+struct Reimport {
+    submitted: BTreeSet<PathBuf>,
+    required: BTreeSet<PathBuf>,
+}
+
+impl Reimport {
+    fn confirms(&self, change: &Refresh) -> bool {
+        match change {
+            Refresh::Classpath(path) => self.submitted.contains(path),
+            Refresh::Imported(paths) => !self.submitted.is_disjoint(paths),
+            _ => false,
+        }
+    }
+}
+
+fn changed_project() -> &'static str {
+    i18n::t("Java project changed. Review it before reloading.")
+}
+
+pub(super) fn unconfirmed() -> &'static str {
+    i18n::t("JDT did not confirm a new Java model. Check the build tools and dependencies.")
+}
+
+impl JavaModelReload {
+    fn current(&self, project: &Project, cx: &App) -> bool {
+        project.is_local()
+            && !project.is_shared()
+            && project.worktree_for_id(self.tree, cx).is_some_and(|tree| {
+                let tree = tree.read(cx);
+                tree.is_local()
+                    && tree.is_visible()
+                    && !tree.is_single_file()
+                    && tree.abs_path() == self.root
+            })
+            && TrustedWorktrees::try_get_global(cx).and_then(|trusted| {
+                trusted
+                    .read(cx)
+                    .worktree_trust_version(&project.worktree_store, self.tree, cx)
+            }) == Some(self.trust)
+            && project.java_project(self.tree).is_some_and(|state| {
+                state.session == self.session && state.server.ptr_eq(&self.server)
+            })
+            && self.server.upgrade().is_some_and(|server| {
+                project
+                    .lsp_store
+                    .read(cx)
+                    .language_server_for_id(server.server_id())
+                    .is_some_and(|live| Arc::ptr_eq(&live, &server))
+            })
+    }
+
+    fn submit(
+        &self,
+        project: &mut Project,
+        server: &LanguageServer,
+        directories: BTreeSet<PathBuf>,
+        cx: &mut Context<Project>,
+    ) -> anyhow::Result<Arc<Reimport>> {
+        let stale = changed_project();
+        ensure!(self.current(project, cx), "{stale}");
+        let state = project.java_project(self.tree).context(stale)?;
+        ensure!(
+            state.generation == self.generation && state.reimport.strong_count() == 0,
+            "{stale}"
+        );
+        let access = super::generated::Access::new(project, self.tree, cx).context(stale)?;
+        let mut submitted = BTreeSet::new();
+        let mut identifiers = Vec::new();
+        let mut required = BTreeSet::new();
+        for directory in directories {
+            let mut manifest = None;
+            for name in GRADLE_MANIFESTS
+                .into_iter()
+                .chain(["pom.xml", ".classpath"])
+            {
+                let file = directory.join(name);
+                let Some(location) = project.find_project_path(&file, cx) else {
+                    continue;
+                };
+                if location.worktree_id != self.tree
+                    || !access.allows(&file)
+                    || !project.entry_for_path(&location, cx).is_some_and(|entry| {
+                        entry.is_file()
+                            && !entry.is_private
+                            && !entry.is_hidden
+                            && !entry.is_ignored
+                            && !entry.is_external
+                            && !entry.is_fifo
+                            && entry.canonical_path.is_none()
+                    })
+                {
+                    continue;
+                }
+                ensure!(
+                    !project
+                        .get_open_buffer(&location, cx)
+                        .is_some_and(|buffer| {
+                            let buffer = buffer.read(cx);
+                            buffer.is_dirty() || buffer.has_conflict()
+                        }),
+                    "{}",
+                    i18n::t("Save changes to the build files before reloading.")
+                );
+                manifest.get_or_insert(file);
+            }
+            let Some(file) = manifest else { continue };
+            if ["src/main/java", "src/test/java"].iter().any(|source| {
+                let path = directory.join(source);
+                let Some(location) = project.find_project_path(&path, cx) else {
+                    return false;
+                };
+                location.worktree_id == self.tree
+                    && access.allows(&path)
+                    && project.entry_for_path(&location, cx).is_some_and(|entry| {
+                        entry.is_dir() && !entry.is_ignored && !entry.is_hidden && !entry.is_private
+                    })
+            }) {
+                required.insert(directory.clone());
+            }
+            submitted.insert(directory);
+            let uri = lsp::Uri::from_file_path(file).ok().context(stale)?;
+            identifiers.push(lsp::TextDocumentIdentifier { uri });
+        }
+        ensure!(
+            !identifiers.is_empty(),
+            "{}",
+            i18n::t("No imported Java build files were found for this project.")
+        );
+        server
+            .notify::<ConfigurationUpdate>(serde_json::json!({"identifiers": identifiers}))
+            .map_err(|_| anyhow::anyhow!("{stale}"))?;
+        let request = Arc::new(Reimport {
+            submitted,
+            required,
+        });
+        let id = server.server_id();
+        let state = project.java_projects.servers.get_mut(&id).context(stale)?;
+        state.reimport = Arc::downgrade(&request);
+        state.confirmed_reload = false;
+        project.schedule_java_import(id, Refresh::Read, cx);
+        Ok(request)
+    }
+}
+
 impl Project {
     fn processing_models(&self, tree: WorktreeId, cx: &App) -> Vec<Arc<crate::maven::MavenModel>> {
         self.maven
@@ -155,7 +445,9 @@ impl Project {
             .unwrap_or_default()
     }
 
-    pub(crate) fn suspend_generated_java(&mut self) {
+    pub(crate) fn suspend_generated_java(&mut self, cx: &mut Context<Self>) {
+        self.lsp_store
+            .update(cx, |store, _| store.invalidate_java_commit_reports(None));
         for state in self.java_projects.servers.values_mut() {
             state.generated_watch = None;
             state.generated_revision += 1;
@@ -183,13 +475,14 @@ impl Project {
     }
 
     pub(crate) fn java_processing_changed(&mut self, tree: WorktreeId, cx: &mut Context<Self>) {
+        self.invalidate_java_commit_reports(tree, cx);
         let models = self.processing_models(tree, cx);
         let mut changed = false;
         for state in self
             .java_projects
             .servers
             .values_mut()
-            .filter(|s| s.tree == tree && s.status == JavaImportStatus::Ready)
+            .filter(|s| s.tree == tree && s.status() == &JavaImportStatus::Ready)
         {
             state.generated_revision += 1;
             for module in models.iter().flat_map(|m| &m.modules) {
@@ -224,6 +517,14 @@ impl Project {
             self.sync_spring_projects(cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn generated_java_directories(&self) -> impl Iterator<Item = &Path> {
+        self.java_projects
+            .protected
+            .values()
+            .flatten()
+            .map(PathBuf::as_path)
     }
 
     pub fn is_generated_java(&self, path: &Path) -> bool {
@@ -277,12 +578,22 @@ impl Project {
             if state.generated_watch.is_none()
                 || self.java_projects.protected.get(&state.tree) != Some(&roots)
             {
-                watches.push((*id, state.tree, roots, state.generated_cache.clone()));
+                watches.push((
+                    *id,
+                    state.tree,
+                    roots,
+                    state.generated_cache.clone(),
+                    state.generated_retry.clone(),
+                ));
             }
         }
-        for (id, tree, roots, cache) in watches {
-            let watch = super::generated::watch(self, tree, id, roots, cache, cx);
+        for (id, tree, roots, cache, retry) in watches {
+            let empty = roots.is_empty();
+            let watch = super::generated::watch(self, tree, id, roots, cache, retry, cx);
             if let Some(state) = self.java_projects.servers.get_mut(&id) {
+                if empty {
+                    state.generated_retry.clear();
+                }
                 state.generated_watch = watch;
             }
         }
@@ -331,20 +642,27 @@ impl Project {
         let Some(state) = self.java_projects.servers.get_mut(&server) else {
             return false;
         };
-        state.generated_cache = cache;
-        if delta.is_empty() {
-            return true;
+        if state.tree != tree || !state.server.ptr_eq(&Arc::downgrade(&jdt)) {
+            return false;
         }
-        state.generated_revision += 1;
-        cx.notify();
-        for batch in delta.chunks(512) {
-            let params = lsp::DidChangeWatchedFilesParams {
-                changes: batch.to_vec(),
-            };
-            if let Err(error) = jdt.notify::<lsp::notification::DidChangeWatchedFiles>(params) {
-                log::warn!("Could not refresh JDT generated sources: {error}");
-                return false;
-            }
+        let previous = state.generated_revision;
+        let recovering = !state.generated_retry.is_empty();
+        let result = state.deliver_generated(cache, &delta, |params| {
+            jdt.notify::<lsp::notification::DidChangeWatchedFiles>(params)
+        });
+        if previous != state.generated_revision {
+            self.lsp_store.update(cx, |store, _| {
+                store.invalidate_java_commit_reports(Some(server))
+            });
+            cx.notify();
+        }
+        if let Err(error) = result {
+            log::warn!("Could not refresh JDT generated sources: {error}");
+            self.sync_spring_projects(cx);
+            return false;
+        }
+        if recovering {
+            self.sync_spring_projects(cx);
         }
         true
     }
@@ -364,11 +682,53 @@ impl Project {
                 (
                     state.tree,
                     *id,
-                    state.status.clone(),
+                    state.status().clone(),
                     state.snapshot.clone(),
                 )
             })
             .collect()
+    }
+
+    /// In-memory and disk edits advance independently of the JDT import.
+    pub fn java_source_revision(&self, tree: WorktreeId) -> u64 {
+        self.java_projects.source_revision(tree)
+    }
+
+    fn invalidate_java_commit_reports(&self, tree: WorktreeId, cx: &mut Context<Self>) {
+        let ids = self
+            .java_projects_for_worktree(tree)
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
+        self.lsp_store.update(cx, |store, _| {
+            for id in ids {
+                store.invalidate_java_commit_reports(Some(id));
+            }
+        });
+    }
+
+    /// A document-bound navigation may select one JDT instance. Callers that
+    /// apply changes or execute code require a unique import and pass None.
+    pub fn java_semantic_state(
+        &self,
+        tree: WorktreeId,
+        server: Option<LanguageServerId>,
+    ) -> JavaSemanticState {
+        if !self.is_local() || self.is_shared() {
+            return JavaSemanticState::Restricted;
+        }
+        let mut imports = self.java_projects_for_worktree(tree);
+        let Some((first, state)) = imports.next() else {
+            return JavaSemanticState::Untracked;
+        };
+        match server {
+            Some(id) if id != first => imports
+                .find(|(candidate, _)| *candidate == id)
+                .map_or(JavaSemanticState::Ambiguous, |(_, state)| {
+                    state.semantic_state(id)
+                }),
+            None if imports.next().is_some() => JavaSemanticState::Ambiguous,
+            _ => state.semantic_state(first),
+        }
     }
 
     /// Returns the unambiguous import. Different JDT toolchains may share a worktree.
@@ -455,6 +815,106 @@ impl Project {
         for id in ids {
             self.schedule_java_import(id, Refresh::Read, cx);
         }
+    }
+
+    pub fn prepare_java_reload(
+        &self,
+        tree: WorktreeId,
+        cx: &App,
+    ) -> anyhow::Result<JavaModelReload> {
+        let stale = changed_project();
+        let state = self.java_project(tree).context(stale)?;
+        let trust = TrustedWorktrees::try_get_global(cx)
+            .and_then(|trust| {
+                trust
+                    .read(cx)
+                    .worktree_trust_version(&self.worktree_store, tree, cx)
+            })
+            .context(stale)?;
+        let reload = JavaModelReload {
+            tree,
+            root: state.root.clone(),
+            server: state.server.clone(),
+            session: state.session,
+            generation: state.generation,
+            trust,
+        };
+        ensure!(
+            reload.current(self, cx)
+                && state.reimport.strong_count() == 0
+                && !matches!(
+                    state.status(),
+                    JavaImportStatus::Loading | JavaImportStatus::Restricted
+                ),
+            "{stale}"
+        );
+        Ok(reload)
+    }
+
+    /// Explicit user action. Unlike refresh_java_project, JDT may evaluate the
+    /// selected project's build configuration to obtain a new classpath.
+    pub fn reload_java_model(
+        &mut self,
+        reload: JavaModelReload,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<()>> {
+        cx.spawn(async move |project, cx| {
+            let stale = changed_project();
+            let server = reload.server.upgrade().context(stale)?;
+            let id = server.server_id();
+            let tree = reload.tree;
+            project.update(cx, |project, cx| {
+                ensure!(
+                    reload.current(project, cx)
+                        && project
+                            .java_project(tree)
+                            .is_some_and(|state| state.generation == reload.generation),
+                    "{stale}"
+                );
+                let binding = project
+                    .lsp_store
+                    .update(cx, |store, cx| store.trusted_jdt(id, tree, cx))
+                    .map_err(|_| anyhow::anyhow!("{stale}"))?;
+                ensure!(Arc::ptr_eq(&server, &binding), "{stale}");
+                anyhow::Ok(())
+            })??;
+            let directories = jdt::project_directories(&server, &reload.root, true)
+                .await
+                .map_err(|_| anyhow::anyhow!("{}", unconfirmed()))?;
+            let request = project.update(cx, |project, cx| {
+                reload.submit(project, &server, directories, cx)
+            })??;
+            // M2E may add Java natures without emitting any classpath event.
+            // Recheck the actual model with backoff, never resubmit the build.
+            let mut delays = [400, 600, 1000, 1500, 2000, 3000, 4000, 6000, 8000, 11000]
+                .into_iter()
+                .peekable();
+            while let Some(delay) = delays.next() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+                let ready = project.update(cx, |project, cx| {
+                    ensure!(reload.current(project, cx), "{stale}");
+                    let state = project.java_project(tree).context(stale)?;
+                    ensure!(state.reimport.ptr_eq(&Arc::downgrade(&request)), "{stale}");
+                    if state.generation > reload.generation
+                        && state.status() == &JavaImportStatus::Ready
+                    {
+                        return anyhow::Ok(true);
+                    }
+                    if delays.peek().is_some()
+                        && matches!(state.status(), JavaImportStatus::Failed(_))
+                    {
+                        project.schedule_java_import(id, Refresh::Read, cx);
+                    }
+                    Ok(false)
+                })??;
+                if ready {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("{}", unconfirmed())
+        })
     }
 
     pub(crate) fn observe_java_trust(cx: &mut Context<Self>) {
@@ -581,10 +1041,12 @@ impl Project {
                 });
             }
         });
+        self.java_projects.next_session += 1;
         self.java_projects.servers.insert(
             id,
             JavaProjectState {
                 tree,
+                session: self.java_projects.next_session,
                 status: if trusted {
                     JavaImportStatus::Loading
                 } else {
@@ -597,6 +1059,7 @@ impl Project {
                 generated_revision: 0,
                 generated_watch: None,
                 generated_cache: Default::default(),
+                generated_retry: Default::default(),
                 held_roots: Default::default(),
                 root,
                 server: Arc::downgrade(&server),
@@ -607,6 +1070,8 @@ impl Project {
                 awaiting_sync: Default::default(),
                 deleted: Default::default(),
                 default_sdk: jdt::default_sdk(server.configuration()),
+                reimport: Weak::new(),
+                confirmed_reload: false,
             },
         );
         self.schedule_java_import(id, Refresh::Read, cx);
@@ -618,6 +1083,18 @@ impl Project {
         changes: &UpdatedEntriesSet,
         cx: &mut Context<Self>,
     ) {
+        let mut source_changes = changes.iter().filter(|(path, _, change)| {
+            *change != PathChange::Loaded && JavaProjects::is_source_input(path)
+        });
+        if let Some((path, _, _)) = source_changes.next() {
+            self.java_projects.source_changed(tree);
+            if self.java_refactoring.is_busy() {
+                self.java_refactoring.source_changed(tree, path);
+                for (path, _, _) in source_changes {
+                    self.java_refactoring.source_changed(tree, path);
+                }
+            }
+        }
         // Keep menu opening independent of the number of files in a non-Java worktree.
         for (path, _, change) in changes.iter() {
             if is_project_marker(path) {
@@ -704,13 +1181,19 @@ impl Project {
         if state.status == JavaImportStatus::Restricted {
             return;
         }
+        if let Some(request) = state.reimport.upgrade() {
+            state.confirmed_reload |= request.confirms(&change);
+        }
         if matches!(
             &change,
             Refresh::Imported(_) | Refresh::Deleted(_) | Refresh::Classpath(_)
         ) {
             self.lsp_store
-                .update(cx, |store, _| store.invalidate_java_classes());
+                .update(cx, |store, _| store.invalidate_java_classes_for(id));
         }
+        self.lsp_store.update(cx, |store, _| {
+            store.invalidate_java_commit_reports(Some(id))
+        });
         // A filesystem event invalidates the snapshot, but only JDT can confirm a reload.
         match change {
             Refresh::BuildChanged { paths, full } => {
@@ -794,14 +1277,23 @@ impl Project {
                         default_sdk: state.default_sdk.clone(),
                     },
                     state.gradle.clone(),
+                    state
+                        .reimport
+                        .upgrade()
+                        .map(|request| (request, state.confirmed_reload)),
                 ))
             }) else {
                 return;
             };
-            let (request, gradle) = request;
+            let (request, gradle, required) = request;
             let result = cx
                 .background_spawn(async move {
-                    let jdt = Arc::new(request.run().await?);
+                    let jdt = Arc::new(match required {
+                        Some((reload, confirmed)) => {
+                            request.recover(&reload.required, confirmed).await?
+                        }
+                        None => request.run().await?,
+                    });
                     let imported = match gradle {
                         Some(json) => Arc::new(jdt.with_gradle_source_sets(&json)?),
                         None => jdt.clone(),
@@ -848,6 +1340,10 @@ impl Project {
                         }
                         Err(error) => state.status = JavaImportStatus::Failed(error.to_string()),
                     }
+                    // A publish received during import still describes the old classpath.
+                    project.lsp_store.update(cx, |store, _| {
+                        store.invalidate_java_commit_reports(Some(id))
+                    });
                     project.sync_generated_java(cx);
                     project.sync_spring_projects(cx);
                     cx.notify();
@@ -897,7 +1393,7 @@ impl Project {
                 .is_some_and(|snapshot| snapshot.module(&module).is_some())
         });
         let Some((id, generation, base, server)) = candidates.next().and_then(|(id, state)| {
-            (state.status == JavaImportStatus::Ready).then_some((
+            (state.status() == &JavaImportStatus::Ready).then_some((
                 id,
                 state.generation,
                 state.snapshot.clone()?,
@@ -922,7 +1418,7 @@ impl Project {
                     .filter(|state| {
                         state.tree == tree
                             && state.generation == generation
-                            && state.status == JavaImportStatus::Ready
+                            && state.status() == &JavaImportStatus::Ready
                     })
                     .and_then(|state| state.snapshot.as_mut())
                     .ok_or_else(|| anyhow::anyhow!("Java project changed during class lookup"))?;
@@ -958,7 +1454,7 @@ impl Project {
             })
             .ok_or_else(|| anyhow::anyhow!("Java project was closed"))?;
         anyhow::ensure!(
-            state.status == JavaImportStatus::Ready,
+            state.status() == &JavaImportStatus::Ready,
             "Java project changed during the request"
         );
         state.generation += 1;
@@ -971,6 +1467,7 @@ impl Project {
         });
         state.imported = Some(updated);
         state.gradle = Some(data);
+        self.invalidate_java_commit_reports(tree, cx);
         self.sync_generated_java(cx);
         self.sync_spring_projects(cx);
         cx.notify();

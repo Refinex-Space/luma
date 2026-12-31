@@ -8002,3 +8002,238 @@ fn build_project(ssh: Entity<RemoteClient>, cx: &mut TestAppContext) -> Entity<P
 
     cx.update(|cx| Project::remote(ssh, client, node, user_store, languages, fs, false, cx))
 }
+
+#[gpui::test]
+async fn test_remote_symbol_trace_requires_two_matching_document_clocks(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    exercise_symbol_trace(false, cx, server_cx).await;
+}
+
+#[gpui::test]
+async fn test_remote_symbol_trace_legacy_server_keeps_definition_navigation(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    exercise_symbol_trace(true, cx, server_cx).await;
+}
+
+async fn exercise_symbol_trace(
+    legacy: bool,
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use project::{
+        symbol_trace::TraceGap,
+        trusted_worktrees::{self, PathTrust, TrustedWorktrees},
+    };
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code/project"),
+        json!({
+            "lib.rs":"fn run<T: Cost>() {}",
+            "cost.rs":"pub trait Cost {}",
+            "closed.rs":"pub trait Cost {}",
+        }),
+    )
+    .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let capabilities = lsp::ServerCapabilities {
+        text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
+            lsp::TextDocumentSyncKind::INCREMENTAL,
+        )),
+        definition_provider: Some(lsp::OneOf::Left(true)),
+        ..Default::default()
+    };
+    project.update(cx, |project, _| {
+        project.languages().add(rust_lang());
+        project.languages().register_fake_lsp_adapter(
+            "Rust",
+            FakeLspAdapter {
+                name: "rust-analyzer",
+                capabilities: capabilities.clone(),
+                ..FakeLspAdapter::default()
+            },
+        );
+    });
+    let mut fake_servers = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName("rust-analyzer".into()),
+            capabilities,
+            None,
+        )
+    });
+    let tree = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("tree")
+        .0
+        .read_with(cx, |tree, _| tree.id());
+    let (source, _source_lsp) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((tree, rel_path("lib.rs")), cx)
+        })
+        .await
+        .expect("source");
+    let (target, _target_lsp) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((tree, rel_path("cost.rs")), cx)
+        })
+        .await
+        .expect("target");
+    let server = fake_servers.next().await.expect("server");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    server.set_request_handler::<lsp::request::GotoDefinition, _, _>(move |_, _| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        async move {
+            let mut locations = vec![];
+            for path in [
+                path!("/code/project/cost.rs"),
+                path!("/code/project/closed.rs"),
+                path!("/external.rs"),
+            ] {
+                locations.push(lsp::Location::new(
+                    lsp::Uri::from_file_path(path).expect("URI"),
+                    lsp::Range::new(lsp::Position::new(0, 10), lsp::Position::new(0, 14)),
+                ));
+                if legacy {
+                    break;
+                }
+            }
+            Ok(Some(lsp::GotoDefinitionResponse::Array(locations)))
+        }
+    });
+    let client_trees = project.read_with(cx, |project, _| project.worktree_store());
+    let host_trees = headless.read_with(server_cx, |host, _| host.worktree_store.clone());
+    for (app, store) in [
+        (&mut *cx, client_trees),
+        (&mut *server_cx, host_trees.clone()),
+    ] {
+        app.update(|cx| {
+            trusted_worktrees::init(Default::default(), cx);
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust")
+                .update(cx, |trust, cx| {
+                    trust.trust(
+                        &store,
+                        [PathTrust::Worktree(tree)].into_iter().collect(),
+                        cx,
+                    );
+                });
+        });
+    }
+    cx.run_until_parked();
+    let query = |cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.trace_symbol_origins(source.clone(), source.read(cx).anchor_after(11), cx)
+        })
+    };
+    if legacy {
+        // Deliver the older capability set through the normal peer channel.
+        // The fallback must not depend on mutating the client's session map.
+        headless.read_with(server_cx, |host, _| {
+            host.session
+                .send(proto::StartLanguageServer {
+                    project_id: proto::REMOTE_SERVER_PROJECT_ID,
+                    server: Some(proto::LanguageServer {
+                        id: server.server.server_id().to_proto(),
+                        name: "rust-analyzer".to_owned(),
+                        worktree_id: Some(tree.to_proto()),
+                        language_name: Some("Rust".to_owned()),
+                    }),
+                    capabilities: r#"{"definitionProvider":true}"#.to_owned(),
+                })
+                .expect("announce legacy capabilities");
+        });
+        cx.run_until_parked();
+        let error = query(cx)
+            .await
+            .err()
+            .expect("missing remote document clock");
+        assert_eq!(
+            error.downcast_ref::<TraceGap>(),
+            Some(&TraceGap::RemoteVersion)
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        let definitions = project
+            .update(cx, |project, cx| {
+                project.definitions(&source, PointUtf16::new(0, 11), cx)
+            })
+            .await
+            .expect("ordinary definitions")
+            .expect("supported");
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(
+            definitions.first().expect("definition").target.buffer,
+            target
+        );
+        return;
+    }
+    let trace = query(cx).await.expect("versioned remote result");
+    cx.read(|cx| {
+        let rows = trace.origins(&project, cx).expect("current");
+        assert_eq!(rows.len(), 1, "gaps {:?}", trace.gaps());
+        assert_eq!(rows.first().expect("origin").location.buffer, target);
+        assert!(trace.gaps().contains(&TraceGap::RemoteVersion));
+        assert!(trace.gaps().contains(&TraceGap::Filtered));
+        assert_eq!(project.read(cx).opened_buffers(cx).len(), 2);
+    });
+    server_cx.read(|cx| {
+        assert_eq!(headless.read(cx).buffer_store.read(cx).buffers().count(), 2);
+        assert_eq!(host_trees.read(cx).worktrees().count(), 1);
+    });
+    let client = project.read_with(cx, |project, _| {
+        project.remote_client().expect("direct client")
+    });
+    client
+        .update(cx, |client, cx| client.simulate_disconnect(cx))
+        .await;
+    cx.run_until_parked();
+    assert_eq!(
+        client.read_with(cx, |client, _| client.connection_state()),
+        ConnectionState::Connected
+    );
+    assert!(
+        !cx.read(|cx| trace.current(&project, cx)),
+        "the same client reconnected"
+    );
+    let trace = query(cx).await.expect("fresh reconnected trace");
+    assert_eq!(
+        cx.read(|cx| trace.origins(&project, cx).expect("current").len()),
+        1
+    );
+    let pending = query(cx);
+    target.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "// moved\n")], None, cx);
+    });
+    assert!(!cx.read(|cx| trace.current(&project, cx)));
+    let changed = pending.await.expect("partial result");
+    cx.read(|cx| {
+        assert!(changed.origins(&project, cx).expect("source").is_empty());
+        assert!(!changed.gaps().is_empty());
+    });
+    server_cx.update(|cx| {
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust")
+            .update(cx, |trust, cx| {
+                trust.restrict(
+                    host_trees.downgrade(),
+                    [PathTrust::Worktree(tree)].into_iter().collect(),
+                    cx,
+                );
+            });
+    });
+    if let Ok(denied) = query(cx).await {
+        assert!(!cx.read(|cx| {
+            denied
+                .origins(&project, cx)
+                .is_ok_and(|items| !items.is_empty())
+        }));
+    }
+}

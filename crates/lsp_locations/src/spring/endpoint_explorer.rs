@@ -1,5 +1,5 @@
 use super::{State, editor_source};
-use editor::actions::{SelectSpringLanguageServer, ShowSpringEndpoints};
+use editor::actions::ShowSpringEndpoints;
 use gpui::{
     ClickEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent, Modifiers,
     ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, canvas, uniform_list,
@@ -1441,10 +1441,7 @@ impl EndpointExplorer {
         match &self.state {
             State::Message(message) => message,
             State::Stale => ui::t("Spring results are out of date"),
-            State::Configure => {
-                ui::t("Select a trusted Spring Tools JAR in user settings to discover endpoints.")
-            }
-            State::Failed => ui::t("Spring Tools failed"),
+            State::Setup(issue) => issue.message(),
             State::Indexed(..) => match &self.index {
                 None if self.loading.is_some() => ui::t("Indexing Spring endpoints…"),
                 None => ui::t("Could not index Spring endpoints"),
@@ -1462,7 +1459,6 @@ impl EndpointExplorer {
     }
 
     fn empty(&self, cx: &Context<Self>) -> Div {
-        let failed = matches!(self.state, State::Failed);
         let retry_index = matches!(self.state, State::Indexed(..))
             && self.loading.is_none()
             && self.index.is_none();
@@ -1485,28 +1481,12 @@ impl EndpointExplorer {
                     .text_center()
                     .line_clamp(3),
             )
-            .when(failed || matches!(self.state, State::Configure), |column| {
-                column.child(
-                    Button::new("endpoint-select-spring", ui::t("Select Spring Tools JAR"))
-                        .style(ButtonStyle::Outlined)
-                        .tab_index(0_isize)
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(SelectSpringLanguageServer), cx)
-                        }),
-                )
-            })
-            .when(failed || retry_index, |column| {
+            .children(self.state.setup_controls(&self.project, self.tree))
+            .when(retry_index, |column| {
                 column.child(
                     Button::new("endpoint-retry-index", ui::t("Retry"))
                         .tab_index(0_isize)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(tree) = this.tree
-                                && matches!(this.state, State::Failed)
-                            {
-                                this.project.update(cx, |project, cx| {
-                                    project.restart_spring_tools(tree, cx)
-                                });
-                            }
                             this.reload(cx);
                         })),
                 )
@@ -1661,10 +1641,7 @@ pub fn ready(workspace: &Workspace, cx: &App) -> anyhow::Result<Option<Snapshot>
     }
     let Some(index) = this.index.clone() else {
         anyhow::ensure!(
-            !matches!(
-                this.state,
-                State::Failed | State::Configure | State::Indexed(..)
-            ),
+            !matches!(this.state, State::Setup(_) | State::Indexed(..)),
             "{}",
             this.message()
         );

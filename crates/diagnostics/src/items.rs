@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use editor::{Editor, MultiBufferOffset};
 use gpui::{
     App, Context, Entity, EventEmitter, IntoElement, ParentElement, Render, Styled, Subscription,
@@ -8,26 +6,35 @@ use gpui::{
 use language::Diagnostic;
 use project::project_settings::{GoToDiagnosticSeverityFilter, ProjectSettings};
 use settings::Settings;
-use ui::{Button, ButtonLike, Color, Icon, IconName, Label, Tooltip, h_flex, prelude::*};
+use ui::{Button, ButtonLike, Color, Tooltip, h_flex, prelude::*};
 use util::ResultExt;
 use workspace::{HideStatusItem, StatusItemView, ToolbarItemEvent, Workspace, item::ItemHandle};
 
-use crate::{Deploy, IncludeWarnings, ProjectDiagnosticsEditor};
+use crate::{
+    DIAGNOSTICS_SUMMARY_UPDATE_DEBOUNCE, DIAGNOSTICS_UPDATE_DEBOUNCE, Deploy, DiagnosticStatus,
+    ExcerptRefresh, IncludeWarnings, ProjectDiagnosticsEditor, published_summary,
+};
 
 /// The status bar item that displays diagnostic counts.
 pub struct DiagnosticIndicator {
-    summary: project::DiagnosticSummary,
+    summary: Option<project::DiagnosticSummary>,
     workspace: WeakEntity<Workspace>,
     current_diagnostic: Option<Diagnostic>,
     active_editor: Option<WeakEntity<Editor>>,
     _observe_active_editor: Option<Subscription>,
 
-    diagnostics_update: Task<()>,
+    diagnostics_update: Option<(Option<Diagnostic>, Task<()>)>,
     diagnostic_summary_update: Task<()>,
 }
 
 impl Render for DiagnosticIndicator {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::measure_in_tests("status-project-diagnostics", self.indicator(cx))
+    }
+}
+
+impl DiagnosticIndicator {
+    fn indicator(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let indicator = h_flex()
             .debug_selector(|| "status-project-diagnostics".into())
             .gap_2()
@@ -38,96 +45,72 @@ impl Render for DiagnosticIndicator {
             return indicator.hidden();
         }
 
-        let diagnostic_indicator = match (self.summary.error_count, self.summary.warning_count) {
-            (0, 0) => h_flex().child(
-                Icon::new(IconName::Check)
-                    .size(IconSize::Small)
-                    .color(Color::Default),
-            ),
-            (error_count, warning_count) => h_flex()
-                .gap_1()
-                .when(error_count > 0, |this| {
-                    this.child(
-                        Icon::new(IconName::XCircle)
-                            .size(IconSize::Small)
-                            .color(Color::Error),
-                    )
-                    .child(Label::new(error_count.to_string()).size(LabelSize::Small))
-                })
-                .when(warning_count > 0, |this| {
-                    this.child(
-                        Icon::new(IconName::Warning)
-                            .size(IconSize::Small)
-                            .color(Color::Warning),
-                    )
-                    .child(Label::new(warning_count.to_string()).size(LabelSize::Small))
-                }),
+        let Some(workspace) = self.workspace.upgrade() else {
+            return indicator.hidden();
         };
+        let report = DiagnosticStatus::project(
+            workspace.read(cx).project().read(cx),
+            self.summary,
+            true,
+            &ExcerptRefresh::Idle,
+            cx,
+        );
+        let diagnostic_indicator = report.indicator(Color::Default, true);
 
         let status = if let Some(diagnostic) = &self.current_diagnostic {
-            let message = diagnostic
-                .message
-                .as_str()
+            let message = diagnostic.message.as_shared_string().clone();
+            let preview = message
                 .split_once('\n')
-                .map_or(diagnostic.message.as_str(), |(first, _)| first);
+                .map_or_else(|| message.clone(), |(first, _)| format!("{first}…").into());
             let diagnostics_already_active = self.any_active_diagnostics(cx);
             let tooltip = if !diagnostics_already_active {
                 ui::t("Expand Diagnostics")
             } else {
                 ui::t("Next Diagnostic")
             };
-            Some(
-                Button::new("diagnostic_message", SharedString::new(message))
-                    .label_size(LabelSize::Small)
-                    .truncate(true)
-                    .tab_index(0isize)
-                    .tooltip(move |_window, cx| {
-                        Tooltip::for_action(
-                            tooltip,
-                            &editor::actions::GoToDiagnostic::default(),
-                            cx,
-                        )
-                    })
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.go_to_next_diagnostic(window, cx)),
-                    ),
-            )
+            Some(crate::measure_in_tests(
+                "status-diagnostic-message",
+                div().min_w_0().flex_shrink(1.).child(
+                    Button::new("diagnostic_message", preview)
+                        .full_width()
+                        .aria_label(message.clone())
+                        .aria_description(tooltip)
+                        .label_size(LabelSize::Small)
+                        .truncate(true)
+                        .tab_index(0isize)
+                        .tooltip(move |_window, cx| {
+                            Tooltip::with_meta(
+                                tooltip,
+                                Some(&editor::actions::GoToDiagnostic::default()),
+                                message.clone(),
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.go_to_next_diagnostic(window, cx)
+                        })),
+                ),
+            ))
         } else {
             None
         };
 
-        let diagnostics_label = match (self.summary.error_count, self.summary.warning_count) {
-            (0, 0) => ui::t("Project diagnostics: no problems").to_string(),
-            (errors, warnings) => {
-                let mut parts = Vec::new();
-                if errors > 0 {
-                    parts.push(format!(
-                        "{errors} error{}",
-                        if errors == 1 { "" } else { "s" }
-                    ));
-                }
-                if warnings > 0 {
-                    parts.push(format!(
-                        "{warnings} warning{}",
-                        if warnings == 1 { "" } else { "s" }
-                    ));
-                }
-                format!("Project diagnostics: {}", parts.join(", "))
-            }
-        };
+        let diagnostics_label = report.description(ui::t("Project Diagnostics"));
 
         indicator
             .child(
                 ButtonLike::new("diagnostic-indicator")
                     .child(diagnostic_indicator)
                     .tab_index(0isize)
-                    .aria_label(diagnostics_label)
+                    .aria_label(diagnostics_label.clone())
                     .tooltip(move |_window, cx| {
-                        Tooltip::for_action(ui::t("Project Diagnostics"), &Deploy, cx)
+                        Tooltip::for_action(diagnostics_label.clone(), &Deploy, cx)
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(workspace) = this.workspace.upgrade() {
-                            if this.summary.error_count == 0 && this.summary.warning_count > 0 {
+                            if this.summary.is_some_and(|summary| {
+                                summary.error_count == 0 && summary.warning_count > 0
+                            }) {
                                 cx.update_default_global(
                                     |show_warnings: &mut IncludeWarnings, _| show_warnings.0 = true,
                                 );
@@ -145,9 +128,7 @@ impl Render for DiagnosticIndicator {
             )
             .children(status)
     }
-}
 
-impl DiagnosticIndicator {
     pub fn new(workspace: &Workspace, cx: &mut Context<Self>) -> Self {
         let project = workspace.project();
         cx.subscribe(project, |this, project, event, cx| match event {
@@ -157,17 +138,17 @@ impl DiagnosticIndicator {
 
             project::Event::DiskBasedDiagnosticsFinished { .. }
             | project::Event::LanguageServerRemoved(_) => {
-                this.summary = project.read(cx).diagnostic_summary(false, cx);
+                this.summary = published_summary(project.read(cx), cx);
                 cx.notify();
             }
 
             project::Event::DiagnosticsUpdated { .. } => {
                 this.diagnostic_summary_update = cx.spawn(async move |this, cx| {
                     cx.background_executor()
-                        .timer(Duration::from_millis(30))
+                        .timer(DIAGNOSTICS_SUMMARY_UPDATE_DEBOUNCE)
                         .await;
                     this.update(cx, |this, cx| {
-                        this.summary = project.read(cx).diagnostic_summary(false, cx);
+                        this.summary = published_summary(project.read(cx), cx);
                         cx.notify();
                     })
                     .log_err();
@@ -179,12 +160,12 @@ impl DiagnosticIndicator {
         .detach();
 
         Self {
-            summary: project.read(cx).diagnostic_summary(false, cx),
+            summary: published_summary(project.read(cx), cx),
             active_editor: None,
             workspace: workspace.weak_handle(),
             current_diagnostic: None,
             _observe_active_editor: None,
-            diagnostics_update: Task::ready(()),
+            diagnostics_update: None,
             diagnostic_summary_update: Task::ready(()),
         }
     }
@@ -229,21 +210,33 @@ impl DiagnosticIndicator {
                 )
             })
             .map(|entry| entry.diagnostic);
-        if new_diagnostic != self.current_diagnostic.as_ref() {
-            let new_diagnostic = new_diagnostic.cloned();
-            self.diagnostics_update =
-                cx.spawn_in(window, async move |diagnostics_indicator, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                    diagnostics_indicator
-                        .update(cx, |diagnostics_indicator, cx| {
-                            diagnostics_indicator.current_diagnostic = new_diagnostic;
-                            cx.notify();
-                        })
-                        .ok();
-                });
+        // Repainting the editor can notify us more frequently than the debounce.
+        // Only a different target should restart the timer, including a pending clear.
+        if new_diagnostic == self.current_diagnostic.as_ref() {
+            self.diagnostics_update = None;
+            return;
         }
+        if self
+            .diagnostics_update
+            .as_ref()
+            .is_some_and(|(pending, _)| pending.as_ref() == new_diagnostic)
+        {
+            return;
+        }
+        let task = cx.spawn_in(window, async move |indicator, cx| {
+            cx.background_executor()
+                .timer(DIAGNOSTICS_UPDATE_DEBOUNCE)
+                .await;
+            indicator
+                .update(cx, |indicator, cx| {
+                    if let Some((diagnostic, _)) = indicator.diagnostics_update.take() {
+                        indicator.current_diagnostic = diagnostic;
+                        cx.notify();
+                    }
+                })
+                .log_err();
+        });
+        self.diagnostics_update = Some((new_diagnostic.cloned(), task));
     }
 }
 
@@ -257,13 +250,31 @@ impl StatusItemView for DiagnosticIndicator {
         cx: &mut Context<Self>,
     ) {
         if let Some(editor) = active_pane_item.and_then(|item| item.downcast::<Editor>()) {
-            self.active_editor = Some(editor.downgrade());
-            self._observe_active_editor = Some(cx.observe_in(&editor, window, Self::update));
+            if self.active_editor.as_ref() != Some(&editor.downgrade()) {
+                self.diagnostics_update = None;
+                self.current_diagnostic = None;
+                self.active_editor = Some(editor.downgrade());
+                self._observe_active_editor = Some(cx.observe_in(&editor, window, Self::update));
+            }
             self.update(editor, window, cx);
         } else {
             self.active_editor = None;
+            self.diagnostics_update = None;
             self.current_diagnostic = None;
-            self._observe_active_editor = None;
+            self._observe_active_editor = active_pane_item
+                .and_then(|item| item.downcast::<ProjectDiagnosticsEditor>())
+                .map(|view| {
+                    // A manual refresh can reveal hint-only reports without
+                    // generating a project error/warning summary event.
+                    self.summary = view.read(cx).summary;
+                    cx.observe(&view, |this, view, cx| {
+                        let summary = view.read(cx).summary;
+                        if this.summary != summary {
+                            this.summary = summary;
+                            cx.notify();
+                        }
+                    })
+                });
         }
         cx.notify();
     }

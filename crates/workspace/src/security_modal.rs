@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use project::{
-    WorktreeId,
+    Worktree, WorktreeId,
     trusted_worktrees::{PathTrust, TrustedWorktrees},
     worktree_store::WorktreeStore,
 };
@@ -31,6 +31,7 @@ use crate::{DismissDecision, ModalView, ToggleWorktreeSecurity, WorkspaceDb};
 
 pub struct SecurityModal {
     restricted_paths: HashMap<WorktreeId, RestrictedPath>,
+    only: Option<(WeakEntity<Worktree>, Arc<Path>)>,
     home_dir: Option<PathBuf>,
     _home_dir_task: Task<()>,
     trust_parents: bool,
@@ -113,15 +114,18 @@ impl Render for SecurityModal {
         let path_style = self.path_style(cx);
         let trust_label = self.build_trust_label(path_style);
 
-        // The editable trust-scope field is shown only when a single project is
-        // being prompted for (Delta opens one worktree per thread).
         let trust_input = self
             .single_trustable_path()
             .is_some()
             .then(|| self.trust_path_input.clone());
 
+        let viewport = window.viewport_size();
+        let width = (window.rem_size() * 40.).min((viewport.width - px(32.)).max(px(1.)));
+        // Leave space for the modal layer's top inset and both actions when
+        // the path list or the explanation wraps in a short window.
+        let body_height = (viewport.height - window.rem_size() * 15.).max(px(70.));
         AlertModal::new("security-modal")
-            .width(rems(40.))
+            .width(width)
             .key_context("SecurityModal")
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(|this, _: &menu::Confirm, _window, cx| {
@@ -155,8 +159,8 @@ impl Render for SecurityModal {
                                     .overflow_y_scroll()
                                     .track_scroll(&self.project_list_scroll_handle)
                                     .children(
-                                        self.restricted_paths.values().filter_map(
-                                            |restricted_path| {
+                                        self.restricted_paths.iter().filter_map(
+                                            |(id, restricted_path)| {
                                                 let abs_path = if restricted_path.is_file {
                                                     path_style.parent(&restricted_path.abs_path)
                                                 } else {
@@ -173,12 +177,12 @@ impl Render for SecurityModal {
                                                 };
                                                 Some(
                                                     h_flex()
-                                                        .pl(
-                                                            IconSize::default().rems() + rems(0.5),
-                                                        )
-                                                        .child(
-                                                            Label::new(label).color(Color::Muted),
-                                                        ),
+                                                        .id(("trust-root", id.to_usize()))
+                                                        .w_full()
+                                                        .min_w_0()
+                                                        .pl(IconSize::default().rems() + rems(0.5))
+                                                        .child(Label::new(label.clone()).color(Color::Muted).truncate_middle())
+                                                        .tooltip(ui::Tooltip::text(label)),
                                                 )
                                             },
                                         ),
@@ -188,9 +192,13 @@ impl Render for SecurityModal {
             )
             .child(
                 v_flex()
+                    .id("trust-details")
+                    .max_h(body_height)
+                    .overflow_y_scroll()
                     .gap_2()
                     .child(
                         v_flex()
+                            .flex_none()
                             .child(
                                 Label::new(
                                     ui::t("Untrusted projects are opened in Restricted Mode to protect your system."),
@@ -199,13 +207,14 @@ impl Render for SecurityModal {
                             )
                             .child(
                                 Label::new(
-                                    ui::t("Review .zed/settings.json for any extensions or commands configured by this project."),
+                                    ui::t("Review project commands and extensions before trusting the listed folders."),
                                 )
                                 .color(Color::Muted),
                             ),
                     )
                     .child(
                         v_flex()
+                            .flex_none()
                             .child(Label::new(ui::t("Restricted Mode prevents:")).color(Color::Muted))
                             .child(ListBulletItem::new(ui::t("Project settings from being applied")))
                             .child(ListBulletItem::new(ui::t("Language servers from running")))
@@ -274,6 +283,7 @@ impl Render for SecurityModal {
             )
             .footer(
                 h_flex()
+                    .flex_wrap()
                     .px_3()
                     .pb_3()
                     .gap_1()
@@ -331,6 +341,7 @@ impl SecurityModal {
             worktree_store,
             remote_host,
             restricted_paths: HashMap::default(),
+            only: None,
             focus_handle: cx.focus_handle(),
             project_list_scroll_handle: ScrollHandle::new(),
             trust_parents: false,
@@ -360,7 +371,19 @@ impl SecurityModal {
         this
     }
 
+    /// Limit a review opened from Project Structure to its original folder,
+    /// even if the workspace already has a multi-root prompt on screen.
+    pub fn review_only(&mut self, worktree: &Entity<Worktree>, cx: &mut Context<Self>) {
+        self.only = Some((worktree.downgrade(), worktree.read(cx).abs_path()));
+        self.trust_parents = false;
+        self.refresh_restricted_paths(cx);
+        cx.notify();
+    }
+
     fn build_trust_label(&self, path_style: PathStyle) -> Option<Cow<'static, str>> {
+        if self.only.is_some() {
+            return None;
+        }
         let mut has_restricted_files = false;
         let available_parents = self
             .restricted_paths
@@ -433,6 +456,13 @@ impl SecurityModal {
     }
 
     fn trust_and_dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.only.is_some() {
+            self.trust_parents = false;
+            self.refresh_restricted_paths(cx);
+            if self.restricted_paths.len() != 1 {
+                return;
+            }
+        }
         let scope_override = match self.edited_trust_scope(cx) {
             Ok(scope) => scope,
             Err(error) => {
@@ -515,6 +545,11 @@ impl SecurityModal {
                     .into_iter()
                     .filter_map(|(worktree_id, abs_path)| {
                         let worktree = worktree_store.read(cx).worktree_for_id(worktree_id, cx)?;
+                        if self.only.as_ref().is_some_and(|(owner, path)| {
+                            owner != &worktree.downgrade() || path != &abs_path
+                        }) {
+                            return None;
+                        }
                         Some((
                             worktree_id,
                             RestrictedPath {

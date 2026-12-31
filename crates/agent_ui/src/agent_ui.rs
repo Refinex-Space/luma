@@ -733,6 +733,7 @@ pub fn init(
         ide_ai::observe_skills(workspace.project(), cx);
         workspace.register_action(open_agent_registry);
         workspace.register_action(java_context::show);
+        workspace.register_action(java_context::show_impact);
     })
     .detach();
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {

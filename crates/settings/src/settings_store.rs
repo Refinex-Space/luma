@@ -34,7 +34,7 @@ use crate::editorconfig_store::EditorconfigStore;
 use crate::{
     ActiveSettingsProfileName, FileTypeMap, FontFamilyName, IconThemeName, LanguageSettingsContent,
     LanguageToSettingsMap, LspSettings, LspSettingsMap, SemanticTokenRules, ThemeName,
-    UserSettingsContentExt, VsCodeSettings, WorktreeId,
+    UserSettingsContentExt, WorktreeId,
     settings_content::{
         ExtendingSet, ExtensionsSettingsContent, ProfileBase, ProjectSettingsContent,
         RootUserSettings, SettingsContent, UserSettingsContent, merge_from::MergeFrom,
@@ -42,6 +42,9 @@ use crate::{
 };
 
 use settings_json::{infer_json_indent_size, update_value_in_json_text};
+
+mod draft;
+pub use draft::{SettingsDraft, SettingsDraftError, UserSettingsLayer};
 
 pub const LSP_SETTINGS_SCHEMA_URL_PREFIX: &str = "zed://schemas/settings/lsp/";
 
@@ -165,6 +168,14 @@ pub struct SettingsStore {
     setting_file_updates_tx:
         mpsc::UnboundedSender<Box<dyn FnOnce(AsyncApp) -> LocalBoxFuture<'static, Result<()>>>>,
     file_errors: BTreeMap<SettingsFile, SettingsParseResult>,
+}
+
+type EditSettings = Box<dyn Send + FnOnce(String, AsyncApp) -> Result<String>>;
+
+enum SettingsFileUpdate {
+    User(EditSettings),
+    Server(EditSettings),
+    Draft(Vec<SettingsDraft>),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -378,10 +389,11 @@ impl SettingsStore {
             .block_on(user_settings_file_rx.next())
             .unwrap();
 
-        let result = self.set_user_settings(&user_content, cx);
-        settings_changed(SettingsFile::User, result, cx);
-        let result = self.set_global_settings(&global_content, cx);
-        settings_changed(SettingsFile::Global, result, cx);
+        let (user, user_result) = self.parse_user_settings(&user_content);
+        let (global, global_result) = self.parse_global_settings(&global_content);
+        self.apply_settings_files(user, global, cx);
+        settings_changed(SettingsFile::User, user_result, cx);
+        settings_changed(SettingsFile::Global, global_result, cx);
 
         self._settings_files_watcher = Some(cx.spawn(async move |cx| {
             let _user_settings_watcher = user_settings_watcher;
@@ -545,79 +557,152 @@ impl SettingsStore {
     }
 
     pub async fn load_settings(fs: &Arc<dyn Fs>) -> Result<String> {
+        Ok(Self::read_settings_file(fs)
+            .await?
+            .unwrap_or_else(|| crate::initial_user_settings_content().into_owned()))
+    }
+
+    async fn read_settings_file(fs: &Arc<dyn Fs>) -> Result<Option<String>> {
         match fs.load(paths::settings_file()).await {
-            result @ Ok(_) => result,
+            Ok(text) => Ok(Some(text)),
             Err(err) => {
                 if let Some(e) = err.downcast_ref::<std::io::Error>()
                     && e.kind() == std::io::ErrorKind::NotFound
                 {
-                    return Ok(crate::initial_user_settings_content().to_string());
+                    return Ok(None);
                 }
                 Err(err)
             }
         }
     }
 
+    async fn apply_settings_file_update(
+        fs: Arc<dyn Fs>,
+        update: SettingsFileUpdate,
+        cx: AsyncApp,
+        receipt: &oneshot::Sender<Result<()>>,
+    ) -> Result<()> {
+        let server = matches!(update, SettingsFileUpdate::Server(_));
+        let draft = matches!(update, SettingsFileUpdate::Draft(_));
+        // Ordinary updates may be fire-and-forget. Only an explicit draft
+        // owns a cancellable receipt, up to the atomic write.
+        if draft && receipt.is_canceled() {
+            anyhow::bail!("Settings update cancelled.");
+        }
+        let path = paths::settings_file();
+        let resolve = || async {
+            if fs.metadata(path).await?.is_some() {
+                fs.canonicalize(path).await
+            } else {
+                Ok(path.to_path_buf())
+            }
+        };
+        let resolved = resolve()
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not resolve the settings file."))?;
+        let write_error = || anyhow::anyhow!("Could not write the settings file.");
+        let new_text = match update {
+            SettingsFileUpdate::Draft(drafts) => {
+                let previous = Self::read_settings_file(&fs)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("Could not read the settings file."))?;
+                // Migration and JSONC edits can parse the document several
+                // times. Keep the window responsive while the queue waits.
+                let (previous, merged) = cx
+                    .background_spawn(async move {
+                        let merged = SettingsDraft::merge_file(
+                            &drafts,
+                            previous.as_deref().unwrap_or_default(),
+                        )?;
+                        anyhow::Ok((previous, merged))
+                    })
+                    .await?;
+                if receipt.is_canceled() {
+                    anyhow::bail!("Settings update cancelled.");
+                }
+                if resolved != resolve().await.map_err(|_| SettingsDraftError::Conflict)? {
+                    return Err(SettingsDraftError::Conflict.into());
+                }
+                let unchanged = previous.as_deref().unwrap_or_default() == merged;
+                let expected = match previous {
+                    Some(text) => fs::FileSnapshot::Present(text.into_bytes()),
+                    None => fs::FileSnapshot::Missing,
+                };
+                if unchanged {
+                    // The background merge may have overlapped an external
+                    // save even when this request did not need to write.
+                    let latest = fs::FileSnapshot::read(fs.as_ref(), &resolved)
+                        .await
+                        .map_err(|_| SettingsDraftError::Conflict)?;
+                    if latest != expected {
+                        return Err(SettingsDraftError::Conflict.into());
+                    }
+                } else {
+                    if matches!(expected, fs::FileSnapshot::Missing) {
+                        fs.create_dir(paths::config_dir())
+                            .await
+                            .map_err(|_| write_error())?;
+                    }
+                    if receipt.is_canceled() {
+                        anyhow::bail!("Settings update cancelled.");
+                    }
+                    fs.atomic_write_checked(resolved, expected, merged.as_bytes().to_vec())
+                        .await
+                        .map_err(|error| {
+                            if error.is::<fs::FileChanged>() {
+                                SettingsDraftError::Conflict.into()
+                            } else {
+                                write_error()
+                            }
+                        })?;
+                }
+                merged
+            }
+            SettingsFileUpdate::User(edit) | SettingsFileUpdate::Server(edit) => {
+                let text = edit(Self::load_settings(&fs).await?, cx.clone())?;
+                fs.atomic_write(resolved, text.clone())
+                    .await
+                    .map_err(|_| write_error())?;
+                text
+            }
+        };
+        cx.update_global(|store: &mut SettingsStore, cx| {
+            if server {
+                store.set_server_settings(&new_text, cx)
+            } else {
+                store.set_user_settings(&new_text, cx).result().map(|_| ())
+            }
+        })
+        .map_err(|error| {
+            if draft {
+                anyhow::anyhow!("Could not apply the updated settings.")
+            } else {
+                error
+            }
+        })
+    }
+
     fn update_settings_file_inner(
         &self,
         fs: Arc<dyn Fs>,
-        server_settings: bool,
-        update: Box<dyn Send + FnOnce(String, AsyncApp) -> Result<String>>,
+        update: SettingsFileUpdate,
     ) -> oneshot::Receiver<Result<()>> {
         let (tx, rx) = oneshot::channel::<Result<()>>();
         self.setting_file_updates_tx
             .unbounded_send(Box::new(move |cx: AsyncApp| {
                 async move {
-                    let res = async move {
-                        let old_text = Self::load_settings(&fs).await?;
-                        let new_text = update(old_text, cx.clone())?;
-
-                        let settings_path = paths::settings_file().as_path();
-                        if fs.is_file(settings_path).await {
-                            let resolved_path =
-                                fs.canonicalize(settings_path).await.with_context(|| {
-                                    format!(
-                                        "Failed to canonicalize settings path {:?}",
-                                        settings_path
-                                    )
-                                })?;
-
-                            fs.atomic_write(resolved_path.clone(), new_text.clone())
-                                .await
-                                .with_context(|| {
-                                    format!("Failed to write settings to file {:?}", resolved_path)
-                                })?;
-                        } else {
-                            fs.atomic_write(settings_path.to_path_buf(), new_text.clone())
-                                .await
-                                .with_context(|| {
-                                    format!("Failed to write settings to file {:?}", settings_path)
-                                })?;
-                        }
-
-                        cx.update_global(|store: &mut SettingsStore, cx| {
-                            if server_settings {
-                                store.set_server_settings(&new_text, cx)
-                            } else {
-                                store.set_user_settings(&new_text, cx).result().map(|_| ())
-                            }
-                        })
+                    let result = Self::apply_settings_file_update(fs, update, cx, &tx).await;
+                    // Forward unobserved failures to the queue's error logger.
+                    match tx.send(result) {
+                        Ok(()) => Ok(()),
+                        Err(unobserved) => unobserved,
                     }
-                    .await;
-
-                    let new_res = match &res {
-                        Ok(_) => anyhow::Ok(()),
-                        Err(e) => Err(anyhow::anyhow!("{:?}", e)),
-                    };
-
-                    _ = tx.send(new_res);
-                    res
                 }
                 .boxed_local()
             }))
             .map_err(|err| anyhow::format_err!("Failed to update settings file: {}", err))
             .log_with_level(log::Level::Warn);
-        return rx;
+        rx
     }
 
     pub fn update_settings_file(
@@ -636,31 +721,31 @@ impl SettingsStore {
         let mut update = Some(update);
         self.update_settings_file_inner(
             fs,
-            false,
-            Box::new(move |old_text: String, cx: AsyncApp| {
+            SettingsFileUpdate::User(Box::new(move |old_text, cx| {
                 cx.read_global(|store: &SettingsStore, cx| {
                     store.new_text_for_update_inner(old_text, &mut |content| {
                         (update.take().expect("called once"))(content, cx)
                     })
                 })
-            }),
+            })),
         )
     }
 
-    pub fn import_vscode_settings(
+    pub fn apply_user_drafts(
         &self,
         fs: Arc<dyn Fs>,
-        vscode_settings: VsCodeSettings,
+        drafts: Vec<SettingsDraft>,
     ) -> oneshot::Receiver<Result<()>> {
-        self.update_settings_file_inner(
-            fs,
-            false,
-            Box::new(move |old_text: String, cx: AsyncApp| {
-                cx.read_global(|store: &SettingsStore, _cx| {
-                    store.get_vscode_edits(old_text, &vscode_settings)
-                })
-            }),
-        )
+        self.update_settings_file_inner(fs, SettingsFileUpdate::Draft(drafts))
+    }
+
+    #[cfg(test)]
+    fn apply_user_draft(
+        &self,
+        fs: Arc<dyn Fs>,
+        draft: SettingsDraft,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.apply_user_drafts(fs, vec![draft])
     }
 
     /// Writes this host's settings file and applies it to the server settings layer.
@@ -671,12 +756,11 @@ impl SettingsStore {
     ) -> oneshot::Receiver<Result<()>> {
         self.update_settings_file_inner(
             fs,
-            true,
-            Box::new(move |old_text, cx| {
+            SettingsFileUpdate::Server(Box::new(move |old_text, cx| {
                 cx.read_global(|store: &SettingsStore, _| {
                     store.new_text_for_update(old_text, update)
                 })
-            }),
+            })),
         )
     }
 
@@ -762,7 +846,18 @@ impl SettingsStore {
         target_file: SettingsFile,
         pick: fn(&'a SettingsContent) -> Option<T>,
     ) -> (SettingsFile, Option<T>) {
-        self.get_value_from_file_inner(target_file, pick, true)
+        self.get_value_with_drafts(target_file, pick, [])
+    }
+
+    /// A draft replaces the entire file at its scope, so an unset field inherits
+    /// from the next applicable scope rather than its previously saved value.
+    pub fn get_value_with_drafts<'a, T: 'a>(
+        &'a self,
+        target_file: SettingsFile,
+        pick: fn(&'a SettingsContent) -> Option<T>,
+        drafts: impl IntoIterator<Item = (SettingsFile, &'a SettingsContent)>,
+    ) -> (SettingsFile, Option<T>) {
+        self.get_value_from_file_inner(target_file, pick, true, drafts)
     }
 
     /// Same as `Self::get_value_from_file` except that it does not include the current file.
@@ -772,7 +867,7 @@ impl SettingsStore {
         target_file: SettingsFile,
         pick: fn(&'a SettingsContent) -> Option<T>,
     ) -> (SettingsFile, Option<T>) {
-        self.get_value_from_file_inner(target_file, pick, false)
+        self.get_value_from_file_inner(target_file, pick, false, [])
     }
 
     fn get_value_from_file_inner<'a, T: 'a>(
@@ -780,42 +875,36 @@ impl SettingsStore {
         target_file: SettingsFile,
         pick: fn(&'a SettingsContent) -> Option<T>,
         include_target_file: bool,
+        drafts: impl IntoIterator<Item = (SettingsFile, &'a SettingsContent)>,
     ) -> (SettingsFile, Option<T>) {
-        // todo(settings_ui): Add a metadata field for overriding the "overrides" tag, for contextually different settings
-        //  e.g. disable AI isn't overridden, or a vec that gets extended instead or some such
-
-        // todo(settings_ui) cache all files
-        let all_files = self.get_all_files();
-        let mut found_file = false;
-
-        for file in all_files.into_iter() {
-            if !found_file && file != SettingsFile::Default {
-                if file != target_file {
-                    continue;
-                }
-                found_file = true;
-                if !include_target_file {
-                    continue;
-                }
+        let drafts = BTreeMap::from_iter(drafts);
+        let lookup = |file: SettingsFile| {
+            if file < target_file || (!include_target_file && file == target_file) {
+                return None;
             }
-
-            if let SettingsFile::Project((worktree_id, ref path)) = file
-                && let SettingsFile::Project((target_worktree_id, ref target_path)) = target_file
-                && (worktree_id != target_worktree_id || !target_path.starts_with(&path))
-            {
-                // if requesting value from a local file, don't return values from local files in different worktrees
-                continue;
-            }
-
-            let Some(content) = self.get_content_for_file(file.clone()) else {
-                continue;
-            };
-            if let Some(value) = pick(content) {
-                return (file, Some(value));
+            let content = drafts
+                .get(&file)
+                .copied()
+                .or_else(|| self.get_content_for_file(file.clone()))?;
+            Some((file, Some(pick(content)?)))
+        };
+        // A new file may not exist in the store yet. Only its own ancestors
+        // can contribute project overrides, including unsaved parent drafts.
+        if let SettingsFile::Project((root, path)) = &target_file {
+            for ancestor in path.ancestors() {
+                if let Some(found) = lookup(SettingsFile::Project((*root, ancestor.into_arc()))) {
+                    return found;
+                }
             }
         }
-
-        (SettingsFile::Default, None)
+        [
+            SettingsFile::Server,
+            SettingsFile::User,
+            SettingsFile::Default,
+        ]
+        .into_iter()
+        .find_map(lookup)
+        .unwrap_or((SettingsFile::Default, None))
     }
 
     #[inline(always)]
@@ -885,12 +974,6 @@ impl SettingsStore {
             new_text.replace_range(range, &replacement);
         }
         Ok(new_text)
-    }
-
-    pub fn get_vscode_edits(&self, old_text: String, vscode: &VsCodeSettings) -> Result<String> {
-        self.new_text_for_update(old_text, |content| {
-            content.merge_from(&vscode.settings_content())
-        })
     }
 
     /// Updates the value of a setting in a JSON file, returning a list
@@ -987,24 +1070,21 @@ impl SettingsStore {
         user_settings_content: &str,
         cx: &mut App,
     ) -> SettingsParseResult {
+        let (user, result) = self.parse_user_settings(user_settings_content);
+        self.apply_settings_files(user, None, cx);
+        result
+    }
+
+    fn parse_user_settings(
+        &mut self,
+        user_settings_content: &str,
+    ) -> (Option<UserSettingsContent>, SettingsParseResult) {
         if self.last_user_settings_content.as_deref() == Some(user_settings_content) {
-            return SettingsParseResult {
-                parse_status: ParseStatus::Unchanged,
-                migration_status: MigrationStatus::NotNeeded,
-            };
+            return (None, SettingsParseResult::unchanged());
         }
         self.last_user_settings_content = Some(user_settings_content.to_string());
 
-        let (settings, parse_result) = self.parse_and_migrate_zed_settings::<UserSettingsContent>(
-            user_settings_content,
-            SettingsFile::User,
-        );
-
-        if let Some(settings) = settings {
-            self.user_settings = Some(settings);
-            self.recompute_values(None, cx);
-        }
-        return parse_result;
+        self.parse_and_migrate_zed_settings(user_settings_content, SettingsFile::User)
     }
 
     /// Sets the global settings via a JSON string.
@@ -1014,24 +1094,41 @@ impl SettingsStore {
         global_settings_content: &str,
         cx: &mut App,
     ) -> SettingsParseResult {
+        let (global, result) = self.parse_global_settings(global_settings_content);
+        self.apply_settings_files(None, global, cx);
+        result
+    }
+
+    fn parse_global_settings(
+        &mut self,
+        global_settings_content: &str,
+    ) -> (Option<SettingsContent>, SettingsParseResult) {
         if self.last_global_settings_content.as_deref() == Some(global_settings_content) {
-            return SettingsParseResult {
-                parse_status: ParseStatus::Unchanged,
-                migration_status: MigrationStatus::NotNeeded,
-            };
+            return (None, SettingsParseResult::unchanged());
         }
         self.last_global_settings_content = Some(global_settings_content.to_string());
 
-        let (settings, parse_result) = self.parse_and_migrate_zed_settings::<SettingsContent>(
-            global_settings_content,
-            SettingsFile::Global,
-        );
+        self.parse_and_migrate_zed_settings(global_settings_content, SettingsFile::Global)
+    }
 
-        if let Some(settings) = settings {
-            self.global_settings = Some(Box::new(settings));
-            self.recompute_values(None, cx);
+    fn apply_settings_files(
+        &mut self,
+        user: Option<UserSettingsContent>,
+        global: Option<SettingsContent>,
+        cx: &mut App,
+    ) {
+        // A parse error can still yield usable settings. Only missing values keep
+        // the last successful contents, including when a file is unchanged.
+        if user.is_none() && global.is_none() {
+            return;
         }
-        return parse_result;
+        if let Some(settings) = user {
+            self.user_settings = Some(settings);
+        }
+        if let Some(settings) = global {
+            self.global_settings = Some(Box::new(settings));
+        }
+        self.recompute_values(None, cx);
     }
 
     pub fn set_server_settings(
@@ -1111,12 +1208,21 @@ impl SettingsStore {
                 });
             }
             (LocalSettingsPath::InWorktree(directory_path), LocalSettingsKind::Settings, None) => {
-                zed_settings_changed = self
+                let removed = self
                     .local_settings
                     .remove(&(root_id, directory_path.clone()))
                     .is_some();
                 self.file_errors
                     .remove(&SettingsFile::Project((root_id, directory_path)));
+                if removed {
+                    // Recomputing a subtree only visits surviving files. A deleted
+                    // override must also disappear from the per-setting lookup cache.
+                    for setting in self.setting_values.values_mut() {
+                        setting.clear_local_values(root_id);
+                    }
+                    self.recompute_values(Some((root_id, RelPath::empty())), cx);
+                }
+                return Ok(());
             }
             (
                 LocalSettingsPath::InWorktree(directory_path),
@@ -1545,6 +1651,13 @@ impl Default for SettingsParseResult {
 }
 
 impl SettingsParseResult {
+    fn unchanged() -> Self {
+        Self {
+            parse_status: ParseStatus::Unchanged,
+            migration_status: MigrationStatus::NotNeeded,
+        }
+    }
+
     pub fn unwrap(self) -> bool {
         self.result().unwrap()
     }
@@ -1725,7 +1838,7 @@ mod tests {
     use std::{cell::RefCell, num::NonZeroU32};
 
     use crate::{
-        ClosePosition, ItemSettingsContent, VsCodeSettingsSource, default_settings,
+        ClosePosition, ItemSettingsContent, default_settings,
         settings_content::LanguageSettingsContent, test_settings,
     };
 
@@ -1779,18 +1892,237 @@ mod tests {
         }
     }
 
-    #[derive(Debug, PartialEq)]
-    struct ThemeSettings {
-        buffer_font_family: FontFamilyName,
-        buffer_font_fallbacks: Vec<FontFamilyName>,
+    #[gpui::test]
+    async fn test_watch_settings_files_merges_initial_values_once(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+
+        thread_local! {
+            static CONVERSIONS: Cell<usize> = const { Cell::new(0) };
+        }
+        struct CountedSetting;
+        impl Settings for CountedSetting {
+            fn from_settings(_: &SettingsContent) -> Self {
+                CONVERSIONS.set(CONVERSIONS.get() + 1);
+                Self
+            }
+        }
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.create_dir(paths::config_dir())
+            .await
+            .expect("config directory");
+        for populated in [false, true] {
+            if populated {
+                fs.insert_file(
+                    paths::global_settings_file(),
+                    br#"{"tab_size": 2, "disable_ai": true, "auto_update": false}"#.to_vec(),
+                )
+                .await;
+                let user = serde_json::json!({
+                    "tab_size": 3,
+                    "disable_ai": false,
+                    "preferred_line_length": 80,
+                    (std::env::consts::OS): {"preferred_line_length": 96},
+                    "profiles": {"work": {"settings": {"tab_size": 5}}}
+                });
+                fs.insert_file(paths::settings_file(), user.to_string().into_bytes())
+                    .await;
+            }
+            cx.update(|cx| {
+                cx.set_global(ActiveSettingsProfileName("work".into()));
+                let mut store = SettingsStore::test(cx);
+                store.register_setting::<CountedSetting>();
+                store.register_setting::<DefaultLanguageSettings>();
+                CONVERSIONS.set(0);
+                store.watch_settings_files(fs.clone(), cx, |_, result, _| {
+                    assert_eq!(result, SettingsParseResult::default());
+                });
+                assert_eq!(CONVERSIONS.get(), 1);
+                if populated {
+                    let settings = store.get::<DefaultLanguageSettings>(None);
+                    assert_eq!(settings.tab_size.get(), 5);
+                    assert_eq!(settings.preferred_line_length, 96);
+                    assert_eq!(store.merged_settings().auto_update, Some(false));
+                    assert!(
+                        store
+                            .merged_settings()
+                            .project
+                            .disable_ai
+                            .is_some_and(|value| value.0)
+                    );
+                }
+            });
+        }
     }
 
-    impl Settings for ThemeSettings {
-        fn from_settings(content: &SettingsContent) -> Self {
-            let content = content.theme.clone();
-            ThemeSettings {
-                buffer_font_family: content.buffer_font_family.unwrap(),
-                buffer_font_fallbacks: content.buffer_font_fallbacks.unwrap(),
+    #[gpui::test]
+    async fn test_watch_settings_files_reports_and_reloads_each_file(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let invalid = b"{";
+        let migrated = br#"{"show_inline_completions": true, "tab_size": 6}"#;
+        for (user, global, failed_file, migrated_file) in [
+            (
+                invalid.as_slice(),
+                migrated.as_slice(),
+                SettingsFile::User,
+                SettingsFile::Global,
+            ),
+            (
+                migrated.as_slice(),
+                invalid.as_slice(),
+                SettingsFile::Global,
+                SettingsFile::User,
+            ),
+        ] {
+            let fs = FakeFs::new(cx.background_executor.clone());
+            fs.create_dir(paths::config_dir())
+                .await
+                .expect("config directory");
+            fs.insert_file(paths::settings_file(), user.to_vec()).await;
+            fs.insert_file(paths::global_settings_file(), global.to_vec())
+                .await;
+            let notifications = Rc::new(RefCell::new(Vec::new()));
+            cx.update(|cx| {
+                let mut store = SettingsStore::test(cx);
+                store.register_setting::<DefaultLanguageSettings>();
+                store.watch_settings_files(fs.clone(), cx, {
+                    let notifications = notifications.clone();
+                    move |file, result, _| notifications.borrow_mut().push((file, result))
+                });
+                assert_eq!(store.get::<DefaultLanguageSettings>(None).tab_size.get(), 6);
+                assert!(
+                    store
+                        .error_for_file(failed_file)
+                        .expect("parse error")
+                        .parse_error()
+                        .is_some()
+                );
+                assert_eq!(
+                    store.error_for_file(migrated_file),
+                    Some(SettingsParseResult {
+                        parse_status: ParseStatus::Success,
+                        migration_status: MigrationStatus::Succeeded,
+                    })
+                );
+                assert_eq!(
+                    notifications.take(),
+                    [SettingsFile::User, SettingsFile::Global].map(|file| {
+                        let result = store.error_for_file(file.clone()).expect("file status");
+                        (file, result)
+                    }),
+                );
+                cx.set_global(store);
+            });
+
+            fs.insert_file(paths::settings_file(), br#"{"tab_size": 7}"#.to_vec())
+                .await;
+            cx.run_until_parked();
+            assert_eq!(
+                notifications.take(),
+                [(SettingsFile::User, SettingsParseResult::default())]
+            );
+            cx.update(|cx| {
+                let store = cx.global::<SettingsStore>();
+                assert_eq!(store.get::<DefaultLanguageSettings>(None).tab_size.get(), 7);
+                assert!(store.error_for_file(SettingsFile::User).is_none());
+                assert!(store.error_for_file(SettingsFile::Global).is_some());
+            });
+
+            fs.insert_file(
+                paths::global_settings_file(),
+                br#"{"tab_size": 2, "preferred_line_length": 91}"#.to_vec(),
+            )
+            .await;
+            cx.run_until_parked();
+            assert_eq!(
+                notifications.take(),
+                [(SettingsFile::Global, SettingsParseResult::default())]
+            );
+            cx.update(|cx| {
+                let store = cx.global::<SettingsStore>();
+                let settings = store.get::<DefaultLanguageSettings>(None);
+                assert_eq!(settings.tab_size.get(), 7);
+                assert_eq!(settings.preferred_line_length, 91);
+                assert!(store.error_for_file(SettingsFile::Global).is_none());
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn settings_draft_no_op_checks_the_last_read_before_publishing(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let path = paths::settings_file();
+        fs.create_dir(paths::config_dir()).await.expect("root");
+        fs.insert_file(path, br#"{"tab_size":4}"#.to_vec()).await;
+        let mut draft = SettingsDraft::new(&SettingsContent::default());
+        draft.edit(|content| content.project.all_languages.defaults.tab_size = NonZeroU32::new(4));
+        fs.before_load_bytes(path, {
+            let fs = fs.clone();
+            async move {
+                fs.insert_file(path, br#"{"tab_size":8}"#.to_vec()).await;
+            }
+            .boxed()
+        });
+        let result = cx
+            .update(|cx| {
+                cx.global::<SettingsStore>()
+                    .apply_user_draft(fs.clone(), draft)
+            })
+            .await
+            .expect("receipt");
+        let error = result.expect_err("disk value changed during merge");
+        assert_eq!(error.downcast_ref(), Some(&SettingsDraftError::Conflict));
+        assert_eq!(fs.load(path).await.expect("disk"), r#"{"tab_size":8}"#);
+        cx.read(|cx| assert!(cx.global::<SettingsStore>().raw_user_settings().is_none()));
+    }
+
+    #[gpui::test]
+    async fn settings_writes_preserve_dangling_symlink_and_retry_at_valid_target(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        let path = paths::settings_file();
+        let target = paths::config_dir().join("linked.json");
+        fs.create_dir(paths::config_dir()).await.expect("test root");
+        fs.insert_symlink(path, target.clone()).await;
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let mut draft = SettingsDraft::new(&SettingsContent::default());
+        draft.edit(|content| content.vim_mode = Some(true));
+        for destination_exists in [false, true] {
+            if destination_exists {
+                fs.insert_file(&target, br#"{"auto_update":false}"#.to_vec())
+                    .await;
+            }
+            let result = cx
+                .update(|cx| {
+                    cx.global::<SettingsStore>()
+                        .apply_user_draft(fs.clone(), draft.clone())
+                })
+                .await
+                .expect("open queue");
+            assert_eq!(result.is_ok(), destination_exists);
+            assert_eq!(fs.read_link(path).await.expect("link retained"), target);
+            if destination_exists {
+                let json = settings_json::parse_json_with_comments::<serde_json::Value>(
+                    &fs.load(&target).await.expect("written"),
+                )
+                .expect("JSON");
+                assert_eq!(
+                    json,
+                    serde_json::json!({"auto_update":false,"vim_mode":true})
+                );
+            } else {
+                assert!(!fs.is_file(&target).await);
             }
         }
     }
@@ -1902,6 +2234,53 @@ mod tests {
             store.get::<AutoUpdateSetting>(None),
             &AutoUpdateSetting { auto_update: false },
             "dev override from default settings should apply",
+        );
+    }
+
+    #[gpui::test]
+    fn deleting_local_settings_restores_parent_without_losing_children(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &default_settings());
+        store.register_setting::<DefaultLanguageSettings>();
+        let tree = WorktreeId::from_usize(1);
+        let other = WorktreeId::from_usize(2);
+        for (id, path, content) in [
+            (tree, rel_path("src"), Some(r#"{"tab_size":3}"#)),
+            (tree, rel_path("src/main"), Some(r#"{"tab_size":6}"#)),
+            (
+                tree,
+                rel_path("src/main/sub"),
+                Some(r#"{"preferred_line_length":91}"#),
+            ),
+            (other, rel_path("src/main"), Some(r#"{"tab_size":8}"#)),
+            (tree, rel_path("src/main"), None),
+        ] {
+            store
+                .set_local_settings(
+                    id,
+                    LocalSettingsPath::InWorktree(path.into()),
+                    LocalSettingsKind::Settings,
+                    content,
+                    cx,
+                )
+                .expect("change project settings");
+        }
+        let value = |worktree_id, path| {
+            store.get::<DefaultLanguageSettings>(Some(SettingsLocation { worktree_id, path }))
+        };
+        assert_eq!(value(tree, rel_path("src/main/App.java")).tab_size.get(), 3);
+        assert_eq!(
+            value(tree, rel_path("src/main/sub/Test.java"))
+                .tab_size
+                .get(),
+            3
+        );
+        assert_eq!(
+            value(tree, rel_path("src/main/sub/Test.java")).preferred_line_length,
+            91
+        );
+        assert_eq!(
+            value(other, rel_path("src/main/App.java")).tab_size.get(),
+            8
         );
     }
 
@@ -2363,6 +2742,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn retired_keymap_is_ignored_and_survives_unrelated_updates(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &default_settings());
+        let original = r#"{
+            // Keep the original preference for older builds.
+            "base_keymap": "VSCode", // Do not migrate this value.
+            "profiles": { "work": { "settings": { "base_keymap": "None", "helix_mode": true } } },
+            "vim_mode": true,
+            "auto_update": false
+        }"#;
+        assert_eq!(
+            store.set_user_settings(original, cx),
+            SettingsParseResult::default()
+        );
+        let user = store.raw_user_settings().expect("loaded user preferences");
+        let typed = serde_json::to_value(user).expect("serialized user preferences");
+        assert!(typed.get("base_keymap").is_none());
+        let profile = typed.pointer("/profiles/work/settings").expect("profile");
+        assert!(profile.get("base_keymap").is_none());
+        assert_eq!(profile.get("helix_mode"), Some(&Value::Bool(true)));
+        assert_eq!(store.merged_settings().vim_mode, Some(true));
+        assert_eq!(store.merged_settings().auto_update, Some(false));
+
+        let updated = store
+            .new_text_for_update(original.to_owned(), |settings| {
+                settings.auto_update = Some(true);
+            })
+            .expect("update an unrelated preference");
+        pretty_assertions::assert_eq!(
+            updated,
+            original.replace("\"auto_update\": false", "\"auto_update\": true")
+        );
+        assert_eq!(
+            store.set_user_settings(&updated, cx),
+            SettingsParseResult::default()
+        );
+        assert_eq!(store.merged_settings().auto_update, Some(true));
+        assert_eq!(store.merged_settings().vim_mode, Some(true));
+    }
+
+    #[gpui::test]
     fn test_edits_for_update_returns_error_on_invalid_json(cx: &mut App) {
         let store = SettingsStore::new(cx, &test_settings());
 
@@ -2372,526 +2791,79 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_vscode_import(cx: &mut App) {
-        let mut store = SettingsStore::new(cx, &test_settings());
-        store.register_setting::<DefaultLanguageSettings>();
-        store.register_setting::<ItemSettings>();
-        store.register_setting::<AutoUpdateSetting>();
-        store.register_setting::<ThemeSettings>();
+    fn updating_editor_settings_preserves_user_preferences(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &default_settings());
+        let original = r#"{
+            // Keep crash reporting independent of usage metrics.
+            "telemetry": { "diagnostics": true, "metrics": false, "anthropic_retention": false },
+            "vim_mode": true,
+            "preferred_line_length": 99,
+            "tab_size": 2
+        }"#;
+        store
+            .set_user_settings(original, cx)
+            .expect("valid user settings");
 
-        // create settings that werent present
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#" { "editor.tabSize": 37 } "#.to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "tab_size": 37
-            }
-            "#
-            .unindent(),
-            cx,
+        let updated = store
+            .new_text_for_update(original.to_owned(), |settings| {
+                settings.project.all_languages.defaults.tab_size = NonZeroU32::new(4);
+            })
+            .expect("update indentation");
+        pretty_assertions::assert_eq!(
+            updated,
+            original.replace("\"tab_size\": 2", "\"tab_size\": 4")
         );
 
-        // persist settings that were present
-        check_vscode_import(
-            &mut store,
-            r#"{
-                "preferred_line_length": 99,
-            }
-            "#
-            .unindent(),
-            r#"{ "editor.tabSize": 42 }"#.to_owned(),
-            r#"{
-                "base_keymap": "VSCode",
-                "minimap": {
-                    "show": "always"
-                },
-                "tab_size": 42,
-                "preferred_line_length": 99,
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // don't clobber settings that aren't present in vscode
-        check_vscode_import(
-            &mut store,
-            r#"{
-                "preferred_line_length": 99,
-                "tab_size": 42
-            }
-            "#
-            .unindent(),
-            r#"{}"#.to_owned(),
-            r#"{
-                "base_keymap": "VSCode",
-                "minimap": {
-                    "show": "always"
-                },
-                "preferred_line_length": 99,
-                "tab_size": 42
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // custom enum
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "git.decorations.enabled": true }"#.to_owned(),
-            r#"{
-              "project_panel": {
-                "git_status": true
-              },
-              "outline_panel": {
-                "git_status": true
-              },
-              "base_keymap": "VSCode",
-              "tabs": {
-                "git_status": true
-              },
-              "minimap": {
-                "show": "always"
-              }
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // explorer sort settings
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{
-              "explorer.sortOrder": "mixed",
-              "explorer.sortOrderLexicographicOptions": "lower"
-            }"#
-            .unindent(),
-            r#"{
-              "project_panel": {
-                "sort_mode": "mixed",
-                "sort_order": "lower"
-              },
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              }
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // font-family
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "editor.fontFamily": "Cascadia Code, 'Consolas', Courier New" }"#.to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "buffer_font_fallbacks": [
-                "Consolas",
-                "Courier New"
-              ],
-              "buffer_font_family": "Cascadia Code"
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // terminal bell settings - newer accessibility setting
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "accessibility.signals.terminalBell": { "sound": "on" } }"#.to_owned(),
-            r#"{
-              "terminal": {
-                "bell": "system"
-              },
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              }
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // terminal bell settings - newer accessibility setting disabled
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "accessibility.signals.terminalBell": { "sound": "off" } }"#.to_owned(),
-            r#"{
-              "terminal": {
-                "bell": "off"
-              },
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              }
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // terminal bell settings - older enableBell setting (true)
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "terminal.integrated.enableBell": true }"#.to_owned(),
-            r#"{
-              "terminal": {
-                "bell": "system"
-              },
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              }
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // terminal bell settings - older enableBell setting (false)
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "terminal.integrated.enableBell": false }"#.to_owned(),
-            r#"{
-              "terminal": {
-                "bell": "off"
-              },
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              }
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // newer accessibility setting takes precedence over older enableBell
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{
-              "accessibility.signals.terminalBell": { "sound": "off" },
-              "terminal.integrated.enableBell": true
-            }"#
-            .to_owned(),
-            r#"{
-              "terminal": {
-                "bell": "off"
-              },
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              }
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // hover sticky settings
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{
-              "editor.hover.sticky": false,
-              "editor.hover.hidingDelay": 500
-            }"#
-            .to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "hover_popover_hiding_delay": 500,
-              "hover_popover_sticky": false
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // formatOnSave: true with formatOnSaveMode: modificationsIfAvailable
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "editor.formatOnSave": true, "editor.formatOnSaveMode": "modificationsIfAvailable" }"#
-                .to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "format_on_save": "modifications_if_available"
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // formatOnSave: true with formatOnSaveMode: modifications
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "editor.formatOnSave": true, "editor.formatOnSaveMode": "modifications" }"#
-                .to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "format_on_save": "modifications"
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // formatOnSave: true with formatOnSaveMode: file
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "editor.formatOnSave": true, "editor.formatOnSaveMode": "file" }"#.to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "format_on_save": "on"
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // formatOnSaveMode is ignored when formatOnSave is disabled, as in VS Code
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "editor.formatOnSave": false, "editor.formatOnSaveMode": "modifications" }"#
-                .to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "format_on_save": "off"
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // formatOnSaveMode alone does nothing, as formatOnSave defaults to false in VS Code
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "editor.formatOnSaveMode": "modifications" }"#.to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              }
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // formatOnSaveMode not set, formatOnSave: true
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "editor.formatOnSave": true }"#.to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "format_on_save": "on"
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // formatOnSaveMode not set, formatOnSave: false
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{ "editor.formatOnSave": false }"#.to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "format_on_save": "off"
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        // re-importing a file association that is already present should be
-        // idempotent rather than appending a duplicate extension (#56536)
-        check_vscode_import(
-            &mut store,
-            r#"{
-              "file_types": {
-                "c": ["*.keymap"]
-              }
-            }
-            "#
-            .unindent(),
-            r#"{ "files.associations": { "*.keymap": "c" } }"#.to_owned(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "file_types": {
-                "c": ["*.keymap"]
-              }
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{
-              "window.title": "${activeEditorShort}${separator}${rootName}${separator}${appName}",
-              "window.titleSeparator": " - "
-            }"#
-            .unindent(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              },
-              "window_title_separator": " - ",
-              "window_title_format": "${fileName}${separator}${projectName}${separator}${appName}"
-            }
-            "#
-            .unindent(),
-            cx,
-        );
-
-        check_vscode_import(
-            &mut store,
-            r#"{
-            }
-            "#
-            .unindent(),
-            r#"{
-              "window.title": "${unsupportedVariable}"
-            }"#
-            .unindent(),
-            r#"{
-              "base_keymap": "VSCode",
-              "minimap": {
-                "show": "always"
-              }
-            }
-            "#
-            .unindent(),
-            cx,
-        );
+        store
+            .set_user_settings(&updated, cx)
+            .expect("reload user settings");
+        let settings = store.merged_settings();
+        let privacy = settings
+            .telemetry
+            .as_ref()
+            .expect("explicit telemetry settings");
+        assert_eq!(privacy.diagnostics, Some(true));
+        assert_eq!(privacy.metrics, Some(false));
+        assert_eq!(privacy.anthropic_retention, Some(false));
+        assert_eq!(settings.vim_mode, Some(true));
     }
 
-    #[track_caller]
-    fn check_vscode_import(
-        store: &mut SettingsStore,
-        old: String,
-        vscode: String,
-        expected: String,
-        cx: &mut App,
-    ) {
-        store.set_user_settings(&old, cx).ok();
-        let new = store
-            .get_vscode_edits(
-                old,
-                &VsCodeSettings::from_str(&vscode, VsCodeSettingsSource::VsCode).unwrap(),
+    #[gpui::test]
+    fn user_patterns_extend_global_preferences_once(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &default_settings());
+        store
+            .set_global_settings(
+                r#"{
+                    "file_types": { "C": ["*.keymap"] },
+                    "edit_predictions": { "disabled_globs": ["**/inherited/**"] }
+                }"#,
+                cx,
             )
-            .unwrap();
-        pretty_assertions::assert_eq!(new, expected);
+            .expect("valid global settings");
+        store
+            .set_user_settings(
+                r#"{
+                    "file_types": { "C": ["*.keymap"] },
+                    "edit_predictions": { "disabled_globs": ["**/build/**", "..."] }
+                }"#,
+                cx,
+            )
+            .expect("valid user settings");
+
+        let languages = &store.merged_settings().project.all_languages;
+        let associations = languages.file_types.as_ref().expect("file associations");
+        assert_eq!(
+            serde_json::json!(associations.0.get("C")),
+            serde_json::json!(["*.keymap"])
+        );
+        let predictions = languages
+            .edit_predictions
+            .as_ref()
+            .expect("prediction settings");
+        assert_eq!(
+            serde_json::json!(predictions.disabled_globs),
+            serde_json::json!(["**/build/**", "**/inherited/**"])
+        );
     }
 
     #[gpui::test]
@@ -3030,6 +3002,139 @@ mod tests {
         assert_eq!(
             store.get_value_from_file(SettingsFile::User, get),
             (SettingsFile::Default, Some(&default_value))
+        );
+    }
+
+    #[gpui::test]
+    fn settings_draft_missing_project_scope_inherits_without_crossing_roots(cx: &mut App) {
+        let mut store = SettingsStore::new(cx, &test_settings());
+        store
+            .set_user_settings(r#"{"preferred_line_length": 91}"#, cx)
+            .expect("user settings");
+        let root = WorktreeId::from_usize(1);
+        let other = WorktreeId::from_usize(2);
+        let parent = rel_path("src").into_arc();
+        for (worktree, path, length) in [
+            (root, parent.clone(), 92),
+            (root, rel_path("src/sibling").into_arc(), 93),
+            (root, rel_path("src/new/child").into_arc(), 94),
+            (other, RelPath::empty_arc(), 95),
+        ] {
+            store
+                .set_local_settings(
+                    worktree,
+                    LocalSettingsPath::InWorktree(path),
+                    LocalSettingsKind::Settings,
+                    Some(&format!(r#"{{"preferred_line_length":{length}}}"#)),
+                    cx,
+                )
+                .expect("project settings");
+        }
+        let pick = |content: &SettingsContent| {
+            content.project.all_languages.defaults.preferred_line_length
+        };
+        for (path, expected) in [
+            (
+                rel_path("src/new").into_arc(),
+                (SettingsFile::Project((root, parent)), Some(92)),
+            ),
+            (RelPath::empty_arc(), (SettingsFile::User, Some(91))),
+        ] {
+            let missing = SettingsFile::Project((root, path));
+            assert_eq!(store.get_value_from_file(missing.clone(), pick), expected);
+            assert_eq!(store.get_value_up_to_file(missing, pick), expected);
+        }
+    }
+
+    #[gpui::test]
+    fn settings_draft_resets_inherit_from_parent_and_user_drafts(cx: &mut App) {
+        fn pick(settings: &SettingsContent) -> Option<&u32> {
+            settings
+                .project
+                .all_languages
+                .defaults
+                .preferred_line_length
+                .as_ref()
+        }
+
+        let mut store = SettingsStore::test(cx);
+        let root = WorktreeId::from_usize(1);
+        let child = rel_path("src/new").into_arc();
+        store
+            .set_user_settings(r#"{"preferred_line_length": 91}"#, cx)
+            .expect("user settings");
+        store
+            .set_local_settings(
+                root,
+                LocalSettingsPath::InWorktree(child.clone()),
+                LocalSettingsKind::Settings,
+                Some(r#"{"preferred_line_length": 92}"#),
+                cx,
+            )
+            .expect("project settings");
+        let target = SettingsFile::Project((root, child));
+        let parent = SettingsFile::Project((root, rel_path("src").into_arc()));
+        let other = SettingsFile::Project((WorktreeId::from_usize(2), rel_path("src").into_arc()));
+        let draft = |length| {
+            let mut draft = SettingsDraft::new(&SettingsContent::default());
+            draft.edit(|settings| {
+                settings
+                    .project
+                    .all_languages
+                    .defaults
+                    .preferred_line_length = Some(length)
+            });
+            draft
+        };
+        let user = draft(101);
+        let ancestor = draft(102);
+        let unrelated = draft(103);
+        let local = draft(104);
+        let reset = SettingsContent::default();
+        for (at_target, at_parent, at_user, expected) in [
+            (
+                local.content(),
+                ancestor.content(),
+                user.content(),
+                (target.clone(), Some(&104)),
+            ),
+            (
+                &reset,
+                ancestor.content(),
+                user.content(),
+                (parent.clone(), Some(&102)),
+            ),
+            (
+                &reset,
+                &reset,
+                user.content(),
+                (SettingsFile::User, Some(&101)),
+            ),
+            (
+                &reset,
+                &reset,
+                &reset,
+                (SettingsFile::Default, pick(store.raw_default_settings())),
+            ),
+        ] {
+            let drafts = [
+                (SettingsFile::User, at_user),
+                (parent.clone(), at_parent),
+                (target.clone(), at_target),
+                (other.clone(), unrelated.content()),
+            ];
+            assert_eq!(
+                store.get_value_with_drafts(target.clone(), pick, drafts),
+                expected
+            );
+        }
+        assert_eq!(
+            store.get_value_from_file(target.clone(), pick),
+            (target, Some(&92))
+        );
+        assert_eq!(
+            store.get_value_from_file(SettingsFile::User, pick),
+            (SettingsFile::User, Some(&91))
         );
     }
 
@@ -3395,6 +3500,31 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[gpui::test]
+    fn keymap_defaults_and_schema_keep_only_explicit_editing_modes(cx: &mut App) {
+        SettingsStore::test(cx);
+        let schema = SettingsStore::json_schema(&SettingsJsonSchemaParams {
+            language_names: &[],
+            font_names: &[],
+            theme_names: &[],
+            icon_theme_names: &[],
+            lsp_adapter_names: &[],
+            action_names: &[],
+            action_documentation: &HashMap::default(),
+            deprecations: &HashMap::default(),
+            deprecation_messages: &HashMap::default(),
+        });
+        let defaults: Value = crate::parse_json_with_comments(default_settings().as_ref())
+            .expect("default settings should parse");
+        assert!(!schema.to_string().contains("\"base_keymap\""));
+        assert!(schema.pointer("/$defs/BaseKeymapContent").is_none());
+        assert!(defaults.get("base_keymap").is_none());
+        for mode in ["vim_mode", "helix_mode"] {
+            assert!(schema.pointer(&format!("/properties/{mode}")).is_some());
+            assert_eq!(defaults.get(mode), Some(&Value::Bool(false)));
+        }
     }
 
     #[gpui::test]

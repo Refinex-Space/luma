@@ -716,7 +716,8 @@ public final class MappingReader {
     }
 
     /**
-     * 用框架规则合并两层约束，保留处理方法、被重写的契约及两层注解的反查位置。
+     * 用框架规则合并两层约束。契约声明的完整范围用于从参数反查处理器，
+     * 单独记录方法名供反向导航，避免将方法注解的起点当成光标位置。
      *
      * @param seed 控制器文件
      * @param controller 控制器声明
@@ -789,10 +790,11 @@ public final class MappingReader {
         result.put("location", location(method, trees.getTree(method), true));
         result.put("mapping", annotationLocation(mapping));
         result.put("typeMapping", typeMapping);
-        result.put(
-                "contract", mapping.owner.equals(method) ? null
-                        : location(mapping.owner, trees.getTree(mapping.owner), false)
-        );
+        if (!mapping.owner.equals(method)) {
+            var contract = trees.getTree(mapping.owner);
+            result.put("contract", location(mapping.owner, contract, true));
+            result.put("contractDeclaration", location(mapping.owner, contract, false));
+        }
         result.put("declaration", location(method, trees.getTree(method), false));
         return result;
     }

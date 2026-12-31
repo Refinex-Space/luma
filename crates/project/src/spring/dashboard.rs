@@ -2,6 +2,9 @@ mod build;
 mod config;
 mod monitor;
 mod process;
+mod selection;
+pub use selection::BootTarget;
+use selection::ServiceRoot;
 
 use super::{SpringProject, SpringStatus};
 use crate::{
@@ -24,12 +27,33 @@ use std::{
 };
 use util::ResultExt as _;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum BootOrigin {
+    Local,
+    Project,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BootKey {
     pub tree: WorktreeId,
     pub module: String,
     pub main: String,
+    pub origin: BootOrigin,
     pub name: String,
+}
+
+impl BootKey {
+    pub fn is_default(&self) -> bool {
+        self.origin == BootOrigin::Local && self.main.rsplit('.').next() == Some(self.name.as_str())
+    }
+
+    pub fn local_copy(&self, name: String) -> Self {
+        Self {
+            origin: BootOrigin::Local,
+            name,
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +65,15 @@ pub enum BootMode {
     Gradle,
 }
 
+/// Editing a dedicated field must preserve the order of the other JVM
+/// and program arguments, including arguments after a positional separator.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootOptionOrder {
+    profiles: Option<usize>,
+    port: Option<usize>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootConfig {
@@ -48,6 +81,10 @@ pub struct BootConfig {
     pub jdk: Option<PathBuf>,
     pub profiles: Vec<String>,
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub stop_on_entry: bool,
+    #[serde(default)]
+    pub order: BootOptionOrder,
     pub vm_args: Vec<String>,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
@@ -63,6 +100,8 @@ impl Default for BootConfig {
             jdk: None,
             profiles: Vec::new(),
             env: BTreeMap::new(),
+            stop_on_entry: false,
+            order: BootOptionOrder::default(),
             vm_args: Vec::new(),
             args: Vec::new(),
             cwd: None,
@@ -117,6 +156,8 @@ pub struct BootApp {
 
 struct Instance {
     app: BootApp,
+    target: BootTarget,
+    restart: bool,
     logs: VecDeque<String>,
     cancel: async_channel::Sender<()>,
     reaped: async_channel::Receiver<()>,
@@ -126,12 +167,42 @@ struct Instance {
     debugger_failed: bool,
 }
 
+pub struct BootLogUpdate(pub BootKey);
+
+impl gpui::EventEmitter<BootLogUpdate> for SpringDashboard {}
+
+#[derive(Default)]
+struct ServiceAccess {
+    writes: std::sync::Arc<()>,
+    // A stopped or superseded session can still have an open console tab.
+    consoles: Vec<WeakEntity<Session>>,
+}
+
+impl ServiceAccess {
+    fn track(&mut self, session: &Entity<Session>) {
+        self.consoles.retain(|session| session.upgrade().is_some());
+        self.consoles.push(session.downgrade());
+    }
+
+    fn revoke(&mut self, cx: &mut App) {
+        for session in self.consoles.drain(..) {
+            cx.defer(move |cx| {
+                if let Some(session) = session.upgrade() {
+                    session.update(cx, Session::revoke_workspace_access);
+                }
+            });
+        }
+    }
+}
+
 pub struct SpringDashboard {
     project: WeakEntity<Project>,
-    roots: BTreeMap<WorktreeId, PathBuf>,
+    roots: BTreeMap<WorktreeId, ServiceRoot>,
+    access: BTreeMap<WorktreeId, ServiceAccess>,
     saved: BTreeMap<WorktreeId, config::Settings>,
     warnings: Vec<String>,
-    jdks: Vec<JdkInstallation>,
+    jdks: java_runtime::JdkInventory,
+    jdk_settings: std::sync::Arc<settings::JdkSettingsContent>,
     generation: u64,
     runs: BTreeMap<BootKey, Instance>,
     loading: Option<Task<()>>,
@@ -142,8 +213,9 @@ pub struct SpringDashboard {
 impl Project {
     pub fn spring_dashboard(&mut self, cx: &mut Context<Self>) -> Entity<SpringDashboard> {
         let project = cx.entity();
+        let store = self.task_store().clone();
         self.spring_dashboard
-            .get_or_insert_with(|| cx.new(|cx| SpringDashboard::new(project, cx)))
+            .get_or_insert_with(|| cx.new(|cx| SpringDashboard::new(project, store, cx)))
             .clone()
     }
 }
@@ -153,8 +225,29 @@ fn available(slot: &SpringProject) -> bool {
 }
 
 impl SpringDashboard {
-    fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        project: Entity<Project>,
+        store: Entity<crate::task_store::TaskStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         cx.observe(&project, |this, _, cx| this.sync(cx)).detach();
+        cx.observe_global::<settings::SettingsStore>(|this, cx| {
+            let next = java_runtime::jdk_settings(cx);
+            if *this.jdk_settings == next {
+                return;
+            }
+            let rescan = !java_runtime::same_jdk_inventory(&this.jdk_settings, &next);
+            this.jdk_settings = std::sync::Arc::new(next);
+            if rescan && !this.roots.is_empty() {
+                this.refresh(cx);
+            } else {
+                cx.notify();
+            }
+        })
+        .detach();
+        if let Some(inventory) = store.read(cx).task_inventory().cloned() {
+            cx.observe(&inventory, |_, _, cx| cx.notify()).detach();
+        }
         cx.subscribe(&project, |this, _, event, cx| match event {
             crate::Event::Closed => {
                 this.closed = true;
@@ -182,7 +275,13 @@ impl SpringDashboard {
             })
             .detach();
         }
-        cx.on_release(|this, _| this.cancel_all()).detach();
+        cx.on_release(|this, cx| {
+            this.cancel_all();
+            for access in this.access.values_mut() {
+                access.revoke(cx);
+            }
+        })
+        .detach();
         cx.on_app_quit(|this, cx| {
             this.cancel_all();
             let jobs = this
@@ -214,9 +313,11 @@ impl SpringDashboard {
         Self {
             project: project.downgrade(),
             roots: Default::default(),
+            access: Default::default(),
             saved: Default::default(),
             warnings: Vec::new(),
-            jdks: Vec::new(),
+            jdks: java_runtime::JdkInventory::default(),
+            jdk_settings: std::sync::Arc::new(java_runtime::jdk_settings(cx)),
             generation: 0,
             runs: Default::default(),
             loading: None,
@@ -232,12 +333,12 @@ impl SpringDashboard {
         }
     }
 
-    fn trusted_roots(&self, cx: &mut App) -> BTreeMap<WorktreeId, PathBuf> {
+    fn trusted_roots(&self, cx: &mut App) -> BTreeMap<WorktreeId, ServiceRoot> {
         let Some(owner) = self.project.upgrade() else {
             return BTreeMap::new();
         };
         let project = owner.read(cx);
-        if self.closed || !project.is_local() || project.is_shared() {
+        if self.closed || !project.is_local() || project.is_shared() || project.is_read_only(cx) {
             return BTreeMap::new();
         }
         let Some(trust) = TrustedWorktrees::try_get_global(cx) else {
@@ -261,6 +362,10 @@ impl SpringDashboard {
             trees
                 .into_iter()
                 .filter(|(_, root)| !restricted.iter().any(|other| other.starts_with(root)))
+                .filter_map(|(tree, path)| {
+                    let grant = trust.worktree_trust_version(&store, tree, cx)?;
+                    Some((tree, ServiceRoot { path, grant }))
+                })
                 .collect()
         })
     }
@@ -273,10 +378,24 @@ impl SpringDashboard {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let previous = std::mem::take(&mut self.roots);
         self.roots = self.trusted_roots(cx);
         let roots = self.roots.clone();
+        // A re-grant at the same path must not revive an earlier write that
+        // was waiting behind another window or flushing a temporary file.
+        self.access.retain(|tree, access| {
+            if roots.contains_key(tree) && previous.get(tree) == roots.get(tree) {
+                true
+            } else {
+                access.revoke(cx);
+                false
+            }
+        });
+        for tree in roots.keys() {
+            self.access.entry(*tree).or_default();
+        }
         self.runs.retain(|key, run| {
-            if roots.contains_key(&key.tree) {
+            if roots.get(&key.tree) == Some(&run.target.owner) {
                 return true;
             }
             run.cancel.close();
@@ -289,27 +408,28 @@ impl SpringDashboard {
             }
             false
         });
-        self.saved.retain(|tree, _| roots.contains_key(tree));
+        self.saved
+            .retain(|tree, _| roots.contains_key(tree) && roots.get(tree) == previous.get(tree));
         self.warnings.clear();
         self.loading = None;
         cx.notify();
         if roots.is_empty() {
-            self.jdks.clear();
+            self.jdks = java_runtime::JdkInventory::default();
             return;
         }
         let Some(owner) = self.project.upgrade() else {
             return;
         };
         let excluded = owner.read(cx).local_java_roots(cx);
-        let settings = java_runtime::jdk_settings(cx);
+        let settings = self.jdk_settings.clone();
         let task = cx.background_spawn(async move {
             let inventory = java_runtime::scan_jdks(&settings, &excluded);
             let directory = storage();
             let entries = roots
                 .into_iter()
-                .map(|(tree, root)| (tree, config::load(&directory, tree, &root, &excluded)))
+                .map(|(tree, root)| (tree, config::load(&directory, tree, &root.path, &excluded)))
                 .collect::<Vec<_>>();
-            (inventory.installations, entries)
+            (inventory, entries)
         });
         self.loading = Some(cx.spawn(async move |this, cx| {
             let (jdks, entries) = task.await;
@@ -346,8 +466,29 @@ impl SpringDashboard {
     pub fn loading(&self) -> bool {
         self.loading.is_some()
     }
+    pub fn active_run(&self, key: &BootKey) -> Option<&BootApp> {
+        self.runs
+            .get(key)
+            .map(|run| &run.app)
+            .filter(|app| app.state.active())
+    }
+
+    pub fn debug_run(&self, session: &Entity<Session>) -> Option<&BootApp> {
+        self.runs
+            .values()
+            .find(|run| run.session.as_ref() == Some(session) && run.app.state.active())
+            .map(|run| &run.app)
+    }
+
+    pub fn activity(&self) -> Option<&BootState> {
+        self.runs
+            .values()
+            .max_by_key(|run| (run.app.state.active(), run.app.generation))
+            .map(|run| &run.app.state)
+    }
+
     pub fn jdks(&self) -> &[JdkInstallation] {
-        &self.jdks
+        &self.jdks.installations
     }
     pub fn logs(&self, key: &BootKey) -> &VecDeque<String> {
         self.runs
@@ -384,20 +525,21 @@ impl SpringDashboard {
         notes
     }
 
-    pub fn apps(&self, cx: &App) -> Vec<BootApp> {
+    fn declarations(&self, cx: &App) -> BTreeMap<BootKey, BootApp> {
         let Some(owner) = self.project.upgrade() else {
-            return Vec::new();
+            return BTreeMap::new();
         };
         let project = owner.read(cx);
         if self.closed || project.is_shared() || !project.is_local() {
-            return Vec::new();
+            return BTreeMap::new();
         }
         let mut apps = BTreeMap::new();
-        let inventory = project.task_store().read(cx).task_inventory().cloned();
+
         for tree in self.roots.keys().copied() {
             let Some(slot) = project.spring_project(tree).filter(|slot| available(slot)) else {
                 continue;
             };
+            let configurations = self.project_configurations(tree, project, cx);
             for main in &slot.main_classes {
                 let Some(module) = slot
                     .module(&main.location.path)
@@ -416,6 +558,7 @@ impl SpringDashboard {
                 }
                 let key = BootKey {
                     tree,
+                    origin: BootOrigin::Local,
                     module: main.module.clone(),
                     main: main.ty.clone(),
                     name: main.ty.rsplit('.').next().unwrap_or(&main.ty).to_owned(),
@@ -435,24 +578,23 @@ impl SpringDashboard {
                     modes,
                 };
                 apps.insert(key.clone(), app.clone());
-                if let Some(inventory) = &inventory {
-                    for (_, scenario) in inventory.read(cx).worktree_scenarios_from_settings(tree) {
-                        if let Some(config) =
-                            config::from_scenario(&scenario, &key.module, &key.main)
-                        {
-                            let key = BootKey {
-                                name: format!("IDE · {}", scenario.label),
-                                ..key.clone()
-                            };
-                            apps.insert(
-                                key.clone(),
-                                BootApp {
-                                    key,
-                                    config,
-                                    ..app.clone()
-                                },
-                            );
-                        }
+                for scenario in &configurations {
+                    if let Some(config) =
+                        self.project_configuration(scenario, &slot.snapshot, owner, &key.main, cx)
+                    {
+                        let key = BootKey {
+                            origin: BootOrigin::Project,
+                            name: scenario.label.to_string(),
+                            ..key.clone()
+                        };
+                        apps.insert(
+                            key.clone(),
+                            BootApp {
+                                key,
+                                config,
+                                ..app.clone()
+                            },
+                        );
                     }
                 }
                 if let Some(settings) = self.saved.get(&tree) {
@@ -475,6 +617,11 @@ impl SpringDashboard {
                 }
             }
         }
+        apps
+    }
+
+    pub fn apps(&self, cx: &App) -> Vec<BootApp> {
+        let mut apps = self.declarations(cx);
         for (key, run) in &self.runs {
             if run.app.state.active() || apps.contains_key(key) {
                 let mut app = run.app.clone();
@@ -543,14 +690,47 @@ impl SpringDashboard {
         config: Option<BootConfig>,
         cx: &mut Context<Self>,
     ) -> Task<Result<BootKey>> {
-        let original = key.clone();
-        let target = BootKey {
-            name,
-            ..original.clone()
+        let changed = i18n::t("The Spring Boot launch changed. Check the service and try again.");
+        let Some(definition) = self
+            .declarations(cx)
+            .get(key)
+            .and_then(|app| self.target(app, cx))
+        else {
+            return Task::ready(Err(anyhow::anyhow!(changed)));
         };
+        let Some(grant) = self
+            .access
+            .get(&key.tree)
+            .map(|access| std::sync::Arc::downgrade(&access.writes))
+        else {
+            return Task::ready(Err(anyhow::anyhow!(changed)));
+        };
+        let expected = self
+            .saved
+            .get(&key.tree)
+            .and_then(|settings| settings.fingerprint);
+        let generation = self.runs.get(key).map(|run| run.app.generation);
+        let original = key.clone();
+        if original.origin == BootOrigin::Project && (config.is_none() || name == original.name) {
+            return Task::ready(Err(anyhow::anyhow!(i18n::t(
+                "Change the name to save a copy"
+            ))));
+        }
+        let target = original.local_copy(name);
         cx.spawn(async move |this, cx| {
             let (mut next, root, excluded) = this.update(cx, |this, cx| {
                 let owner = this.authorize(&original, cx)?;
+                ensure!(
+                    this.is_current(&definition, cx)
+                        && grant.strong_count() > 0
+                        && this
+                            .saved
+                            .get(&original.tree)
+                            .and_then(|settings| settings.fingerprint)
+                            == expected
+                        && this.runs.get(&original).map(|run| run.app.generation) == generation,
+                    "{changed}"
+                );
                 ensure!(this.loading.is_none(), "Wait for dashboard settings");
                 ensure!(
                     config::valid_name(&target.name),
@@ -588,6 +768,7 @@ impl SpringDashboard {
                     .roots
                     .get(&target.tree)
                     .context("Worktree closed")?
+                    .path
                     .clone();
                 anyhow::Ok((next, root, owner.read(cx).local_java_roots(cx)))
             })??;
@@ -595,12 +776,25 @@ impl SpringDashboard {
             let old = next.fingerprint;
             let fingerprint = cx
                 .background_spawn(async move {
-                    config::publish(&storage(), &root, &excluded, old, &bytes)
+                    config::publish(&storage(), &root, &excluded, old, &bytes, || {
+                        grant.strong_count() > 0
+                    })
                 })
                 .await?;
             next.fingerprint = Some(fingerprint);
             this.update(cx, |this, cx| {
                 this.authorize(&target, cx)?;
+                if !this.is_current(&definition, cx)
+                    || this
+                        .saved
+                        .get(&original.tree)
+                        .and_then(|settings| settings.fingerprint)
+                        != expected
+                    || this.runs.get(&original).map(|run| run.app.generation) != generation
+                {
+                    this.refresh(cx);
+                    anyhow::bail!("{changed}");
+                }
                 this.saved.insert(target.tree, next);
                 if !this
                     .runs
@@ -679,12 +873,7 @@ impl Inputs {
         java_runtime::check_compatibility(&jdk, JdkRole::Run, self.level)?;
         let mut config = config::expand(&self.config)?;
         config::validate(&config, &self.main)?;
-        if !config.profiles.is_empty() {
-            config.vm_args.push(format!(
-                "-Dspring.profiles.active={}",
-                config.profiles.join(",")
-            ));
-        }
+        config.restore_arguments();
         config.vm_args.push(marker.to_owned());
         if let Some(port) = config.port {
             if port != 0
@@ -694,7 +883,6 @@ impl Inputs {
             {
                 anyhow::bail!("Port {port} is already in use");
             }
-            config.args.push(format!("--server.port={port}"));
         }
         Ok(Launch {
             root,
@@ -740,7 +928,6 @@ impl Launch {
             .args(jdwp)
             .args(&self.vm_args)
             .args(paths)
-            .arg(&self.main)
             .args(&self.args);
         Ok(build::BuildCommand {
             command,
@@ -775,6 +962,10 @@ impl SpringDashboard {
             .into_iter()
             .find(|app| &app.key == key)
             .context("Unknown Spring Boot application")?;
+        let target = self
+            .target(&app, cx)
+            .context("Spring Boot application changed")?;
+        ensure!(!self.loading(), "Wait for dashboard settings");
         ensure!(
             !app.state.active(),
             "Spring Boot application is already active"
@@ -830,26 +1021,18 @@ impl SpringDashboard {
                 .snapshot
                 .module(&module)
                 .context("Missing Java module")?;
-            let selection = java_runtime::resolve_jdk(
+            let selection = crate::debugger::java::run_jdk_selection(
+                &slot.snapshot,
+                model,
                 &java_runtime::jdk_settings(cx),
-                &root,
-                Some(&module),
-                JdkRole::Run,
-                Some(&key.name),
+                &key.name,
             );
             let home = config
                 .jdk
                 .clone()
                 .or(selection.home)
-                .or_else(|| model.compiler.vm_location.clone())
-                .or_else(|| slot.snapshot.default_sdk.clone())
                 .context("Select a Spring Boot runtime JDK")?;
-            let level =
-                selection.language_level.max(
-                    model.compiler.target.as_ref().and_then(|target| {
-                        target.strip_prefix("1.").unwrap_or(target).parse().ok()
-                    }),
-                );
+            let level = selection.language_level;
             let inputs = Inputs {
                 root,
                 module: module.clone(),
@@ -886,6 +1069,10 @@ impl SpringDashboard {
         let generation = self.generation;
         let (cancel, stop) = async_channel::bounded(1);
         let (complete, reaped) = async_channel::bounded(1);
+        let access = self
+            .access
+            .get_mut(&key.tree)
+            .context("Spring Boot project closed")?;
         let session = debug.then(|| {
             let store = owner.read(cx).dap_store();
             let session = store.update(cx, |store, cx| {
@@ -898,6 +1085,7 @@ impl SpringDashboard {
                     cx,
                 )
             });
+            access.track(&session);
             let cancel = cancel.clone();
             cx.subscribe(&session, move |_, _, event: &SessionStateEvent, _| {
                 if matches!(event, SessionStateEvent::Shutdown(_)) {
@@ -919,6 +1107,8 @@ impl SpringDashboard {
             key.clone(),
             Instance {
                 app,
+                target,
+                restart: false,
                 logs: VecDeque::new(),
                 cancel: cancel.clone(),
                 reaped: reaped.clone(),
@@ -967,6 +1157,7 @@ impl SpringDashboard {
 
     pub fn stop(&mut self, key: &BootKey, cx: &mut Context<Self>) {
         if let Some(run) = self.runs.get_mut(key).filter(|run| run.app.state.active()) {
+            run.restart = false;
             run.app.state = BootState::Stopping;
             run.cancel.close();
             run.health_request = None;
@@ -978,6 +1169,52 @@ impl SpringDashboard {
             }
             cx.notify();
         }
+    }
+
+    pub fn restart(
+        &mut self,
+        target: &BootTarget,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Entity<Session>>>> {
+        let changed = i18n::t("The Spring Boot launch changed. Check the service and try again.");
+        if !self.is_current(target, cx) {
+            return Task::ready(Err(anyhow::anyhow!(changed)));
+        }
+        let Some(run) = self.runs.get(&target.key).filter(|run| {
+            run.target == *target
+                && run.app.generation == generation
+                && run.app.state == BootState::Running
+        }) else {
+            return Task::ready(Err(anyhow::anyhow!(changed)));
+        };
+        let reaped = run.reaped.clone();
+        let debug = run.app.debug;
+        let config = run.app.config.clone();
+        let target = target.clone();
+        self.stop(&target.key, cx);
+        if let Some(run) = self.runs.get_mut(&target.key) {
+            run.restart = true;
+        }
+        cx.spawn(async move |dashboard, cx| {
+            // A service name can be reused. A completed stop only authorizes the
+            // replacement of this same instance with its original launch values.
+            if reaped.recv().await.is_ok() {
+                anyhow::bail!("Unexpected service completion message");
+            }
+            dashboard.update(cx, |dashboard, cx| {
+                ensure!(dashboard.is_current(&target, cx), "{changed}");
+                let run = dashboard.runs.get_mut(&target.key).context(changed)?;
+                ensure!(
+                    run.app.generation == generation
+                        && run.target == target
+                        && std::mem::take(&mut run.restart)
+                        && !run.app.state.active(),
+                    "{changed}"
+                );
+                dashboard.start(&target.key, config, debug, cx)
+            })?
+        })
     }
 
     pub fn check_health(&mut self, key: &BootKey, port: u16, cx: &mut Context<Self>) -> Result<()> {
@@ -1044,6 +1281,27 @@ impl SpringDashboard {
 }
 
 impl Instance {
+    fn changes_display(&self, update: &process::Update) -> bool {
+        if self.cancel.is_closed() {
+            return false;
+        }
+        match update {
+            process::Update::Line(_) => false,
+            process::Update::Observed(_, pid, ports) => {
+                self.app.state != BootState::Running
+                    || self.app.pid != Some(*pid)
+                    || &self.app.ports != ports
+                    || self.app.message.is_some()
+            }
+            process::Update::Unknown => {
+                self.app.state != BootState::Starting
+                    || self.app.message.as_deref() != Some("Waiting for the application JVM")
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            process::Update::Launcher(_) => true,
+        }
+    }
+
     fn update(&mut self, update: process::Update) {
         match update {
             process::Update::Line(line) => {
@@ -1126,6 +1384,7 @@ impl Request {
         let prepare = async {
             let marker = format!("-Dluma.boot.run={:032x}", rand::random::<u128>());
             let inputs = self.inputs;
+            let stop_on_entry = inputs.config.stop_on_entry;
             let launch = cx
                 .background_spawn({
                     let marker = marker.clone();
@@ -1139,6 +1398,7 @@ impl Request {
                 let (start, request) = futures::channel::oneshot::channel();
                 let debug = crate::debugger::java::BootDebug {
                     launch: Some(start),
+                    stop_on_entry,
                     stop: self.cancel,
                     reaped: self.reaped,
                 };
@@ -1200,9 +1460,12 @@ impl Request {
                         .read(cx)
                         .spring_project(key.tree)
                         .is_some_and(|slot| slot.revision == self.revision)
-                        && this.runs.get(&key).is_some_and(
-                            |run| run.app.generation == generation && !run.cancel.is_closed()
-                        ),
+                        && this
+                            .runs
+                            .get(&key)
+                            .is_some_and(|run| run.app.generation == generation
+                                && !run.cancel.is_closed()
+                                && this.is_current(&run.target, cx)),
                     "Spring Boot project changed before launch"
                 );
                 anyhow::Ok(())
@@ -1226,14 +1489,45 @@ impl Request {
                         .get_mut(&key)
                         .filter(|run| run.app.generation == generation)
                     {
-                        run.update(first);
-                        for _ in 0..127 {
-                            let Ok(update) = messages.try_recv() else {
-                                break;
-                            };
+                        // Log output must not rebuild the set of launch targets
+                        // or refresh the main toolbar on every console write.
+                        let mut state_changed = false;
+                        let mut new_output = false;
+                        let mut debug_output = Vec::new();
+                        for update in std::iter::once(first)
+                            .chain(std::iter::from_fn(|| messages.try_recv().ok()))
+                            .take(128)
+                        {
+                            if let process::Update::Line(line) = &update {
+                                new_output = true;
+                                // The process reader has already redacted this line.
+                                // Never mirror unfiltered bytes or another generation's log.
+                                if run.session.is_some() {
+                                    debug_output.push(format!("{line}\n"));
+                                }
+                            } else {
+                                state_changed |= run.changes_display(&update);
+                            }
                             run.update(update);
                         }
-                        cx.notify();
+                        if state_changed
+                            && let Some(pid) = run.app.pid
+                            && let Some(session) = &run.session
+                        {
+                            session.update(cx, |session, cx| session.record_java_process(pid, cx));
+                        }
+                        if !debug_output.is_empty()
+                            && let Some(session) = &run.session
+                        {
+                            session.update(cx, |session, cx| {
+                                session.append_console_output(debug_output, cx)
+                            });
+                        }
+                        if state_changed {
+                            cx.notify();
+                        } else if new_output {
+                            cx.emit(BootLogUpdate(key.clone()));
+                        }
                     }
                 });
             }

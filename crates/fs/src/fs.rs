@@ -100,9 +100,34 @@ impl From<PathEvent> for PathBuf {
     }
 }
 
+/// Exact bytes observed before a local edit. Absence and an empty file
+/// require different publication rules.
+#[derive(PartialEq, Eq)]
+pub enum FileSnapshot {
+    Missing,
+    Present(Vec<u8>),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The destination changed before the edit could be saved")]
+pub struct FileChanged;
+
+impl FileSnapshot {
+    pub async fn read(fs: &dyn Fs, path: &Path) -> Result<Self> {
+        match fs.metadata(path).await? {
+            Some(meta) if meta.is_dir || meta.is_symlink || meta.is_fifo => Err(FileChanged.into()),
+            Some(_) => Ok(Self::Present(fs.load_bytes(path).await?)),
+            None => Ok(Self::Missing),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Fs: Send + Sync {
     async fn create_dir(&self, path: &Path) -> Result<()>;
+    /// Creates one directory under an existing parent. A competing creator, file or
+    /// dangling symlink at the final component must fail with `AlreadyExists`.
+    async fn create_dir_exclusive(&self, path: &Path) -> Result<()>;
     async fn create_symlink(&self, path: &Path, target: PathBuf) -> Result<()>;
     async fn create_file(&self, path: &Path, options: CreateOptions) -> Result<()>;
     async fn create_file_with(
@@ -155,6 +180,15 @@ pub trait Fs: Send + Sync {
     }
     async fn load_bytes(&self, path: &Path) -> Result<Vec<u8>>;
     async fn atomic_write(&self, path: PathBuf, text: String) -> Result<()>;
+    /// Stage a complete local replacement and check the destination just
+    /// before publishing. The parent directory must exist. Creation never
+    /// overwrites a concurrent creator, including a dangling symbolic link.
+    async fn atomic_write_checked(
+        &self,
+        path: PathBuf,
+        expected: FileSnapshot,
+        data: Vec<u8>,
+    ) -> Result<()>;
     async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()>;
     async fn write(&self, path: &Path, content: &[u8]) -> Result<()>;
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf>;
@@ -839,6 +873,10 @@ impl Fs for RealFs {
         Ok(smol::fs::create_dir_all(path).await?)
     }
 
+    async fn create_dir_exclusive(&self, path: &Path) -> Result<()> {
+        Ok(smol::fs::create_dir(path).await?)
+    }
+
     async fn create_symlink(&self, path: &Path, target: PathBuf) -> Result<()> {
         #[cfg(unix)]
         smol::fs::unix::symlink(target, path).await?;
@@ -1140,6 +1178,19 @@ impl Fs for RealFs {
         })
         .await?;
         Ok(())
+    }
+
+    async fn atomic_write_checked(
+        &self,
+        path: PathBuf,
+        expected: FileSnapshot,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        self.executor
+            .spawn(async move {
+                publish_checked(&path, expected, |temporary| temporary.write_all(&data))
+            })
+            .await
     }
 
     async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()> {
@@ -1611,6 +1662,8 @@ struct FakeFsState {
     metadata_call_count: usize,
     read_dir_call_count: usize,
     read_dir_hooks: BTreeMap<PathBuf, BoxFuture<'static, ()>>,
+    load_bytes_hooks: BTreeMap<PathBuf, BoxFuture<'static, ()>>,
+    path_load_counts: std::collections::HashMap<PathBuf, usize>,
     path_write_counts: std::collections::HashMap<PathBuf, usize>,
     job_event_subscribers: Arc<Mutex<Vec<JobEventSender>>>,
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
@@ -2115,6 +2168,8 @@ impl FakeFs {
             read_dir_call_count: 0,
             metadata_call_count: 0,
             read_dir_hooks: Default::default(),
+            load_bytes_hooks: Default::default(),
+            path_load_counts: Default::default(),
             path_write_counts: Default::default(),
             job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
             trash: Mutex::new(SlotMap::with_key()),
@@ -2216,58 +2271,68 @@ impl FakeFs {
         new_content: Vec<u8>,
         recreate_inode: bool,
     ) -> Result<()> {
-        fn inner(
-            this: &FakeFs,
-            path: &Path,
-            new_content: Vec<u8>,
-            recreate_inode: bool,
-        ) -> Result<()> {
-            let mut state = this.state.lock();
-            let path_buf = path.to_path_buf();
-            *state.path_write_counts.entry(path_buf).or_insert(0) += 1;
-            let new_inode = state.get_and_increment_inode();
-            let new_mtime = state.get_and_increment_mtime();
-            let new_len = new_content.len() as u64;
-            let mut kind = None;
-            state.write_path(path, |entry| {
-                match entry {
-                    btree_map::Entry::Vacant(e) => {
-                        kind = Some(PathEventKind::Created);
-                        e.insert(FakeFsEntry::File {
-                            inode: new_inode,
-                            mtime: new_mtime,
-                            len: new_len,
-                            content: new_content,
-                            git_dir_path: None,
-                        });
-                    }
-                    btree_map::Entry::Occupied(mut e) => {
-                        kind = Some(PathEventKind::Changed);
-                        if let FakeFsEntry::File {
-                            inode,
-                            mtime,
-                            len,
-                            content,
-                            ..
-                        } = e.get_mut()
-                        {
-                            *mtime = new_mtime;
-                            *content = new_content;
-                            *len = new_len;
-                            if recreate_inode {
-                                *inode = new_inode;
-                            }
-                        } else {
-                            anyhow::bail!("not a file")
+        self.write_file_checked(path.as_ref(), new_content, recreate_inode, None)
+    }
+
+    fn write_file_checked(
+        &self,
+        path: &Path,
+        new_content: Vec<u8>,
+        recreate_inode: bool,
+        expected: Option<FileSnapshot>,
+    ) -> Result<()> {
+        let mut state = self.state.lock();
+        if let Some(expected) = expected {
+            match (expected, state.try_entry(path, false)) {
+                (FileSnapshot::Missing, None) => {}
+                (FileSnapshot::Present(previous), Some((FakeFsEntry::File { content, .. }, _)))
+                    if *content == previous => {}
+                _ => return Err(FileChanged.into()),
+            }
+        }
+        let path_buf = path.to_path_buf();
+        *state.path_write_counts.entry(path_buf).or_insert(0) += 1;
+        let new_inode = state.get_and_increment_inode();
+        let new_mtime = state.get_and_increment_mtime();
+        let new_len = new_content.len() as u64;
+        let mut kind = None;
+        state.write_path(path, |entry| {
+            match entry {
+                btree_map::Entry::Vacant(e) => {
+                    kind = Some(PathEventKind::Created);
+                    e.insert(FakeFsEntry::File {
+                        inode: new_inode,
+                        mtime: new_mtime,
+                        len: new_len,
+                        content: new_content,
+                        git_dir_path: None,
+                    });
+                }
+                btree_map::Entry::Occupied(mut e) => {
+                    kind = Some(PathEventKind::Changed);
+                    if let FakeFsEntry::File {
+                        inode,
+                        mtime,
+                        len,
+                        content,
+                        ..
+                    } = e.get_mut()
+                    {
+                        *mtime = new_mtime;
+                        *content = new_content;
+                        *len = new_len;
+                        if recreate_inode {
+                            *inode = new_inode;
                         }
+                    } else {
+                        anyhow::bail!("not a file")
                     }
                 }
-                Ok(())
-            })?;
-            state.emit_event([(path, kind)]);
+            }
             Ok(())
-        }
-        inner(self, path.as_ref(), new_content, recreate_inode)
+        })?;
+        state.emit_event([(path, kind)]);
+        Ok(())
     }
 
     pub fn read_file_sync(&self, path: impl AsRef<Path>) -> Result<Vec<u8>> {
@@ -2283,6 +2348,7 @@ impl FakeFs {
         let path = normalize_path(path);
         self.simulate_random_delay().await;
         let mut state = self.state.lock();
+        *state.path_load_counts.entry(path.clone()).or_default() += 1;
         let entry = state.entry(&path)?;
         entry.file_content(&path).cloned()
     }
@@ -2327,6 +2393,14 @@ impl FakeFs {
     /// The paths currently registered with the watcher backend.
     pub fn registered_watch_paths(&self) -> Vec<PathBuf> {
         self.state.lock().watches.registered_paths.clone()
+    }
+
+    /// A stalled read must suspend just that file, without holding the filesystem lock.
+    pub fn before_load_bytes(&self, path: impl AsRef<Path>, hook: BoxFuture<'static, ()>) {
+        self.state
+            .lock()
+            .load_bytes_hooks
+            .insert(normalize_path(path.as_ref()), hook);
     }
 
     /// Runs once, immediately before the next `read_dir` resolves `path`.
@@ -3043,6 +3117,17 @@ impl FakeFs {
         self.state.lock().metadata_call_count
     }
 
+    /// Counts attempted content loads, including `load` and `load_bytes`. Synchronous
+    /// fixture inspection via `read_file_sync` does not affect this counter.
+    pub fn load_count_for_path(&self, path: impl AsRef<Path>) -> usize {
+        self.state
+            .lock()
+            .path_load_counts
+            .get(&normalize_path(path.as_ref()))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// How many write operations have been issued for a specific path.
     pub fn write_count_for_path(&self, path: impl AsRef<Path>) -> usize {
         let path = path.as_ref().to_path_buf();
@@ -3265,6 +3350,37 @@ impl Fs for FakeFs {
         }
 
         self.state.lock().emit_event(created_dirs);
+        Ok(())
+    }
+
+    async fn create_dir_exclusive(&self, path: &Path) -> Result<()> {
+        self.simulate_random_delay().await;
+        let mut state = self.state.lock();
+        // Resolve the parent only. Even a dangling final symlink owns its name.
+        if state.canonicalize(path, false).is_some() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
+        }
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("invalid directory name")?;
+        let parent = path.parent().context("missing parent directory")?;
+        let inode = state.get_and_increment_inode();
+        let mtime = state.get_and_increment_mtime();
+        let FakeFsEntry::Dir { entries, .. } = state.entry(parent)? else {
+            return Err(io::Error::from(io::ErrorKind::NotADirectory).into());
+        };
+        entries.insert(
+            name.into(),
+            FakeFsEntry::Dir {
+                inode,
+                mtime,
+                len: 0,
+                entries: Default::default(),
+                git_repo_state: None,
+            },
+        );
+        state.emit_event([(path, Some(PathEventKind::Created))]);
         Ok(())
     }
 
@@ -3573,6 +3689,14 @@ impl Fs for FakeFs {
     }
 
     async fn load_bytes(&self, path: &Path) -> Result<Vec<u8>> {
+        let hook = self
+            .state
+            .lock()
+            .load_bytes_hooks
+            .remove(&normalize_path(path));
+        if let Some(hook) = hook {
+            hook.await;
+        }
         self.load_internal(path).await
     }
 
@@ -3584,6 +3708,17 @@ impl Fs for FakeFs {
         }
         self.write_file_internal(path, data.into_bytes(), true)?;
         Ok(())
+    }
+
+    async fn atomic_write_checked(
+        &self,
+        path: PathBuf,
+        expected: FileSnapshot,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        self.simulate_random_delay().await;
+        let path = normalize_path(&path);
+        self.write_file_checked(&path, data, true, Some(expected))
     }
 
     async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()> {
@@ -3997,8 +4132,76 @@ async fn file_id(path: impl AsRef<Path>) -> Result<u64> {
     .await
 }
 
+fn publish_checked(
+    path: &Path,
+    expected: FileSnapshot,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> Result<()> {
+    let parent = path.parent().context("Missing destination directory")?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    write(staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+    match expected {
+        FileSnapshot::Missing => {
+            if let Err(failure) = staged.persist_noclobber(path) {
+                if failure.error.kind() == io::ErrorKind::AlreadyExists {
+                    return Err(FileChanged.into());
+                }
+                return Err(failure.error.into());
+            }
+        }
+        FileSnapshot::Present(expected) => {
+            let metadata = match path.symlink_metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(FileChanged.into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            anyhow::ensure!(
+                metadata.is_file() && metadata.len() == expected.len() as u64,
+                FileChanged
+            );
+            anyhow::ensure!(
+                !metadata.permissions().readonly(),
+                "The destination is read-only"
+            );
+            #[cfg(unix)]
+            {
+                // A rename would detach other hard links. Never propagate
+                // special permission bits to a replacement written by us.
+                anyhow::ensure!(
+                    metadata.nlink() == 1 && metadata.mode() & 0o7000 == 0,
+                    FileChanged
+                );
+                staged.as_file().set_permissions(metadata.permissions())?;
+            }
+            anyhow::ensure!(std::fs::read(path)? == expected, FileChanged);
+            #[cfg(not(target_os = "windows"))]
+            staged.persist(path).map_err(|failure| failure.error)?;
+            #[cfg(target_os = "windows")]
+            {
+                let replacement = staged.into_temp_path();
+                replace_existing_file(path, replacement.as_ref())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
-fn atomic_replace<P: AsRef<Path>>(
+fn atomic_replace<P: AsRef<Path>>(replaced_file: P, replacement_file: P) -> Result<()> {
+    match std::fs::File::create_new(replaced_file.as_ref()) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    replace_existing_file(replaced_file, replacement_file)?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn replace_existing_file<P: AsRef<Path>>(
     replaced_file: P,
     replacement_file: P,
 ) -> windows::core::Result<()> {
@@ -4006,9 +4209,6 @@ fn atomic_replace<P: AsRef<Path>>(
         Win32::Storage::FileSystem::{REPLACE_FILE_FLAGS, ReplaceFileW},
         core::HSTRING,
     };
-
-    // If the file does not exist, create it.
-    let _ = std::fs::File::create_new(replaced_file.as_ref());
 
     unsafe {
         ReplaceFileW(
@@ -4019,6 +4219,179 @@ fn atomic_replace<P: AsRef<Path>>(
             None,
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod checked_write_tests {
+    use super::*;
+
+    async fn verify(fs: &dyn Fs, root: &Path) -> Result<()> {
+        let path = root.join("settings.json");
+        let content = b"// original\r\n{}\r\n";
+        fs.atomic_write_checked(path.clone(), FileSnapshot::Missing, content.to_vec())
+            .await?;
+        for expected in [
+            FileSnapshot::Missing,
+            FileSnapshot::Present(b"different".to_vec()),
+        ] {
+            let error = fs
+                .atomic_write_checked(path.clone(), expected, b"stale".to_vec())
+                .await
+                .expect_err("must reject stale state");
+            assert!(error.is::<FileChanged>());
+            assert_eq!(fs.load_bytes(&path).await?, content);
+        }
+        let next = b"// staged\r\n{ \"value\": 3 }\r\n";
+        let previous = FileSnapshot::read(fs, &path).await?;
+        fs.atomic_write_checked(path.clone(), previous, next.to_vec())
+            .await?;
+        assert_eq!(fs.load_bytes(&path).await?, next);
+
+        let missing = root.join("missing.json");
+        let error = fs
+            .atomic_write_checked(missing.clone(), FileSnapshot::Present(Vec::new()), vec![])
+            .await
+            .expect_err("deleted file");
+        assert!(error.is::<FileChanged>());
+        assert!(!fs.path_exists(&missing));
+
+        #[cfg(unix)]
+        for (name, target) in [("alias", &path), ("broken", &missing)] {
+            let link = root.join(name);
+            fs.create_symlink(&link, target.to_path_buf()).await?;
+            for expected in [FileSnapshot::Missing, FileSnapshot::Present(next.to_vec())] {
+                assert!(
+                    fs.atomic_write_checked(link.clone(), expected, b"other".to_vec())
+                        .await
+                        .is_err()
+                );
+                assert_eq!(fs.read_link(&link).await?, *target);
+                assert_eq!(fs.load_bytes(&path).await?, next);
+                assert!(!fs.path_exists(&missing));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checked_write_does_not_publish_a_short_write() -> Result<()> {
+        let directory = TempDir::new()?;
+        let path = directory.path().join("settings.json");
+        std::fs::write(&path, b"original")?;
+        let result = publish_checked(
+            &path,
+            FileSnapshot::Present(b"original".to_vec()),
+            |staged| {
+                staged.write_all(b"partial")?;
+                Err(io::ErrorKind::StorageFull.into())
+            },
+        );
+        assert_eq!(
+            result
+                .expect_err("simulated short write")
+                .downcast_ref::<io::Error>()
+                .map(io::Error::kind),
+            Some(io::ErrorKind::StorageFull)
+        );
+        assert_eq!(std::fs::read(&path)?, b"original");
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn checked_write_on_disk(executor: BackgroundExecutor) {
+        executor.allow_parking();
+        verify_on_disk(executor)
+            .await
+            .expect("real file replacement");
+    }
+
+    async fn verify_on_disk(executor: BackgroundExecutor) -> Result<()> {
+        let fs = RealFs::new(None, executor);
+        let temporary = TempDir::new()?;
+        verify(fs.as_ref(), temporary.path()).await?;
+        #[cfg(unix)]
+        {
+            let file = temporary.path().join("settings.json");
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640))?;
+            let expected = FileSnapshot::read(fs.as_ref(), &file).await?;
+            fs.atomic_write_checked(file.clone(), expected, b"finished".to_vec())
+                .await?;
+            assert_eq!(file.metadata()?.mode() & 0o777, 0o640);
+            assert_eq!(std::fs::read_dir(temporary.path())?.count(), 3);
+        }
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn checked_write_with_watch_events_delayed(executor: BackgroundExecutor) {
+        let fs = FakeFs::new(executor);
+        fs.pause_events();
+        verify(fs.as_ref(), Path::new(util::path!("/")))
+            .await
+            .expect("fake file replacement");
+    }
+}
+
+#[cfg(test)]
+mod create_dir_exclusive_tests {
+    use super::*;
+
+    async fn check_exclusive_creation(fs: &dyn Fs, parent: &Path) {
+        let missing = parent.join("missing");
+        assert!(
+            fs.create_dir_exclusive(&missing.join("child"))
+                .await
+                .is_err()
+        );
+        assert!(!fs.path_exists(&missing));
+
+        let path = parent.join("project");
+        let (left, right) = futures::join!(
+            fs.create_dir_exclusive(&path),
+            fs.create_dir_exclusive(&path)
+        );
+        assert_ne!(left.is_ok(), right.is_ok());
+        let failure = left.and(right).expect_err("only one creator may win");
+        assert_eq!(
+            failure.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert!(fs.is_dir(&path).await);
+        let file = path.join("notes");
+        fs.write(&file, b"preserve").await.expect("fixture file");
+        assert!(fs.create_dir_exclusive(&file).await.is_err());
+        assert!(fs.create_dir_exclusive(&path).await.is_err());
+        assert_eq!(fs.load(&file).await.expect("original file"), "preserve");
+    }
+
+    #[gpui::test]
+    async fn real_create_dir_exclusive(executor: BackgroundExecutor) {
+        executor.allow_parking();
+        let fs = RealFs::new(None, executor);
+        let temporary = TempDir::new().expect("temporary directory");
+        check_exclusive_creation(fs.as_ref(), temporary.path()).await;
+    }
+
+    #[gpui::test]
+    async fn fake_create_dir_exclusive(executor: BackgroundExecutor) {
+        let fs = FakeFs::new(executor);
+        let root = Path::new(util::path!("/"));
+        check_exclusive_creation(fs.as_ref(), root).await;
+        fs.set_case_sensitive(false);
+        assert!(
+            fs.create_dir_exclusive(&root.join("PROJECT"))
+                .await
+                .is_err()
+        );
+
+        let link = root.join("link");
+        fs.create_symlink(&link, root.join("missing"))
+            .await
+            .expect("fixture link");
+        assert!(fs.create_dir_exclusive(&link).await.is_err());
+        assert!(fs.is_symlink(&link).await.expect("original link"));
     }
 }
 

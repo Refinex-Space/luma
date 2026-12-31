@@ -7,7 +7,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 mod tools;
-pub(crate) use tools::read_persistence;
+pub(crate) use tools::{persistence_jdk, read_persistence};
 
 pub use runtime::{JvmTarget, check_options};
 

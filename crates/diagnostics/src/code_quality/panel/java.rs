@@ -132,7 +132,17 @@ impl QualityPanel {
         self.java.enabled = enabled;
         self.details = false;
         self.selection = None;
-        self.current_only = false;
+        self.view = if self
+            .service
+            .read(cx)
+            .run
+            .as_ref()
+            .is_some_and(|run| run.java_only == enabled)
+        {
+            ReportView::Latest
+        } else {
+            ReportView::All
+        };
         self.filters = Filters::default();
         if let Some(search) = &self.search {
             search.update(cx, |editor, cx| editor.set_text("", window, cx));
@@ -192,7 +202,7 @@ impl QualityPanel {
         let query = &self.filters.query;
         if service.blocked(cx).is_none() {
             for (path, report) in &service.java.files {
-                if self.current_only && service.current.as_ref() != Some(path) {
+                if self.view == ReportView::Current && service.current.as_ref() != Some(path) {
                     continue;
                 }
                 let path_query =
@@ -203,6 +213,14 @@ impl QualityPanel {
                     };
                 let path = Arc::new(path.clone());
                 for (group, items) in report.groups.iter().enumerate() {
+                    if let Some(run) = self.view.run(service)
+                        && !service.results.get(path.as_ref()).is_some_and(|file| {
+                            run.includes(&path, file.stamp)
+                                && items.iter().any(|item| run.shows(&path, item.range))
+                        })
+                    {
+                        continue;
+                    }
                     total += 1;
                     for item in items {
                         match item.source() {
@@ -461,71 +479,74 @@ impl QualityPanel {
             })
     }
 
-    fn java_scan_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn java_scan_menu(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
         let panel = cx.weak_entity();
-        PopoverMenu::new("java-inspect-menu")
-            .trigger(
-                Button::new("java-inspect", ui::t("Inspect"))
-                    .start_icon(
-                        Icon::new(IconName::PlayFilled)
-                            .size(IconSize::Small)
-                            .color(Color::Accent),
-                    )
-                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall))
-                    .label_size(LabelSize::Small)
-                    .tab_index(0_isize),
-            )
-            .menu(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |mut menu, _, cx| {
-                    let Some(panel) = panel.upgrade() else {
-                        return menu;
-                    };
-                    for (label, scope) in [
-                        (ui::t("Current File"), Scope::Current),
-                        (ui::t("Open Java files"), Scope::Open),
-                        (ui::t("Java files in workspace"), Scope::Workspace),
-                    ] {
-                        let panel = panel.clone();
-                        menu = menu.entry(label, None, move |_, cx| {
-                            panel.update(cx, |this, cx| this.java_scan(scope.clone(), cx))
-                        });
-                    }
-                    menu = menu.separator().action(
-                        ui::t("Java Quality and Security"),
-                        Box::new(crate::code_quality::ShowJavaQuality),
+        // The same menu exposes inspection settings while analysis is unavailable.
+        self.analysis_trigger(
+            PopoverMenu::new("java-inspect-menu"),
+            compact,
+            ui::t("Inspect"),
+            None,
+        )
+        .menu(move |window, cx| {
+            Some(ContextMenu::build(window, cx, |mut menu, _, cx| {
+                let Some(panel) = panel.upgrade() else {
+                    return menu;
+                };
+                let reason = panel.read(cx).service.read(cx).blocked(cx);
+                for (label, scope) in [
+                    (Scope::Visible.label(), Scope::Visible),
+                    (ui::t("Current File"), Scope::Current),
+                    (ui::t("Open Java files"), Scope::Open),
+                    (Scope::Changes.label(), Scope::Changes),
+                    (Scope::Affected.label(), Scope::Affected),
+                    (ui::t("Java files in workspace"), Scope::Workspace),
+                ] {
+                    let panel = panel.clone();
+                    menu = menu.item(
+                        ui::ContextMenuEntry::new(label)
+                            .when_some(reason, |entry, reason| entry.disabled_with_reason(reason))
+                            .handler(move |_, cx| {
+                                panel.update(cx, |this, cx| this.java_scan(scope.clone(), cx))
+                            }),
                     );
-                    let plans = panel.clone();
-                    menu = menu.separator().entry(
-                        ui::t("Preview organize imports in open files"),
-                        None,
-                        move |_, cx| plans.update(cx, |this, cx| this.plan(None, cx)),
-                    );
-                    let disabled = disabled_rules(cx)
-                        .filter(|key| key.starts_with("java:") || key.starts_with("jdtls:"))
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>();
-                    if !disabled.is_empty() {
-                        menu = menu.submenu(ui::t("Enable rule"), move |mut menu, _, _| {
-                            for key in disabled.clone() {
-                                let panel = panel.clone();
-                                menu = menu.entry(key.clone(), None, move |_, cx| {
-                                    panel.update(cx, |this, cx| {
-                                        this.set_rule_enabled(key.clone(), true, cx)
-                                    })
-                                });
-                            }
-                            menu
-                        });
-                    }
-                    menu
-                }))
-            })
+                }
+                menu = menu.separator().action(
+                    ui::t("Java Quality and Security"),
+                    Box::new(crate::code_quality::ShowJavaQuality),
+                );
+                let plans = panel.clone();
+                menu = menu.separator().entry(
+                    ui::t("Preview organize imports in open files"),
+                    None,
+                    move |_, cx| plans.update(cx, |this, cx| this.plan(None, cx)),
+                );
+                let disabled = disabled_rules(cx)
+                    .filter(|key| key.starts_with("java:") || key.starts_with("jdtls:"))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if !disabled.is_empty() {
+                    menu = menu.submenu(ui::t("Enable rule"), move |mut menu, _, _| {
+                        for key in disabled.clone() {
+                            let panel = panel.clone();
+                            menu = menu.entry(key.clone(), None, move |_, cx| {
+                                panel.update(cx, |this, cx| {
+                                    this.set_rule_enabled(key.clone(), true, cx)
+                                })
+                            });
+                        }
+                        menu
+                    });
+                }
+                menu
+            }))
+        })
     }
 
     fn java_toolbar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
         let service = self.service.read(cx);
-        let busy = service.running || service.discovery.is_some();
-        let current = self.current_only;
+        let busy = service.activity() == PanelActivity::Running;
+        let current = self.view == ReportView::Current;
         let filters = h_flex()
             .gap_1()
             .min_w_0()
@@ -549,57 +570,53 @@ impl QualityPanel {
                     .children(self.search.clone()),
             )
             .child(self.java_filters(cx));
-        let mut bar = h_flex()
-            .w_full()
-            .gap_1()
+        let mut bar = ui::tool_window_header(ui::t("Java Inspections"), cx)
             .child(
-                IconButton::new("quality-back", IconName::ArrowLeft)
-                    .aria_label(ui::t("Code Quality"))
-                    .tooltip(Tooltip::text(ui::t("Code Quality")))
-                    .tab_index(0_isize)
+                IconButton::toolbar("quality-back", IconName::ArrowLeft, ui::t("Code Quality"))
                     .on_click(cx.listener(|this, _, window, cx| this.show_java(false, window, cx))),
             )
             .child(
-                Label::new(ui::t("Java Inspections"))
-                    .weight(gpui::FontWeight::MEDIUM)
-                    .truncate(),
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when(compact, |title| title.flex_1())
+                    .child(
+                        Label::new(ui::t("Java Inspections"))
+                            .weight(gpui::FontWeight::SEMIBOLD)
+                            .truncate(),
+                    ),
             )
-            .child(
-                Button::new("java-current", ui::t("Current File"))
-                    .toggle_state(current)
-                    .label_size(LabelSize::Small)
-                    .tab_index(0_isize)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.current_only = !current;
-                        this.refilter(cx);
-                    })),
-            );
+            .when(service.run.is_some(), |bar| bar.child(self.scope_menu(cx)))
+            .when(service.run.is_none(), |bar| {
+                bar.child(
+                    Button::new("java-current", ui::t("Current File"))
+                        .toggle_state(current)
+                        .label_size(LabelSize::Small)
+                        .tab_index(0_isize)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.view = if current {
+                                ReportView::All
+                            } else {
+                                ReportView::Current
+                            };
+                            this.refilter(cx);
+                        })),
+                )
+            });
         let second = if compact {
-            bar = bar.child(div().flex_1());
-            Some(filters.w_full().flex_none())
+            Some(filters.w_full().flex_none().px_2().py_1())
         } else {
             bar = bar.child(filters);
             None
         };
-        bar = bar
-            .when(!busy, |bar| bar.child(self.java_scan_menu(cx)))
-            .when(busy, |bar| {
-                bar.child(
-                    Button::new("cancel-checks", ui::t("Cancel"))
-                        .tab_index(0_isize)
-                        .label_size(LabelSize::Small)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.service.update(cx, |service, cx| service.cancel(cx));
-                        })),
-                )
-            });
         v_flex()
-            .flex_shrink_0()
             .w_full()
-            .px_2()
-            .py_1()
-            .gap_1()
-            .child(bar)
+            .flex_none()
+            .child(
+                bar.when(!busy, |bar| bar.child(self.java_scan_menu(compact, cx)))
+                    .when(busy, |bar| bar.child(self.cancel_analysis(cx)))
+                    .child(self.hide_button(cx)),
+            )
             .children(second)
     }
 
@@ -810,6 +827,7 @@ impl QualityPanel {
                         .filter(|file| file.stamp == *stamp)?;
                     let issue = file.issues.get(*issue_index)?;
                     let issue_index = *issue_index;
+                    let stamp = *stamp;
                     if let Some(reason) = &file.degraded {
                         details = details.child(
                             Label::new(format!("{} · {reason}", ui::t("Limited analysis")))
@@ -831,8 +849,9 @@ impl QualityPanel {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.service.update(cx, |service, cx| {
                                         if row.current(service) {
-                                            service.apply_fix(
+                                            service.preview_fix(
                                                 row.path.as_ref().clone(),
+                                                stamp,
                                                 issue_index,
                                                 fix,
                                                 window,
@@ -1040,9 +1059,24 @@ impl QualityPanel {
         if !compact || details.is_none() {
             if self.java.rows.is_empty() || service.blocked(cx).is_some() {
                 let message = service.blocked(cx).unwrap_or_else(|| {
+                    if let Some(run) = self.view.run(service) {
+                        match run.activity() {
+                            PanelActivity::Failed => return ui::t("Analysis failed"),
+                            PanelActivity::Stopped => return ui::t("Inspection stopped"),
+                            PanelActivity::Incomplete => {
+                                return ui::t("Inspection coverage is incomplete");
+                            }
+                            PanelActivity::Running => return ui::t("Analyzing…"),
+                            PanelActivity::Idle => return ui::t("No eligible files"),
+                            _ if self.java.total == 0 => {
+                                return ui::t("No issues in this inspection scope");
+                            }
+                            _ => {}
+                        }
+                    }
                     if self.java.total > 0 {
                         ui::t("No matching issues")
-                    } else if service.running || service.discovery.is_some() {
+                    } else if service.activity() == PanelActivity::Running {
                         ui::t("Analyzing…")
                     } else {
                         ui::t("No Java findings reported. Open a Java file or run an inspection.")
@@ -1082,7 +1116,7 @@ impl QualityPanel {
         } else if self.java.total > 0
             && !service.running
             && service.discovery.is_none()
-            && (service.status == ui::t("Waiting for a supported file")
+            && (service.status.is_empty()
                 || service.status == ui::t("Waiting for analysis")
                 || service.status == ui::t("Ready"))
         {
@@ -1091,34 +1125,21 @@ impl QualityPanel {
                 self.java.compiler, self.java.sonar
             )
         } else {
-            service.status.clone()
+            service.status_text(cx).to_owned()
         };
+        let status = self.inspection_status(service, &status);
+        let activity = self
+            .view
+            .run(service)
+            .map_or_else(|| service.activity(), Run::activity);
         root.child(self.java_toolbar(compact, cx))
             .child(body.children(details))
-            .child(
-                h_flex()
-                    .id("inspection-status")
-                    .w_full()
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .child(
-                        Label::new(status.clone())
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate()
-                            .flex_1(),
-                    )
-                    .child(
-                        Label::new(format!("{} / {}", self.java.rows.len(), self.java.total))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .tooltip(Tooltip::text(status)),
-            )
+            .child(self.status_bar(
+                status,
+                format!("{} / {}", self.java.rows.len(), self.java.total),
+                activity,
+                cx,
+            ))
     }
 }
 

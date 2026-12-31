@@ -34,15 +34,33 @@
 //!
 //!   UPDATE_BASELINE - Set to update baseline images instead of comparing
 //!   VISUAL_TEST_OUTPUT_DIR - Directory to save test output (default: target/visual_tests)
-//!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, or rust directory.
+//!   LUMA_TOOL_WINDOWS_VISUAL - Capture the workbench in a dark, light, compact, rust,
+//!   transfer, split-dark, split-light, symbols-dark, symbols-light, selection-dark,
+//!   selection-light, scope-dark, scope-light, structure-dark, structure-light,
+//!   navigation-dark, navigation-light, completion-dark or completion-light directory.
+//!     Completion previews read LUMA_JDT_COMPLETION_REPLAY (with signature and hover
+//!     responses for each example) and the grammar in LUMA_JAVA_TEST_GRAMMAR.
+//!     Use activity/{light,dark,compact} with the packaged Code Quality runtime to exercise analysis.
+//!     Use {en,zh-CN}/welcome-{light,dark} for the project home and first-launch controls.
+//!     Use {en,zh-CN}/recents-{light,dark} for recent navigation and semantic popups.
+//!     Use {en,zh-CN}/run-{light,dark} for task output without opening a shell.
+//!     Use {en,zh-CN}/keymap-{light,dark} for Settings and shortcut editing.
+//!     Use {en,zh-CN}/settings-{light,dark} for personal and project settings.
+//!     Use {en,zh-CN}/java-keys-{light,dark} with LUMA_JAVA_TEST_GRAMMAR and LUMA_JAVA_KEYS_CAPTURE.
+//!     Use {en,zh-CN}/inspection-{light,dark} for offline inspection scopes and quick fixes.
+//!     Use dense or scaled for narrow toolbars, long result titles and keyboard overflow.
+//!   LUMA_LOCAL_HISTORY_VISUAL - Exercise file and directory history in a private workspace.
 //!   LUMA_SEARCH_VISUAL - Capture native search interactions in a light, dark or compact directory.
 //!   LUMA_MARKDOWN_VISUAL - Exercise the Markdown document in an absolute light, dark or compact directory.
 //!   LUMA_GIT_VISUAL - Capture the isolated Git workbench in an absolute dark, light, or compact directory.
+//!   LUMA_JAVA_STRUCTURE_VISUAL - Test project structure and build environment recovery in hidden windows.
 //!   LUMA_JDK_VISUAL - Capture the isolated JDK manager in this absolute directory.
 //!   LUMA_JDK_17, LUMA_JDK_21, LUMA_JDK_25 - Optional absolute homes for sample metadata.
 //!   LUMA_MAVEN_NAVIGATOR_HOME - Use an installed Maven home with the isolated inventory tree fixture.
 //!   LUMA_MAVEN_VISUAL - Capture the Maven dock in this directory. Requires the isolated
 //!   LUMA_MAVEN_FIXTURE, LUMA_MAVEN_IMPORTER and LUMA_MAVEN_RUNNER absolute paths.
+//!   LUMA_JAVA_APPLICATION_VISUAL - Capture the offline dual-module Application
+//!   configuration, editor shortcuts and real JVM in an isolated local workspace.
 //!   LUMA_JAVA_DEBUG_VISUAL - Capture Java test discovery, an offline Surefire run
 //!   and debug.json in this absolute directory. Requires the same Maven inputs and
 //!   LUMA_JAVA_BUNDLES pointing to the verified Java debug and test JAR directory,
@@ -58,14 +76,20 @@
 //!   LUMA_JAVA_CONTEXT_VISUAL - Capture Java context and an unsent Agent draft in
 //!   an absolute wide or compact directory using isolated JDT and Agent peers.
 //!   LUMA_JAVA_REFACTOR_VISUAL - Capture Java refactoring in this absolute directory.
+//!   LUMA_JAVA_REFACTOR_CAPTURE - Optional local JDT LS recording with call hierarchy and signature replies.
+//!   LUMA_JAVA_REFACTOR_FIXTURE - Optional local copy of the original Spring Guides reactor.
 //!   Replays T08 JDT LS responses on a private copy of target/maven-intelligence/fixtures/reactor.
 //!   LUMA_JVM_PROBE - Use prepared offline JVM samples in the Java visual fixture.
 //!   LUMA_APT_PROBE - Inspect the isolated Maven sample, generated sources and
 //!   recorded JDT LS replies in this directory with LUMA_SPRING_VISUAL.
 //!   LUMA_ORM_PROBE - Inspect the prepared two-module persistence fixture with
 //!   LUMA_SPRING_VISUAL, a recorded JDT import and no saved data sources.
+//!   LUMA_RELATED_PROBE - Use "links" for related symbols or "1" for tool windows
+//!   with platform bindings.
+//!   The ORM sample requires a read-only customers.sqlite fixture.
 //!   LUMA_MICROSERVICES_PROBE - Inspect the two-service fixture with
 //!   LUMA_SPRING_VISUAL and an offline cloud classpath. No registry is queried.
+//!   LUMA_BUILD_REOPEN_VISUAL - Inspect read-only structure in an isolated Maven or Gradle fixture.
 //!   LUMA_GRADLE_VISUAL - Inspect a captured Gradle model in the isolated
 //!   multiproject fixture. The output directory name selects wide or compact.
 //!   LUMA_SPRING_VISUAL - Capture Spring navigation in this absolute directory.
@@ -85,12 +109,111 @@
 mod annotation_processing;
 
 #[cfg(target_os = "macos")]
+#[path = "visual_test_runner/completion.rs"]
+mod completion;
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/git_workbench.rs"]
 mod git_workbench;
 
 #[cfg(target_os = "macos")]
+#[path = "visual_test_runner/inspection_scope.rs"]
+mod inspection_scope;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/welcome.rs"]
+mod welcome;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/recent_navigation.rs"]
+mod recent_navigation;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/run_panel.rs"]
+mod run_panel;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/java_keys.rs"]
+mod java_keys;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/keymap.rs"]
+mod keymap;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/settings.rs"]
+mod settings_preview;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/navigation.rs"]
+mod navigation;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/project_views.rs"]
+mod project_views;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/local_history.rs"]
+mod history_preview;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/java_application.rs"]
+mod java_application;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/java_structure.rs"]
+mod java_structure;
+
+#[cfg(target_os = "macos")]
 #[path = "visual_test_runner/search_workbench.rs"]
 mod search_workbench;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/split_dock.rs"]
+mod split_dock;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/symbol_scope.rs"]
+mod symbol_scope;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/symbol_selection.rs"]
+mod symbol_selection;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/symbol_status.rs"]
+mod symbol_status;
+
+#[cfg(target_os = "macos")]
+fn keyboard_workbench(output: &std::path::Path) -> bool {
+    welcome::requested(output)
+        || recent_navigation::requested(output)
+        || java_keys::requested(output)
+        || keymap::requested(output)
+        || settings_preview::requested(output)
+        || run_panel::requested(output)
+}
+
+#[cfg(target_os = "macos")]
+fn in_memory_workbench(output: &std::path::Path) -> bool {
+    keyboard_workbench(output)
+        || symbol_status::requested(output)
+        || symbol_selection::requested(output)
+        || symbol_scope::requested(output)
+        || project_views::requested(output)
+        || navigation::requested(output)
+        || completion::requested(output)
+}
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/window_transfer.rs"]
+mod window_transfer;
+
+#[cfg(target_os = "macos")]
+#[path = "zed"]
+mod editor_controls {
+    pub(super) mod quick_action_bar;
+}
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/markdown_document.rs"]
@@ -103,6 +226,10 @@ mod acp_relay;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/agent_replay.rs"]
 mod agent_replay;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/build_reopen.rs"]
+mod build_reopen;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/gradle.rs"]
@@ -135,6 +262,10 @@ mod microservices;
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/quality_review.rs"]
 mod quality_review;
+
+#[cfg(target_os = "macos")]
+#[path = "visual_test_runner/related.rs"]
+mod related;
 
 #[cfg(target_os = "macos")]
 #[path = "visual_test_runner/spring.rs"]
@@ -191,6 +322,14 @@ fn main() {
         .filter_level(log::LevelFilter::Info)
         .init();
 
+    if let Some(output) = std::env::var_os("LUMA_LOCAL_HISTORY_VISUAL") {
+        if let Err(error) = history_preview::run_isolated(Path::new(&output)) {
+            eprintln!("Local history visual test failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Some(output) = std::env::var_os("LUMA_SEARCH_VISUAL") {
         if let Err(error) = search_workbench::run_isolated(Path::new(&output)) {
             eprintln!("Search visual test failed: {error:#}");
@@ -230,9 +369,27 @@ fn main() {
         return;
     }
 
-    if let Some(output) = std::env::var_os("LUMA_JDK_VISUAL") {
+    if let Some(output) = std::env::var_os("LUMA_JAVA_APPLICATION_VISUAL") {
+        if let Err(error) = java_application::isolated(Path::new(&output)) {
+            eprintln!("Java application visual test failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(output) = std::env::var_os("LUMA_JAVA_STRUCTURE_VISUAL")
+        .or_else(|| std::env::var_os("LUMA_JDK_VISUAL"))
+    {
         if let Err(error) = run_isolated_jdk_visual(Path::new(&output)) {
             eprintln!("JDK visual test failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(output) = std::env::var_os("LUMA_BUILD_REOPEN_VISUAL") {
+        if let Err(error) = build_reopen::isolated(Path::new(&output)) {
+            eprintln!("Build reopen visual test failed: {error:#}");
             std::process::exit(1);
         }
         return;
@@ -312,8 +469,26 @@ fn main() {
             }
             std::env::set_var("PATH", home.join("bin"));
         }
-        ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+        let inspections = inspection_scope::requested(Path::new(&output));
+        ui::i18n::init(
+            if (inspections || keyboard_workbench(Path::new(&output)))
+                && Path::new(&output)
+                    .parent()
+                    .is_some_and(|path| path.ends_with("en"))
+            {
+                ui::i18n::Locale::English
+            } else {
+                ui::i18n::Locale::SimplifiedChinese
+            },
+        );
         assert!(paths::settings_file().starts_with(&home) && paths::data_dir().starts_with(&home));
+        if inspections || in_memory_workbench(Path::new(&output)) {
+            if let Err(error) = run_visual_tests(project_path, false) {
+                eprintln!("Workbench preview failed: {error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
         if rust {
             let fixture = project_path.join("crates/cli/tests/fixtures");
             std::fs::create_dir_all(&fixture).expect("fixture directory");
@@ -496,9 +671,13 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     );
 
     if std::env::var_os("LUMA_NATIVE_VISUAL").is_some()
+        || std::env::var_os("LUMA_BUILD_REOPEN_VISUAL").is_some()
         || std::env::var_os("LUMA_ORM_PROBE").is_some()
         || std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some()
         || std::env::var_os("LUMA_SEARCH_VISUAL").is_some()
+        || std::env::var_os("LUMA_LOCAL_HISTORY_VISUAL").is_some()
+        || std::env::var_os("LUMA_JAVA_APPLICATION_VISUAL").is_some()
+        || std::env::var_os("LUMA_JAVA_STRUCTURE_VISUAL").is_some()
         || std::env::var_os("LUMA_MARKDOWN_VISUAL").is_some()
         || std::env::var_os("LUMA_GIT_VISUAL").is_some()
         || std::env::var_os("LUMA_JAVA_CONTEXT_VISUAL").is_some()
@@ -597,11 +776,73 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
 
     // Run until all initialization tasks complete
     cx.run_until_parked();
+    if let Some(output) = std::env::var_os("LUMA_JAVA_APPLICATION_VISUAL") {
+        return java_application::preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
+    if let Some(output) = std::env::var_os("LUMA_JAVA_STRUCTURE_VISUAL") {
+        return java_structure::preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
     if let Some(output) = std::env::var_os("LUMA_JDK_VISUAL") {
         return run_jdk_preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
     if let Some(output) = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL") {
+        if Path::new(&output).ends_with("transfer") {
+            return window_transfer::preview(&project_path, Path::new(&output), app_state, &mut cx);
+        }
+        if welcome::requested(Path::new(&output)) {
+            return welcome::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if run_panel::requested(Path::new(&output)) {
+            return run_panel::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if java_keys::requested(Path::new(&output)) {
+            return java_keys::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if keymap::requested(Path::new(&output)) {
+            cx.update(keymap_editor::init);
+            return keymap::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if settings_preview::requested(Path::new(&output)) {
+            return settings_preview::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if recent_navigation::requested(Path::new(&output)) {
+            cx.update(file_finder::init);
+            cx.update(diagnostics::init);
+            return recent_navigation::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if split_dock::requested(Path::new(&output)) {
+            return split_dock::preview(&project_path, Path::new(&output), app_state, &mut cx);
+        }
+        if symbol_status::requested(Path::new(&output)) {
+            return symbol_status::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if symbol_selection::requested(Path::new(&output)) {
+            return symbol_selection::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if symbol_scope::requested(Path::new(&output)) {
+            return symbol_scope::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if project_views::requested(Path::new(&output)) {
+            return project_views::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if navigation::requested(Path::new(&output)) {
+            return navigation::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if completion::requested(Path::new(&output)) {
+            return completion::preview(Path::new(&output), app_state, &mut cx);
+        }
+        if inspection_scope::requested(Path::new(&output)) {
+            return inspection_scope::preview(
+                &project_path,
+                Path::new(&output),
+                app_state,
+                &mut cx,
+            );
+        }
         return run_tool_window_preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
+    if let Some(output) = std::env::var_os("LUMA_LOCAL_HISTORY_VISUAL") {
+        return history_preview::preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
     if let Some(output) = std::env::var_os("LUMA_SEARCH_VISUAL") {
         return search_workbench::preview(&project_path, Path::new(&output), app_state, &mut cx);
@@ -611,6 +852,9 @@ fn run_visual_tests(project_path: PathBuf, update_baseline: bool) -> Result<()> 
     }
     if let Some(output) = std::env::var_os("LUMA_GIT_VISUAL") {
         return git_workbench::preview(&project_path, Path::new(&output), app_state, &mut cx);
+    }
+    if let Some(output) = std::env::var_os("LUMA_BUILD_REOPEN_VISUAL") {
+        return build_reopen::preview(&project_path, Path::new(&output), app_state, &mut cx);
     }
     if let Some(output) = std::env::var_os("LUMA_GRADLE_VISUAL") {
         return gradle::preview(&project_path, Path::new(&output), app_state, &mut cx);
@@ -1364,8 +1608,13 @@ fn init_app_state(cx: &mut App) -> Arc<AppState> {
         cx.set_global(settings_store);
     }
 
-    // Use the real filesystem instead of FakeFs so we can access actual files on disk
-    let fs: Arc<dyn Fs> = fs::RealFs::new(None, cx.background_executor().clone());
+    let in_memory = std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL")
+        .is_some_and(|output| in_memory_workbench(Path::new(&output)));
+    let fs: Arc<dyn Fs> = if in_memory {
+        fs::FakeFs::new(cx.background_executor().clone())
+    } else {
+        fs::RealFs::new(None, cx.background_executor().clone())
+    };
     <dyn Fs>::set_global(fs.clone(), cx);
 
     let languages = Arc::new(language::LanguageRegistry::test(
@@ -1388,7 +1637,18 @@ fn init_app_state(cx: &mut App) -> Arc<AppState> {
         languages,
         user_store,
         workspace_store,
-        build_window_options: |_, _| Default::default(),
+        build_window_options: |_, _| {
+            if std::env::var_os("LUMA_TOOL_WINDOWS_VISUAL").is_some_and(|out| {
+                let output = Path::new(&out);
+                output.ends_with("transfer")
+                    || split_dock::requested(output)
+                    || in_memory_workbench(output)
+            }) {
+                window_transfer::options()
+            } else {
+                WindowOptions::default()
+            }
+        },
         session,
     });
     AppState::set_global(app_state.clone(), cx);
@@ -2668,9 +2928,14 @@ fn run_isolated_jdk_visual(output: &Path) -> Result<()> {
         "Screenshots must stay outside JDK installations"
     );
 
+    let structure = std::env::var_os("LUMA_JAVA_STRUCTURE_VISUAL").is_some();
     let isolated = tempfile::Builder::new()
         .prefix("luma-jdk-")
-        .tempdir_in("/private/tmp")?;
+        .tempdir_in(if structure {
+            std::env::temp_dir()
+        } else {
+            PathBuf::from("/private/tmp")
+        })?;
     let base = isolated.path();
     let home = base.join("home");
     let root = base.join("store");
@@ -2710,6 +2975,7 @@ fn run_isolated_jdk_visual(output: &Path) -> Result<()> {
                         | "XPC_FLAGS"
                         | "__CF_USER_TEXT_ENCODING"
                         | "LUMA_JDK_VISUAL"
+                        | "LUMA_JAVA_STRUCTURE_VISUAL"
                         | "LUMA_JDK_17"
                         | "LUMA_JDK_21"
                         | "LUMA_JDK_25"
@@ -2719,6 +2985,9 @@ fn run_isolated_jdk_visual(output: &Path) -> Result<()> {
             }
         }
         std::env::set_var("HOME", &home);
+        std::env::set_var("CFFIXED_USER_HOME", &home);
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         std::env::set_var("TMPDIR", &tmp);
         std::env::set_var("PATH", home.join("bin"));
     }
@@ -2788,7 +3057,13 @@ fn run_isolated_jdk_visual(output: &Path) -> Result<()> {
         serde_json::to_vec_pretty(&settings)?,
     )?;
     fs::create_dir_all(output)?;
-    ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+    ui::i18n::init(
+        if structure && output.parent().is_some_and(|path| path.ends_with("en")) {
+            ui::i18n::Locale::English
+        } else {
+            ui::i18n::Locale::SimplifiedChinese
+        },
+    );
     run_visual_tests(root, false)
 }
 
@@ -3387,21 +3662,55 @@ fn run_tool_window_preview(
     use terminal_view::terminal_panel::TerminalPanel;
     use theme::ActiveTheme as _;
 
-    let compact = output.ends_with("compact");
-    let width = if compact { 760. } else { 1480. };
-    let height = if compact { 476. } else { 866. };
-    let theme_name = if output.ends_with("dark") {
+    let dense = output.ends_with("dense");
+    let scaled = output.ends_with("scaled");
+    let compact = output.ends_with("compact") || dense || scaled;
+    let (width, height) = if scaled {
+        (932., 720.)
+    } else if dense {
+        (692., 530.)
+    } else if compact {
+        (760., 476.)
+    } else {
+        (1480., 866.)
+    };
+    let theme_name = if output.ends_with("dark") || scaled {
         "Luma Dark"
     } else {
         "Luma Light"
     };
     std::fs::create_dir_all(output)?;
-    let settings = serde_json::json!({
+    let mut settings = serde_json::json!({
         "theme": theme_name, "ui_language":"zh-CN",
         "maven": {"auto_import":false, "offline":true},
         "code_quality": {"automatic":false},
         "title_bar": {"show_sign_in":false}
     });
+    let activity = output
+        .parent()
+        .is_some_and(|parent| parent.ends_with("activity"));
+    let queries = [
+        "库存不足时禁止发货并通知当前订单负责人",
+        "跨仓调拨前检查每个批次的剩余可用库存",
+        "取消订单后释放预留库存并重新计算配送时间",
+    ];
+    if dense || scaled {
+        settings["unstable.ui_density"] =
+            serde_json::json!(if dense { "compact" } else { "comfortable" });
+        settings["ui_font_size"] = serde_json::json!(if dense { 14 } else { 18 });
+        settings["project_panel"]["default_width"] =
+            serde_json::json!(if dense { 130 } else { 174 });
+        std::fs::write(root.join("warehouse.txt"), queries.join("\n"))?;
+    }
+    if activity {
+        settings["code_quality"]["rules"] = serde_json::json!({"python:S139":{"enabled":true}});
+        std::fs::write(root.join("clean.py"), "print('in stock')\n")?;
+        std::fs::write(
+            root.join("stock.py"),
+            "print('in stock')  # inventory available\n",
+        )?;
+        std::fs::write(root.join("broken.py"), "def invalid(:\n")?;
+    }
     cx.update_global::<settings::SettingsStore, _>(|store, cx| {
         store.set_user_settings(&settings.to_string(), cx).result()
     })?;
@@ -3541,6 +3850,113 @@ fn run_tool_window_preview(
         }
         Ok(())
     };
+    if dense || scaled {
+        let trigger = if scaled {
+            point(px(160.), px(57.))
+        } else {
+            point(px(124.), px(49.))
+        };
+        open_header_menu(trigger, cx)?;
+        capture("01a-project-actions", cx)?;
+        cx.dispatch_action(handle.into(), menu::Cancel);
+        cx.run_until_parked();
+        cx.update(|cx| -> Result<()> {
+            let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+                "keymaps/default-macos.json",
+                cx,
+            )?;
+            cx.bind_keys(bindings);
+            Ok(())
+        })?;
+        let advance = |cx: &mut VisualTestAppContext| -> Result<()> {
+            for _ in 0..3 {
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.simulate_next_frame(cx)
+                })?;
+                cx.run_until_parked();
+            }
+            Ok(())
+        };
+        let path = spring::wait_for(cx, 10, "search file", |cx| {
+            let project = workspace.read(cx).project().read(cx);
+            Ok(project
+                .find_project_path(root.join("warehouse.txt"), cx)
+                .filter(|path| project.entry_for_path(path, cx).is_some()))
+        })?;
+        let task = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .project()
+                .clone()
+                .update(cx, |project, cx| project.open_buffer(path, cx))
+        });
+        cx.background_executor.allow_parking();
+        let buffer = cx.foreground_executor.block_test(task)?;
+        cx.background_executor.forbid_parking();
+        for query in queries {
+            handle.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let start = buffer
+                        .read(cx)
+                        .text()
+                        .find(query)
+                        .context("missing search match")?;
+                    let anchors = buffer
+                        .read(cx)
+                        .anchor_range_inside(start..start + query.len());
+                    search::find_panel::show_results(
+                        workspace,
+                        zed_actions::search::OpenFindInFiles {
+                            query: query.to_owned(),
+                            ..Default::default()
+                        },
+                        vec![(buffer.clone(), vec![anchors])],
+                        window,
+                        cx,
+                    );
+                    anyhow::Ok(())
+                })
+            })??;
+            advance(cx)?;
+        }
+        capture("02-results", cx)?;
+        cx.simulate_keystrokes(handle.into(), "tab");
+        capture("03-tab-focus", cx)?;
+        cx.simulate_keystrokes(handle.into(), "tab enter");
+        let keystroke =
+            cx.read(|cx| gpui::Keystroke::parse_with_os("enter", cx.platform_info().os))?;
+        cx.simulate_event(handle.into(), gpui::KeyUpEvent { keystroke });
+        advance(cx)?;
+        capture("04-results-menu", cx)?;
+        cx.dispatch_action(handle.into(), menu::SelectFirst);
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        advance(cx)?;
+        capture("05-first-result", cx)?;
+        cx.dispatch_action(handle.into(), menu::Confirm);
+        spring::wait_for(cx, 10, "first search result in the editor", |cx| {
+            let Some(editor) = workspace.read(cx).active_item_as::<editor::Editor>(cx) else {
+                return Ok(None);
+            };
+            let editor = editor.read(cx);
+            let selection = editor.selections.newest_anchor();
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let text: String = snapshot
+                .text_for_range(selection.start..selection.end)
+                .collect();
+            Ok((editor.active_buffer(cx).as_ref() == Some(&buffer)
+                && Some(text.as_str()) == queries.first().copied())
+            .then_some(()))
+        })?;
+        capture("06-opened", cx)?;
+        let action = cx.read(|cx| cx.build_action("code_quality::ToggleFocus", None))?;
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_action(action, cx)
+        })?;
+        capture("07-inspection", cx)?;
+        cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
+        cx.run_until_parked();
+        return Ok(());
+    }
     if !rust {
         use project_panel::project_panel_settings::ProjectPanelSettings;
 
@@ -3653,6 +4069,108 @@ fn run_tool_window_preview(
             && maven.read(cx).running().is_none()),
         "Unexpected dock or Maven execution"
     );
+    if activity {
+        use workspace::dock::{PanelActivity, PanelCount, PanelStatus};
+
+        let quality = cx
+            .read(|cx| {
+                workspace
+                    .read(cx)
+                    .bottom_dock()
+                    .read(cx)
+                    .visible_panel()
+                    .cloned()
+            })
+            .context("Expected a Code Quality tool window")?;
+        anyhow::ensure!(quality.persistent_name() == "CodeQualityPanel");
+        let open = |file: &str, cx: &mut VisualTestAppContext| -> Result<()> {
+            let path = spring::wait_for(cx, 10, file, |cx| {
+                let project = workspace.read(cx).project().read(cx);
+                Ok(project
+                    .find_project_path(root.join(file), cx)
+                    .filter(|path| project.entry_for_path(path, cx).is_some()))
+            })?;
+            let task = cx.update_window(handle.into(), |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_path(path, None, true, window, cx)
+                })
+            })?;
+            cx.background_executor.allow_parking();
+            let opened = cx.foreground_executor.block_test(task);
+            cx.background_executor.forbid_parking();
+            opened?;
+            cx.run_until_parked();
+            Ok(())
+        };
+        let expect = |activity, count, cx: &VisualTestAppContext| -> Result<()> {
+            let status = cx.read(|cx| quality.button_status(cx));
+            anyhow::ensure!(
+                status
+                    == PanelStatus {
+                        activity,
+                        count,
+                        unread: false
+                    },
+                "Expected {activity:?} and {count:?}, found {status:?}"
+            );
+            anyhow::ensure!(
+                cx.read(|cx| !workspace.read(cx).bottom_dock().read(cx).is_open()),
+                "Analysis must not open the dock"
+            );
+            Ok(())
+        };
+        let settle = |cx: &VisualTestAppContext| {
+            spring::wait_for(cx, 45, "the local analyzer", |cx| {
+                let status = quality.button_status(cx);
+                Ok((status.activity != PanelActivity::Running).then_some(()))
+            })
+        };
+        let tool = point(px(17.), px(height - 46.));
+        cx.simulate_click(handle.into(), tool, Modifiers::none());
+        open("clean.py", cx)?;
+        expect(PanelActivity::Idle, None, cx)?;
+        capture("03a-idle", cx)?;
+        dispatch("code_quality::AnalyzeCurrentFile", cx)?;
+        expect(PanelActivity::Running, None, cx)?;
+        capture("03b-running", cx)?;
+        dispatch("code_quality::CancelAnalysis", cx)?;
+        expect(PanelActivity::Stopped, None, cx)?;
+        capture("03c-stopped", cx)?;
+        dispatch("code_quality::AnalyzeCurrentFile", cx)?;
+        settle(cx)?;
+        expect(PanelActivity::Completed, None, cx)?;
+        capture("03c-completed", cx)?;
+        open("stock.py", cx)?;
+        dispatch("code_quality::AnalyzeCurrentFile", cx)?;
+        settle(cx)?;
+        let issues = Some(PanelCount::Issues(1));
+        expect(PanelActivity::Completed, issues, cx)?;
+        capture("03d-issues", cx)?;
+        let badge = point(px(26.), px(height - 55.));
+        cx.simulate_mouse_move(handle.into(), badge, None, Modifiers::none());
+        cx.advance_clock(std::time::Duration::from_millis(700));
+        capture("03e-tooltip", cx)?;
+        cx.simulate_click(handle.into(), badge, Modifiers::none());
+        cx.run_until_parked();
+        anyhow::ensure!(
+            cx.read(|cx| workspace
+                .read(cx)
+                .bottom_dock()
+                .read(cx)
+                .visible_panel()
+                .is_some_and(|panel| panel.panel_id() == quality.panel_id())),
+            "Badge swallowed the panel action"
+        );
+        capture("03f-issue-list", cx)?;
+        cx.simulate_click(handle.into(), tool, Modifiers::none());
+        open("broken.py", cx)?;
+        dispatch("code_quality::AnalyzeCurrentFile", cx)?;
+        settle(cx)?;
+        expect(PanelActivity::Failed, issues, cx)?;
+        capture("03g-error", cx)?;
+        cx.simulate_click(handle.into(), tool, Modifiers::none());
+        capture("03h-error-list", cx)?;
+    }
     cx.simulate_mouse_down(
         handle.into(),
         button,
@@ -4890,13 +5408,15 @@ mod java_refactor {
     use anyhow::{Context as _, Result, ensure};
     use editor::{
         Editor, SelectionEffects,
-        actions::{ConfirmRename, Refactor, Rename, UndoRefactoring},
-        java_refactoring::{error, form_ready, menu_ready, preview_ready},
+        actions::{Refactor, ShowLocalHistory, UndoRefactoring},
+        java_refactoring::{
+            error, form_ready, menu_ready, preview_ready, preview_test_count, stale_preview,
+        },
         scroll::Autoscroll,
     };
     use gpui::{
-        App, AppContext as _, Bounds, Entity, Focusable as _, KeyBinding, VisualTestAppContext,
-        WindowBounds, WindowHandle, WindowOptions, point, px, size,
+        App, AppContext as _, Bounds, Entity, Focusable as _, VisualTestAppContext, WindowBounds,
+        WindowHandle, WindowOptions, point, px, size,
     };
     use language::{Buffer, FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
     use lsp::{Range, request};
@@ -4934,8 +5454,9 @@ mod java_refactor {
             "LUMA_JAVA_REFACTOR_VISUAL must be an absolute directory without '..'"
         );
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let fixture = manifest
-            .join(FIXTURE)
+        let fixture = std::env::var_os("LUMA_JAVA_REFACTOR_FIXTURE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| manifest.join(FIXTURE))
             .canonicalize()
             .context("Missing reactor fixture")?;
         let parent = output
@@ -4943,14 +5464,29 @@ mod java_refactor {
             .find(|path| path.exists())
             .context("Missing screenshot parent")?
             .canonicalize()?;
+        if let Some(recording) = std::env::var_os("LUMA_JAVA_REFACTOR_CAPTURE") {
+            let recording = Path::new(&recording);
+            ensure!(
+                recording.is_absolute()
+                    && recording.extension().is_some_and(|ext| ext == "json")
+                    && recording.canonicalize()? == recording
+                    && recording.is_file()
+                    && recording.metadata()?.len() < 12 * 1024 * 1024,
+                "Expected an absolute local JDT recording"
+            );
+        } else {
+            ensure!(
+                !parent.starts_with(manifest.join(PROBE).canonicalize()?),
+                "Keep screenshots outside the JDT LS probe"
+            );
+        }
         ensure!(
-            !parent.starts_with(&fixture)
-                && !parent.starts_with(manifest.join(PROBE).canonicalize()?),
-            "Keep screenshots outside the reactor and JDT LS probe"
+            !parent.starts_with(&fixture),
+            "Keep screenshots outside the reactor"
         );
         let isolated = tempfile::Builder::new()
             .prefix("luma-java-refactor-")
-            .tempdir_in("/private/tmp")?;
+            .tempdir()?;
         let home = isolated.path().join("home");
         let tmp = isolated.path().join("tmp");
         let root = isolated.path().join("reactor");
@@ -4981,12 +5517,14 @@ mod java_refactor {
                             | "XPC_FLAGS"
                             | "__CF_USER_TEXT_ENCODING"
                             | "LUMA_JAVA_REFACTOR_VISUAL"
+                            | "LUMA_JAVA_REFACTOR_CAPTURE"
                     )
                 ) {
                     std::env::remove_var(key);
                 }
             }
             std::env::set_var("HOME", &home);
+            std::env::set_var("CFFIXED_USER_HOME", &home);
             std::env::set_var("TMPDIR", &tmp);
             std::env::set_var("PATH", home.join("bin"));
         }
@@ -4997,7 +5535,13 @@ mod java_refactor {
             "Expected isolated Java settings and data directories"
         );
         fs::create_dir_all(output)?;
-        ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
+        ui::i18n::init(
+            if output.ends_with("dark") || output.parent().is_some_and(|dir| dir.ends_with("en")) {
+                ui::i18n::Locale::English
+            } else {
+                ui::i18n::Locale::SimplifiedChinese
+            },
+        );
         run_visual_tests(root, false)
     }
 
@@ -5042,30 +5586,73 @@ mod java_refactor {
                 &raw.replace("file:///fixture/", base.as_str()),
             )?)
         };
-        let tests = recording("standard.json")?["tests"].take();
-        let method: Range = serde_json::from_value(tests["method-prepare"]["result"].clone())?;
-        let class: Range = serde_json::from_value(tests["class-prepare"]["result"].clone())?;
-        let renames = Arc::new([
-            (method, "serviceMessage", recording("method-rename.json")?),
-            (class, "GreetingService", recording("class-rename.json")?),
-        ]);
         let source = lsp::Uri::from_file_path(root.join(SERVICE))
             .ok()
             .context("Invalid MyService URI")?;
-        let actions = tests["method"]["result"].clone();
-        let make_static = tests["method-1"].clone();
-        let extended = recording("extended.json")?["tests"].take();
-        let signature = extended["signature-info"]["result"].clone();
-        let edit = extended["signature-edit"].clone();
-        let import = serde_json::from_str::<Value>(
-            &include_str!("../../project/src/java_project/jdt_responses.json")
-                .replace("file:/project/", base.as_str())
-                .replace("/project/", &format!("{}/", root.display())),
-        )?["maven"]
-            .take();
+        let import;
+        let renames;
+        let actions;
+        let action_range;
+        let make_static;
+        let signature;
+        let edit;
+        let mut hierarchy = None;
+        if let Some(capture) = std::env::var_os("LUMA_JAVA_REFACTOR_CAPTURE") {
+            let raw = fs::read_to_string(capture)?;
+            let mut capture: Value = serde_json::from_str(
+                &raw.replace("file:///fixture/workspace/", base.as_str())
+                    .replace("/fixture/workspace/", &format!("{}/", root.display())),
+            )?;
+            for name in INPUTS.into_iter().filter(|name| name.ends_with(".java")) {
+                ensure!(
+                    capture["sources"][name] == fs::read_to_string(root.join(name))?,
+                    "JDT source changed: {name}"
+                );
+            }
+            import = capture["model"].take();
+            let method: Range = serde_json::from_value(
+                capture["methods"]["method"]["definition"][0]["range"].clone(),
+            )?;
+            renames = vec![(method, "serviceMessage", capture["edits"]["method"].take())];
+            action_range =
+                serde_json::from_value(capture["forms"]["signature"]["params"]["range"].clone())?;
+            actions = capture["forms"]["signature"]["offers"].take();
+            signature = capture["signature"]["signature"].take();
+            edit = json!({
+                "params": {"commandArguments":capture["signature"]["commandArguments"]},
+                "result": {"edit":capture["edits"]["signature"]},
+            });
+            make_static = Value::Null;
+            hierarchy = Some(capture["methods"]["method"].take());
+        } else {
+            let tests = recording("standard.json")?["tests"].take();
+            let method: Range = serde_json::from_value(tests["method-prepare"]["result"].clone())?;
+            let class: Range = serde_json::from_value(tests["class-prepare"]["result"].clone())?;
+            renames = vec![
+                (method, "serviceMessage", recording("method-rename.json")?),
+                (class, "GreetingService", recording("class-rename.json")?),
+            ];
+            action_range = method;
+            actions = tests["method"]["result"].clone();
+            make_static = tests["method-1"].clone();
+            let extended = recording("extended.json")?["tests"].take();
+            signature = extended["signature-info"]["result"].clone();
+            edit = extended["signature-edit"].clone();
+            import = serde_json::from_str::<Value>(
+                &include_str!("../../project/src/java_project/jdt_responses.json")
+                    .replace("file:/project/", base.as_str())
+                    .replace("/project/", &format!("{}/", root.display())),
+            )?["maven"]
+                .take();
+        }
+        let renames = Arc::new(renames);
         Ok(FakeLspAdapter {
             name: "jdtls",
             capabilities: lsp::ServerCapabilities {
+                definition_provider: hierarchy.is_some().then_some(lsp::OneOf::Left(true)),
+                call_hierarchy_provider: hierarchy
+                    .is_some()
+                    .then_some(lsp::CallHierarchyServerCapability::Simple(true)),
                 rename_provider: Some(lsp::OneOf::Right(lsp::RenameOptions {
                     prepare_provider: Some(true),
                     work_done_progress_options: Default::default(),
@@ -5082,6 +5669,44 @@ mod java_refactor {
                 ..Default::default()
             },
             initializer: Some(Box::new(move |server| {
+                if let Some(hierarchy) = &hierarchy {
+                    let definition = hierarchy["definition"].clone();
+                    server.set_request_handler::<request::GotoDefinition, _, _>(move |_, _| {
+                        let response = definition.clone();
+                        async move { Ok(Some(serde_json::from_value(response)?)) }
+                    });
+                    let items = hierarchy["items"].clone();
+                    server.set_request_handler::<request::CallHierarchyPrepare, _, _>(
+                        move |_, _| {
+                            let items = items.clone();
+                            async move { Ok(Some(serde_json::from_value(items)?)) }
+                        },
+                    );
+                    let incoming = hierarchy["incoming"].clone();
+                    let parents = hierarchy["overrides"].clone();
+                    server.set_request_handler::<request::CallHierarchyIncomingCalls, _, _>(
+                        move |params, _| {
+                            let response = if params.item.name == "message() : String" {
+                                Some(incoming.clone())
+                            } else {
+                                parents
+                                    .as_array()
+                                    .and_then(|entries| {
+                                        entries.iter().find(|entry| {
+                                            entry["item"]["uri"] == params.item.uri.as_str()
+                                                && entry["item"]["name"] == params.item.name
+                                        })
+                                    })
+                                    .map(|entry| entry["parents"].clone())
+                            };
+                            async move {
+                                Ok(Some(serde_json::from_value(
+                                    response.context("Unrecorded caller")?,
+                                )?))
+                            }
+                        },
+                    );
+                }
                 let import = import.clone();
                 server.set_request_handler::<request::ExecuteCommand, _, _>(move |params, _| {
                     let response = match params.command.as_str() {
@@ -5133,7 +5758,8 @@ mod java_refactor {
                 let source = source.clone();
                 let actions = actions.clone();
                 server.set_request_handler::<request::CodeActionRequest, _, _>(move |params, _| {
-                    let selected = params.text_document.uri == source && params.range == method;
+                    let selected =
+                        params.text_document.uri == source && params.range == action_range;
                     let actions = selected.then(|| actions.clone());
                     async move { Ok(actions.map(serde_json::from_value).transpose()?) }
                 });
@@ -5257,13 +5883,17 @@ mod java_refactor {
         }
 
         fn capture(&self, name: &str, cx: &mut VisualTestAppContext) -> Result<image::RgbaImage> {
-            cx.update_window(self.handle.into(), |_, window, _| window.refresh())?;
+            cx.update_window(self.handle.into(), |_, window, _| {
+                ensure!(!window.is_window_active(), "{name} activated the window");
+                window.refresh();
+                Ok::<_, anyhow::Error>(())
+            })??;
             cx.run_until_parked();
             let frame = cx.capture_screenshot(self.handle.into())?;
             let mut screenshot = tempfile::NamedTempFile::new_in(self.output)?;
             frame.write_to(&mut screenshot, image::ImageFormat::Png)?;
             screenshot.persist(self.output.join(format!("{name}.png")))?;
-            println!("Captured {name} (recorded JDT LS, isolated reactor)");
+            println!("Captured {name} (recorded JDT LS, isolated reactor) active=false");
             Ok(frame)
         }
 
@@ -5322,7 +5952,7 @@ mod java_refactor {
                 (15, 16, "message", "serviceMessage")
             };
             self.select(row, column..column, cx)?;
-            cx.simulate_keystrokes(self.handle.into(), "f2");
+            cx.simulate_keystrokes(self.handle.into(), "shift-f6");
             self.wait_for(
                 "inline rename editor",
                 |_, _, cx| {
@@ -5370,6 +6000,91 @@ mod java_refactor {
             Ok(())
         }
 
+        fn review_tests(&self, cx: &mut VisualTestAppContext) -> Result<()> {
+            self.wait_for(
+                "two callers in separate Maven test roots",
+                |workspace, _, cx| {
+                    let Some(count) = preview_test_count(workspace, cx) else {
+                        return Ok(false);
+                    };
+                    ensure!(count == 2, "Expected two test callers, got {count}");
+                    Ok(preview_ready(workspace, cx))
+                },
+                cx,
+            )
+        }
+
+        fn review_changes(&self, cx: &mut VisualTestAppContext) -> Result<()> {
+            let project = cx.read(|cx| self.workspace.read(cx).project().clone());
+            let caller = project.update(cx, |project, cx| {
+                project.open_local_buffer(self.root.join(APPLICATION), cx)
+            });
+            cx.background_executor.allow_parking();
+            let caller = cx.foreground_executor.block_test(caller);
+            cx.background_executor.forbid_parking();
+            let caller = caller?;
+            cx.run_until_parked();
+            self.rename(false, Some("01-rename"), cx)?;
+            self.review_tests(cx)?;
+            self.capture("02-changes", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "tab end");
+            self.capture("03-tests", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "enter");
+            self.capture("04-test-details", cx)?;
+            if self.output.ends_with("short") {
+                cx.simulate_keystrokes(self.handle.into(), "shift-tab space");
+                self.capture("04a-warnings", cx)?;
+                cx.simulate_keystrokes(self.handle.into(), "down up space tab");
+            }
+            caller.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, " ")], None, cx);
+                buffer.finalize_last_transaction();
+                buffer.undo(cx).context("Expected an edit in the caller")
+            })?;
+            self.wait_for(
+                "invalidated preview after editing a caller",
+                |workspace, _, cx| Ok(stale_preview(workspace, cx)),
+                cx,
+            )?;
+            cx.simulate_keystrokes(self.handle.into(), "cmd-enter");
+            cx.run_until_parked();
+            ensure!(
+                cx.read(|cx| stale_preview(self.workspace.read(cx), cx)),
+                "Secondary confirmation bypassed the stale preview"
+            );
+            self.check(Change::Original, cx)?;
+            self.capture("05-stale", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "enter");
+            self.review_tests(cx)?;
+            self.check(Change::Original, cx)?;
+            self.capture("06-refreshed", cx)?;
+            self.apply_and_undo(Change::Method, ["07-saved", "08-inverse", "09-undone"], cx)?;
+            self.select(15, 17..17, cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "cmd-f6");
+            self.wait_for(
+                "Change Signature from the default keymap",
+                |workspace, _, cx| Ok(form_ready(workspace, cx)),
+                cx,
+            )?;
+            self.capture("10-signature", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "alt-insert");
+            cx.simulate_input(self.handle.into(), "boolean");
+            cx.simulate_keystrokes(self.handle.into(), "tab");
+            cx.simulate_input(self.handle.into(), "verbose");
+            cx.simulate_keystrokes(self.handle.into(), "tab enter");
+            ensure!(
+                cx.read(|cx| form_ready(self.workspace.read(cx), cx)),
+                "Empty default value must keep the parameter form open"
+            );
+            self.capture("11-missing-value", cx)?;
+            cx.simulate_input(self.handle.into(), "false");
+            self.capture("12-parameter", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "enter");
+            self.review_tests(cx)?;
+            self.capture("13-call-sites", cx)?;
+            self.dismiss("escape", Change::Original, cx)
+        }
+
         fn run(&self, cx: &mut VisualTestAppContext) -> Result<()> {
             self.wait_for(
                 "JDT document sync and Maven import",
@@ -5399,8 +6114,19 @@ mod java_refactor {
                 },
                 cx,
             )?;
+            if std::env::var_os("LUMA_JAVA_REFACTOR_CAPTURE").is_some() {
+                return self.review_changes(cx);
+            }
             self.rename(false, Some("01-rename-input"), cx)?;
             let first = self.capture("02-preview", cx)?;
+            if self.output.ends_with("compact") {
+                cx.simulate_keystrokes(self.handle.into(), "tab");
+                ensure!(
+                    first != self.capture("02a-impact", cx)?,
+                    "Tab did not open the impact tree"
+                );
+                cx.simulate_keystrokes(self.handle.into(), "tab");
+            }
             cx.simulate_keystrokes(self.handle.into(), "right");
             ensure!(
                 first != self.capture("03-next-file", cx)?,
@@ -5443,8 +6169,12 @@ mod java_refactor {
                 cx,
             )?;
             self.capture("10a-signature", cx)?;
-            cx.simulate_keystrokes(self.handle.into(), "tab tab tab");
-            cx.simulate_input(self.handle.into(), "boolean verbose = false");
+            cx.simulate_keystrokes(self.handle.into(), "alt-insert");
+            cx.simulate_input(self.handle.into(), "boolean");
+            cx.simulate_keystrokes(self.handle.into(), "tab");
+            cx.simulate_input(self.handle.into(), "verbose");
+            cx.simulate_keystrokes(self.handle.into(), "tab");
+            cx.simulate_input(self.handle.into(), "false");
             self.capture("10b-parameter", cx)?;
             cx.dispatch_action(self.handle.into(), menu::Confirm);
             self.preview(cx)?;
@@ -5458,6 +6188,93 @@ mod java_refactor {
                 Change::Class,
                 ["12-class-applied", "13-class-undo", "14-class-undone"],
                 cx,
+            )?;
+            self.rename(true, None, cx)?;
+            self.dismiss("cmd-enter", Change::Class, cx)?;
+            cx.dispatch_action(self.handle.into(), ShowLocalHistory);
+            self.wait_for(
+                "Local history preview",
+                |workspace, _, cx| editor::local_history::preview_ready(workspace, cx),
+                cx,
+            )?;
+            self.capture("15-history", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "tab tab");
+            self.capture("16-history-diff", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "r");
+            self.wait_for(
+                "Local history confirmation",
+                |workspace, _, cx| editor::local_history::confirmation_ready(workspace, cx),
+                cx,
+            )?;
+            self.check(Change::Class, cx)?;
+            self.capture("17-history-confirm", cx)?;
+            self.dismiss("cmd-enter", Change::Original, cx)?;
+            self.capture("18-history-restored", cx)?;
+            self.run_configuration(cx)
+        }
+
+        fn run_configuration(&self, cx: &mut VisualTestAppContext) -> Result<()> {
+            // Load run controls after the import/rename fixture has settled so
+            // discovering the task configuration cannot invalidate its previews.
+            let workspace = &self.workspace;
+            let handle = self.handle;
+            cx.update(tasks_ui::init);
+            cx.update(debugger_ui::init);
+            cx.update(dap_adapters::init);
+            let mut context = handle.update(cx, |_, window, cx| window.to_async(cx))?;
+            cx.background_executor.allow_parking();
+            let panel = cx.foreground_executor.block_test(
+                debugger_ui::debugger_panel::DebugPanel::load(workspace.downgrade(), &mut context),
+            )?;
+            cx.background_executor.forbid_parking();
+            handle.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.add_panel(panel, window, cx));
+            })?;
+            let inventory = cx
+                .read(|cx| {
+                    workspace
+                        .read(cx)
+                        .project()
+                        .read(cx)
+                        .task_store()
+                        .read(cx)
+                        .task_inventory()
+                        .cloned()
+                })
+                .context("No local task inventory")?;
+            inventory
+                .update(cx, |inventory, _| {
+                    inventory.update_file_based_tasks(
+                        project::task_store::TaskSettingsLocation::Global(
+                            &self.root.join("tasks.json"),
+                        ),
+                        Some(r#"[{"label":"Check reactor","command":"echo","args":["reactor"]}]"#),
+                    )
+                })
+                .map_err(|_| anyhow::anyhow!("Failed to load the isolated task"))?;
+            cx.run_until_parked();
+            cx.dispatch_action(self.handle.into(), debugger_ui::SelectRunConfiguration);
+            self.wait_for(
+                "Run configuration list",
+                |workspace, _, cx| Ok(debugger_ui::run_configuration_ready(workspace, cx)),
+                cx,
+            )?;
+            self.capture("19-run-configurations", cx)?;
+            cx.simulate_keystrokes(self.handle.into(), "down");
+            self.dismiss("enter", Change::Original, cx)?;
+            self.capture("20-pinned", cx)?;
+            ensure!(
+                cx.read(|cx| self.workspace.read(cx).running_task(cx).is_none()),
+                "Choosing a configuration must not launch it"
+            );
+            debugger_ui::step_replay::run(
+                &self.workspace,
+                self.handle.into(),
+                &self.root.join(
+                    "library/src/test/java/com/example/multimodule/service/MyServiceTest.java",
+                ),
+                cx,
+                |name, cx| self.capture(name, cx).map(|_| ()),
             )
         }
     }
@@ -5472,12 +6289,30 @@ mod java_refactor {
             .into_iter()
             .map(|name| fs::read_to_string(root.join(name)).map(|text| (name, text)))
             .collect::<std::io::Result<_>>()?;
+        let theme = if output.ends_with("dark") {
+            "Luma Dark"
+        } else {
+            "Luma Light"
+        };
         let settings = json!({
+            "theme": theme,
+            "ui_language": if ui::is_chinese() {"zh-CN"} else {"en"},
             "code_quality": {"automatic": false},
             "maven": {"auto_import": false, "offline": true},
         });
         cx.update_global::<settings::SettingsStore, _>(|store, cx| {
             store.set_user_settings(&settings.to_string(), cx).result()
+        })?;
+        cx.update(|cx| -> Result<()> {
+            use theme::ActiveTheme as _;
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/luma/luma.json"),
+            )?;
+            theme::GlobalTheme::update_theme(cx, registry.get(theme)?);
+            app_state.languages.set_theme(cx.theme().clone());
+            Ok(())
         })?;
         app_state.languages.add(Arc::new(Language::new(
             LanguageConfig {
@@ -5495,14 +6330,18 @@ mod java_refactor {
             .register_fake_lsp("Java", adapter(root)?);
         let project = create_project_with_worktree(root, &app_state, cx)?;
         let path = cx.update(|cx| -> Result<_> {
-            cx.bind_keys([
-                KeyBinding::new("f2", Rename, Some("Editor")),
-                KeyBinding::new("enter", menu::Confirm, None),
-                KeyBinding::new("enter", ConfirmRename, Some("Editor && renaming")),
-                KeyBinding::new("cmd-enter", menu::SecondaryConfirm, None),
-                KeyBinding::new("escape", menu::Cancel, None),
-                KeyBinding::new("down", menu::SelectNext, None),
-            ]);
+            cx.clear_key_bindings();
+            for path in [
+                settings::DEFAULT_KEYMAP_PATH,
+                settings::SPECIFIC_OVERRIDES_KEYMAP_PATH,
+            ] {
+                let mut bindings =
+                    settings::KeymapFile::load_asset_allow_partial_failure(path, cx)?;
+                for binding in &mut bindings {
+                    binding.set_meta(settings::KeybindSource::Default.meta());
+                }
+                cx.bind_keys(bindings);
+            }
             trusted_worktrees::init(Default::default(), cx);
             let store = project.read(cx).worktree_store();
             trusted_worktrees::track_worktree_trust(store.clone(), None, None, None, cx);
@@ -5527,7 +6366,13 @@ mod java_refactor {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: point(px(0.), px(0.)),
-                    size: size(px(1280.), px(830.)),
+                    size: if output.ends_with("short") {
+                        size(px(465.), px(450.))
+                    } else if output.ends_with("compact") {
+                        size(px(730.), px(610.))
+                    } else {
+                        size(px(1280.), px(830.))
+                    },
                 })),
                 focus: false,
                 show: false,
@@ -6718,7 +7563,7 @@ fn run_agent_thread_view_test(
     let tool_content = vec![acp_v2::ToolCallContent::Content(Box::new(
         acp_v2::Content::new(acp_v2::ContentBlock::Image(image)),
     ))];
-    let tool_locations = vec![acp_v2::ToolCallLocation::new(image_path.clone())];
+    let tool_locations = vec![acp_v2::ToolCallLocation::new(image_path)];
     let connection = StubAgentConnection::new();
     let tool_call = acp_v2::ToolCallUpdate::new("read_file")
         .title(format!("Read file `{}/test-image.png`", worktree_name))

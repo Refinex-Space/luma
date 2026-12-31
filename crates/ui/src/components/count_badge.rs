@@ -8,11 +8,20 @@ use crate::prelude::*;
 #[derive(IntoElement, RegisterComponent)]
 pub struct CountBadge {
     count: usize,
+    tint: Color,
 }
 
 impl CountBadge {
     pub fn new(count: usize) -> Self {
-        Self { count }
+        Self {
+            count,
+            tint: Color::Muted,
+        }
+    }
+
+    pub fn tint(mut self, tint: Color) -> Self {
+        self.tint = tint;
+        self
     }
 }
 
@@ -24,30 +33,28 @@ impl RenderOnce for CountBadge {
             self.count.to_string()
         };
 
-        let bg = cx
-            .theme()
-            .colors()
+        let colors = cx.theme().colors();
+        let bg = colors
             .editor_background
-            .blend(cx.theme().status().error.opacity(0.4));
+            .blend(self.tint.color(cx).opacity(0.2));
 
         h_flex()
             .absolute()
-            .top_0()
-            .right_0()
-            .p_px()
-            .h_3p5()
-            .min_w_3p5()
+            .top_neg_0p5()
+            .right_neg_0p5()
+            .px_0p5()
+            .h_3()
+            .min_w_3()
             .rounded_full()
             .justify_center()
             .text_center()
             .border_1()
-            .border_color(cx.theme().colors().border)
+            .border_color(colors.panel_background)
             .bg(bg)
-            .shadow_sm()
             .child(
                 Label::new(label)
                     .size(LabelSize::Custom(rems_from_px(9_f32)))
-                    .weight(FontWeight::MEDIUM),
+                    .weight(FontWeight::SEMIBOLD),
             )
     }
 }

@@ -44,7 +44,7 @@ use std::{
     process::ExitStatus,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -754,6 +754,7 @@ impl fmt::Debug for TerminalBackendEvent {
 
 enum PtyEvent {
     Event(TerminalBackendEvent, u64),
+    InputError(std::io::ErrorKind),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -963,12 +964,20 @@ impl TerminalMode {
 
     /// Creates a running task terminal with an internally paired completion channel.
     pub fn task(spawned_task: SpawnInTerminal) -> Self {
+        Self::guarded_task(spawned_task, Arc::default())
+    }
+
+    /// A task can lose access while launch is queued on the background executor.
+    pub fn guarded_task(spawned_task: SpawnInTerminal, revoked: Arc<AtomicBool>) -> Self {
         let (completion_tx, completion_rx) = async_channel::bounded(1);
         Self(TerminalModeKind::Task {
             state: TaskState {
                 status: TaskStatus::Running,
+                stop_reason: None,
+                reported_exit: None,
                 completion_rx,
                 spawned_task,
+                revoked,
             },
             completion_tx,
         })
@@ -1091,6 +1100,74 @@ impl TerminalBuilder {
             terminal,
             events_rx,
         }
+    }
+
+    /// A verified local program can require environment removals and literal
+    /// argument boundaries that the PTY shell options cannot represent.
+    pub fn direct_program(
+        command: std::process::Command,
+        mode: TerminalMode,
+        settings: &TerminalSettings,
+        window_id: u64,
+        cx: &App,
+    ) -> Task<Result<Self>> {
+        let cursor_shape = settings.cursor_shape;
+        let alternate_scroll = settings.alternate_scroll;
+        let regexes = settings.path_hyperlink_regexes.clone();
+        let timeout = Duration::from_millis(settings.path_hyperlink_timeout_ms);
+        let executor = cx.background_executor().clone();
+        cx.background_spawn(async move {
+            let TerminalModeKind::Task {
+                state,
+                completion_tx,
+            } = mode.0
+            else {
+                bail!("Expected a guarded task");
+            };
+            check_task_launch(Some(&state))?;
+            let metadata = &state.spawned_task;
+            anyhow::ensure!(
+                Path::new(command.get_program()).is_absolute()
+                    && command.get_current_dir().is_some_and(Path::is_absolute)
+                    && command.get_current_dir() == metadata.cwd.as_deref()
+                    && !metadata.id.0.is_empty()
+                    && !metadata.label.trim().is_empty()
+                    && metadata.command.is_none()
+                    && metadata.args.is_empty()
+                    && metadata.env.is_empty()
+                    && metadata.command_label.is_empty()
+                    && metadata.shell == Shell::System
+                    && !metadata.show_command
+                    && !metadata.show_rerun,
+                "Invalid direct program metadata"
+            );
+            let mut builder = Self::new_display_only(
+                cursor_shape,
+                alternate_scroll,
+                Some(MAX_SCROLL_HISTORY_LINES),
+                window_id,
+                &executor,
+                PathStyle::local(),
+            );
+            let terminal = &mut builder.terminal;
+            terminal.hyperlink_regex_searches = RegexSearches::new(&regexes, timeout);
+            let events = terminal
+                .output_events_tx
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Missing console output channel"))?;
+            terminal.task = Some(state);
+            terminal.completion_tx = Some(completion_tx);
+            terminal.subprocess = Some(spawn_task_subprocess(
+                command,
+                true,
+                terminal.term.clone(),
+                events,
+                &executor,
+                terminal.task(),
+            )?);
+            check_task_launch(terminal.task())?;
+            Ok(builder)
+        })
     }
 
     pub fn new(
@@ -1249,17 +1326,22 @@ impl TerminalBuilder {
                     ),
                     None => (util::shell::get_system_shell(), Vec::new()),
                 };
+                let mut command = util::command::new_std_command(&program);
+                command.args(args).envs(&env);
+                if let Some(directory) = &working_directory {
+                    command.current_dir(directory);
+                }
                 let subprocess = match spawn_task_subprocess(
-                    program,
-                    args,
-                    env.clone(),
-                    working_directory.clone(),
+                    command,
+                    false,
                     term.clone(),
                     events_tx,
                     &background_executor,
+                    task.as_ref(),
                 ) {
                     Ok(subprocess) => subprocess,
                     Err(error) => {
+                        check_task_launch(task.as_ref())?;
                         bail!(TerminalError {
                             directory: working_directory,
                             program: shell_params.as_ref().map(|params| params.program.clone()),
@@ -1291,7 +1373,7 @@ impl TerminalBuilder {
                     shell_kind.tty_escape_args(),
                 );
 
-                //Setup the pty...
+                check_task_launch(task.as_ref())?;
                 let pty = match open_pty(&pty_options, TerminalBounds::default(), window_id) {
                     Ok(pty) => pty,
                     Err(error) => {
@@ -1416,6 +1498,9 @@ impl TerminalBuilder {
                 terminal.write_to_pty(b"\x0d");
             }
 
+            // Revocation can race the OS spawn itself. While the builder is
+            // unpublished, dropping this terminal cleans up only its own child.
+            check_task_launch(terminal.task())?;
             Ok(TerminalBuilder {
                 terminal,
                 events_rx,
@@ -1603,10 +1688,29 @@ struct CopyTemplate {
 #[derive(Debug)]
 pub struct TaskState {
     pub status: TaskStatus,
+    /// A stop request and the eventual OS result are independent pieces of evidence.
+    pub stop_reason: Option<TaskStopReason>,
+    /// The workspace may already have observed an unknown result when ChildExit arrives.
+    reported_exit: Option<ExitStatus>,
     /// Kept private so it can only be paired by [`TerminalMode::task`] with the
     /// sender that reports this task's completion.
     completion_rx: Receiver<Option<ExitStatus>>,
+    revoked: Arc<AtomicBool>,
     pub spawned_task: SpawnInTerminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStopReason {
+    User,
+    Cancelled,
+}
+
+fn check_task_launch(task: Option<&TaskState>) -> Result<()> {
+    anyhow::ensure!(
+        !task.is_some_and(|task| task.revoked.load(Ordering::Acquire)),
+        "Task launch cancelled"
+    );
+    Ok(())
 }
 
 /// A status of the current terminal tab's task.
@@ -1647,6 +1751,9 @@ const SELECTION_DRAG_THRESHOLD: f64 = 2.0;
 impl Terminal {
     fn process_pty_event(&mut self, event: PtyEvent, cx: &mut Context<Self>) {
         match event {
+            PtyEvent::InputError(kind) => {
+                self.write_output(format!("\n{TASK_DELIMITER}stdin: {kind}\n").as_bytes(), cx);
+            }
             PtyEvent::Event(event, generation) => {
                 if self.output_events_tx.is_none() || generation == self.output_generation {
                     self.process_event(event, cx);
@@ -1709,7 +1816,7 @@ impl Terminal {
                 self.detect_init_command_startup_marker();
                 cx.emit(Event::Wakeup);
 
-                if let TerminalType::Pty { info, .. } = &self.terminal_type {
+                if let Some(info) = self.live_pty_info() {
                     info.emit_title_changed_if_changed(cx);
                 }
             }
@@ -2229,6 +2336,31 @@ impl Terminal {
     pub fn input(&mut self, input: impl Into<Cow<'static, [u8]>>) {
         self.keyboard_input_sent = true;
         self.complete_init_command_startup_handshake();
+        // Only explicit user input reaches a program's stdin. Terminal protocol
+        // replies and startup commands must never become application data.
+        if let Some(console) = self
+            .subprocess
+            .as_ref()
+            .and_then(|child| child.input.as_ref())
+        {
+            let input = input.into();
+            if input.as_ref() == b"\x03" {
+                self.kill_active_task();
+                return;
+            }
+            self.events.push_back(InternalEvent::Scroll(Scroll::Bottom));
+            self.events.push_back(InternalEvent::SetSelection(None));
+            if let Err(error) = console.sender.try_send(input)
+                && let Some(events) = self.output_events_tx.as_ref()
+            {
+                let kind = match error {
+                    async_channel::TrySendError::Closed(_) => std::io::ErrorKind::BrokenPipe,
+                    async_channel::TrySendError::Full(_) => std::io::ErrorKind::WouldBlock,
+                };
+                events.unbounded_send(PtyEvent::InputError(kind)).log_err();
+            }
+            return;
+        }
         self.write_input(input);
     }
 
@@ -2499,6 +2631,20 @@ impl Terminal {
 
     ///Paste text into the terminal
     pub fn paste(&mut self, text: &str) {
+        if self
+            .subprocess
+            .as_ref()
+            .is_some_and(|child| child.input.is_some())
+        {
+            // Pasting text should not send EOF, interrupt a process, or edit
+            // the existing input line through embedded control characters.
+            let mut text = text.to_owned();
+            text.retain(|character| {
+                !character.is_control() || matches!(character, '\t' | '\r' | '\n')
+            });
+            self.input(text.into_bytes());
+            return;
+        }
         let paste_text = if self.last_content.mode.contains(Modes::BRACKETED_PASTE) {
             format!("{}{}{}", "\x1b[200~", text.replace('\x1b', ""), "\x1b[201~")
         } else {
@@ -2537,6 +2683,14 @@ impl Terminal {
     pub fn get_content(&self) -> String {
         let term = self.term.lock_unfair();
         content_text(&term)
+    }
+
+    /// Read just the requested physical rows, without changing the original console's viewport.
+    pub fn task_output_rows(&self, range: StdRange<usize>) -> Vec<String> {
+        if self.task.is_none() {
+            return Vec::new();
+        }
+        alacritty::output_rows(&self.term.lock_unfair(), range)
     }
 
     pub fn focus_in(&self) {
@@ -3139,25 +3293,62 @@ impl Terminal {
     }
 
     pub fn kill_active_task(&mut self) {
-        if let Some(task) = self.task()
-            && task.status == TaskStatus::Running
-        {
-            match &self.terminal_type {
-                TerminalType::Pty { info, .. } => {
-                    // First kill the foreground process group (the command running in the shell)
-                    info.kill_current_process();
-                    // Then kill the shell itself so that the terminal exits properly
-                    // and wait_for_completed_task can complete
-                    info.kill_child_process();
-                }
-                TerminalType::DisplayOnly => {
-                    // Non-PTY task terminals own their subprocess directly.
-                    if let Some(subprocess) = &self.subprocess {
-                        subprocess.kill();
-                    }
-                }
-            }
+        self.request_task_stop();
+    }
+
+    pub fn request_task_stop(&mut self) -> bool {
+        let Some(task) = self.task.as_mut() else {
+            return false;
+        };
+        if task.status != TaskStatus::Running || task.stop_reason.is_some() {
+            return false;
         }
+        let requested = match &self.terminal_type {
+            TerminalType::Pty {
+                info,
+                resources: PtyResources::Active(_),
+            } => {
+                // The command and its shell may be in different process groups.
+                let foreground = info.kill_current_process();
+                info.kill_child_process() || foreground
+            }
+            TerminalType::Pty {
+                resources: PtyResources::Released,
+                ..
+            } => false,
+            TerminalType::DisplayOnly => self.subprocess.as_mut().is_some_and(|subprocess| {
+                if !subprocess.kill() {
+                    return false;
+                }
+                subprocess.input.take();
+                true
+            }),
+        };
+        if requested {
+            task.stop_reason = Some(if task.revoked.load(Ordering::Acquire) {
+                TaskStopReason::Cancelled
+            } else {
+                TaskStopReason::User
+            });
+        }
+        requested
+    }
+
+    /// The original local child ID is display metadata only. A foreground process
+    /// group can change, and neither it nor a stale PID is a process handle.
+    pub fn task_pid(&self) -> Option<u32> {
+        if self.task.is_none() || self.is_remote_terminal {
+            return None;
+        }
+        match &self.terminal_type {
+            TerminalType::Pty { info, .. } => Some(info.pid_getter().fallback_pid().as_u32()),
+            TerminalType::DisplayOnly => self.subprocess.as_ref().map(|child| child.pid),
+        }
+        .filter(|pid| *pid > 0)
+    }
+
+    pub fn task_exit_status(&self) -> Option<ExitStatus> {
+        self.task()?.reported_exit
     }
 
     /// Returns whether this terminal still owns its live PTY sender.
@@ -3177,20 +3368,9 @@ impl Terminal {
     ///
     /// Calling this method after the resources have already been released is a no-op.
     pub fn release_pty_resources(&mut self) {
-        let TerminalType::Pty { resources, info } = &mut self.terminal_type else {
+        let Some(info) = self.take_pty_cleanup_target() else {
             return;
         };
-        let PtyResources::Active(pty_tx) = std::mem::replace(resources, PtyResources::Released)
-        else {
-            return;
-        };
-        let info = info.clone();
-
-        // The terminal is retained past the command, so drop the parse buffer's
-        // reservation; `write_output` builds a new one if it is called again.
-        self.output_processor = None;
-
-        pty_tx.shutdown();
         info.terminate_child_process();
 
         let timer = self.background_executor.timer(Duration::from_millis(100));
@@ -3202,22 +3382,86 @@ impl Terminal {
             .detach();
     }
 
-    pub fn pid(&self) -> Option<sysinfo::Pid> {
+    fn take_pty_cleanup_target(&mut self) -> Option<Arc<PtyProcessInfo>> {
+        let TerminalType::Pty { resources, info } = &mut self.terminal_type else {
+            return None;
+        };
+        let PtyResources::Active(pty_tx) = std::mem::replace(resources, PtyResources::Released)
+        else {
+            return None;
+        };
+        // The terminal is retained past the command, so drop the parse buffer's
+        // reservation; `write_output` builds a new one if it is called again.
+        self.output_processor = None;
+        pty_tx.shutdown();
+        // Retained tabs can outlive a PID. After ChildExit the same number
+        // may already designate a different process group.
+        self.child_exited.is_none().then(|| info.clone())
+    }
+
+    fn live_pty_info(&self) -> Option<&Arc<PtyProcessInfo>> {
         match &self.terminal_type {
-            TerminalType::Pty { info, .. } => info.pid(),
-            TerminalType::DisplayOnly => None,
+            TerminalType::Pty {
+                info,
+                resources: PtyResources::Active(_),
+            } if self.child_exited.is_none()
+                && self
+                    .task()
+                    .is_none_or(|task| task.status == TaskStatus::Running) =>
+            {
+                Some(info)
+            }
+            _ => None,
         }
     }
 
+    pub fn pid(&self) -> Option<sysinfo::Pid> {
+        self.live_pty_info()?.pid()
+    }
+
     pub fn pid_getter(&self) -> Option<&ProcessIdGetter> {
-        match &self.terminal_type {
-            TerminalType::Pty { info, .. } => Some(info.pid_getter()),
-            TerminalType::DisplayOnly => None,
-        }
+        Some(self.live_pty_info()?.pid_getter())
     }
 
     pub fn task(&self) -> Option<&TaskState> {
         self.task.as_ref()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn complete_display_task_for_test(
+        &mut self,
+        label: &str,
+        exit: ExitStatus,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            matches!(self.terminal_type, TerminalType::DisplayOnly)
+                && self.subprocess.is_none()
+                && self.task.is_none()
+                && self.completion_tx.is_none()
+                && self.child_exited.is_none(),
+            "Expected an unused display-only terminal"
+        );
+        let mode = TerminalMode::task(SpawnInTerminal {
+            label: label.to_owned(),
+            full_label: label.to_owned(),
+            hide: HideStrategy::Never,
+            show_summary: false,
+            show_command: false,
+            show_rerun: false,
+            ..Default::default()
+        });
+        let TerminalModeKind::Task {
+            state,
+            completion_tx,
+        } = mode.0
+        else {
+            bail!("Expected task mode");
+        };
+        self.task = Some(state);
+        self.completion_tx = Some(completion_tx);
+        self.register_task_finished(Some(exit), cx);
+        Ok(())
     }
 
     pub fn wait_for_completed_task(&self, cx: &App) -> Task<Option<ExitStatus>> {
@@ -3225,8 +3469,8 @@ impl Terminal {
             if task.status == TaskStatus::Running {
                 let completion_receiver = task.completion_rx.clone();
                 return cx.spawn(async move |_| completion_receiver.recv().await.ok().flatten());
-            } else if let Ok(status) = task.completion_rx.try_recv() {
-                return Task::ready(status);
+            } else {
+                return Task::ready(task.reported_exit);
             }
         }
         Task::ready(None)
@@ -3237,11 +3481,23 @@ impl Terminal {
         exit_status: Option<ExitStatus>,
         cx: &mut Context<Terminal>,
     ) {
+        // ChildExit retires the process even if Exit already published an
+        // unknown task result. Late evidence must never trigger another completion.
+        if let Some(exit) = exit_status {
+            self.child_exited.get_or_insert(exit);
+        }
+        if self
+            .task
+            .as_ref()
+            .is_some_and(|task| task.status != TaskStatus::Running)
+        {
+            return;
+        }
+        if let Some(subprocess) = self.subprocess.as_mut() {
+            subprocess.input.take();
+        }
         if let Some(tx) = &self.completion_tx {
             tx.try_send(exit_status).ok();
-        }
-        if let Some(e) = exit_status {
-            self.child_exited = Some(e);
         }
         self.complete_init_command_startup_handshake();
         let task = match &mut self.task {
@@ -3265,9 +3521,7 @@ impl Terminal {
                 return;
             }
         };
-        if task.status != TaskStatus::Running {
-            return;
-        }
+        task.reported_exit = exit_status;
         match exit_status.and_then(|e| e.code()) {
             Some(error_code) => {
                 task.status.register_task_exit(error_code);
@@ -3295,16 +3549,14 @@ impl Terminal {
             unsafe { append_text_to_term(&mut self.term.lock(), &lines_to_show) };
         }
 
-        match hide {
-            HideStrategy::Never => {}
-            HideStrategy::Always => {
-                cx.emit(Event::CloseTerminal);
-            }
-            HideStrategy::OnSuccess => {
-                if finished_successfully {
-                    cx.emit(Event::CloseTerminal);
-                }
-            }
+        if hide == HideStrategy::Always
+            || (hide == HideStrategy::OnSuccess && finished_successfully)
+        {
+            cx.emit(Event::CloseTerminal);
+        } else {
+            // A silent task can exit without a final PTY wakeup. Retained tabs
+            // still need to display the exit status and any generated summary.
+            cx.emit(Event::Wakeup);
         }
     }
 
@@ -3395,44 +3647,171 @@ fn convert_lf_to_crlf(bytes: &[u8], previous_byte_was_cr: &mut bool) -> Vec<u8> 
 /// into the terminal emulator. Used by headless hosts (e.g. the eval CLI) where
 /// PTY allocation fails with `ENOTTY`. Dropping this kills the child.
 struct SubprocessHandle {
+    pid: u32,
     child: Arc<parking_lot::Mutex<Option<util::process::Child>>>,
+    input: Option<ConsoleInput>,
     _reader: Task<()>,
 }
 
-impl SubprocessHandle {
-    fn kill(&self) {
-        if let Some(child) = self.child.lock().as_mut() {
-            child.kill().log_err();
+struct ConsoleInput {
+    sender: Sender<Cow<'static, [u8]>>,
+    _writer: Task<()>,
+}
+
+// A pipe has no PTY line discipline. Buffer the current line and echo only
+// printable text so editing works without interpreting pasted control codes.
+async fn write_console_input(
+    mut stdin: impl futures::io::AsyncWrite + Unpin,
+    input: Receiver<Cow<'static, [u8]>>,
+    term: Arc<AlacrittyTermLock>,
+    events: &futures::channel::mpsc::UnboundedSender<PtyEvent>,
+) -> std::io::Result<()> {
+    use futures::io::AsyncWriteExt as _;
+
+    let mut pending = String::new();
+    let mut processor = OutputParser::new();
+    while let Ok(chunk) = input.recv().await {
+        if chunk.starts_with(b"\x1b") {
+            continue;
         }
+        let mut echo = String::new();
+        let mut ready = String::new();
+        let mut eof = false;
+        let mut characters = std::str::from_utf8(&chunk)
+            .map_err(|_| std::io::ErrorKind::InvalidData)?
+            .chars()
+            .peekable();
+        while let Some(character) = characters.next() {
+            match character {
+                '\r' | '\n' => {
+                    if character == '\r' && characters.peek() == Some(&'\n') {
+                        characters.next();
+                    }
+                    ready.push_str(&pending);
+                    ready.push('\n');
+                    pending.clear();
+                    echo.push_str("\r\n");
+                }
+                '\x08' | '\x7f' => {
+                    if let Some(removed) = pending.pop() {
+                        if !removed.is_ascii() {
+                            // Use the emulator's actual cell width, including
+                            // double-width characters entered through an IME.
+                            let mut terminal = term.lock();
+                            processor.advance(&mut terminal, echo.as_bytes());
+                            echo.clear();
+                            let mut start = terminal.grid().cursor.point;
+                            if let Some(column) = start.column.0.checked_sub(2) {
+                                start.column.0 = column;
+                                let mut previous = RenderableCells {
+                                    cells: terminal.grid().iter_from(start),
+                                };
+                                if previous
+                                    .next()
+                                    .is_some_and(|cell| cell.is_wide_char_spacer())
+                                {
+                                    echo.push('\x08');
+                                }
+                            }
+                        }
+                        echo.push_str("\x08\x1b[K");
+                    }
+                }
+                '\x04' => {
+                    ready.push_str(&pending);
+                    eof = true;
+                    break;
+                }
+                character if character.is_control() && character != '\t' => {}
+                character => {
+                    pending.push(character);
+                    echo.push(character);
+                }
+            }
+        }
+        if !echo.is_empty() {
+            for bytes in echo.as_bytes().chunks(8192) {
+                processor.advance(&mut term.lock(), bytes);
+            }
+            if events
+                .unbounded_send(PtyEvent::Event(TerminalBackendEvent::Wakeup, 0))
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+        if !ready.is_empty() {
+            stdin.write_all(ready.as_bytes()).await?;
+            stdin.flush().await?;
+        }
+        if eof {
+            break;
+        }
+    }
+    Ok(())
+}
+
+impl SubprocessHandle {
+    fn kill(&self) -> bool {
+        self.child
+            .lock()
+            .as_mut()
+            .is_some_and(|child| child.kill().log_err().is_some())
     }
 }
 
-/// Spawns `program`/`args` as a plain subprocess with piped stdout/stderr and
-/// drives its output into `term`, mirroring what the Alacritty event loop does
-/// for a PTY but without one. Used when [`HeadlessTerminal`] is enabled.
 fn spawn_task_subprocess(
-    program: String,
-    args: Vec<String>,
-    env: HashMap<String, String>,
-    working_directory: Option<PathBuf>,
+    command: std::process::Command,
+    direct_program: bool,
     term: Arc<AlacrittyTermLock>,
     events_tx: futures::channel::mpsc::UnboundedSender<PtyEvent>,
     executor: &BackgroundExecutor,
+    task: Option<&TaskState>,
 ) -> Result<SubprocessHandle> {
     use futures::io::AsyncReadExt as _;
     use std::process::Stdio;
 
-    let mut command = util::command::new_std_command(&program);
-    command.args(&args);
-    command.envs(&env);
-    if let Some(directory) = &working_directory {
-        command.current_dir(directory);
+    check_task_launch(task)?;
+    let stdin = if direct_program {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    let mut child = util::process::Child::spawn(command, stdin, Stdio::piped(), Stdio::piped())
+        .map_err(|error| {
+            if !direct_program {
+                return error;
+            }
+            // The process wrapper's error context includes a debug rendering
+            // of the command. Only retain the OS failure, never the inputs.
+            let kind = error
+                .downcast_ref::<std::io::Error>()
+                .map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+            anyhow::anyhow!("Failed to start application: {kind}")
+        })?;
+    let input = child.stdin.take().map(|stdin| {
+        let (sender, receiver) = async_channel::bounded(256);
+        let term = term.clone();
+        let events = events_tx.clone();
+        let writer = executor.spawn(async move {
+            if let Err(error) = write_console_input(stdin, receiver, term, &events).await {
+                events
+                    .unbounded_send(PtyEvent::InputError(error.kind()))
+                    .log_err();
+            }
+        });
+        ConsoleInput {
+            sender,
+            _writer: writer,
+        }
+    });
+    if direct_program && input.is_none() {
+        child.kill()?;
+        bail!("Application stdin unavailable");
     }
-
-    let mut child =
-        util::process::Child::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let pid = child.id();
     let child = Arc::new(parking_lot::Mutex::new(Some(child)));
 
     let reader = executor.spawn({
@@ -3490,7 +3869,7 @@ fn spawn_task_subprocess(
                             break None;
                         }
                     },
-                    None => Some(ExitStatus::default()),
+                    None => break None,
                 };
                 match status {
                     Some(status) => break Some(status),
@@ -3507,7 +3886,9 @@ fn spawn_task_subprocess(
     });
 
     Ok(SubprocessHandle {
+        pid,
         child,
+        input,
         _reader: reader,
     })
 }
@@ -3849,32 +4230,40 @@ mod tests {
             args: args.clone(),
             ..Default::default()
         });
-        let builder = cx
-            .update(|cx| {
-                TerminalBuilder::new(
-                    None,
-                    mode,
-                    task::Shell::WithArguments {
-                        program,
-                        args,
-                        title_override: None,
-                    },
-                    HashMap::default(),
-                    SettingsCursorShape::default(),
-                    AlternateScroll::On,
-                    None,
-                    vec![],
-                    Duration::ZERO,
-                    false,
-                    0,
-                    cx,
-                    vec![],
-                    PathStyle::local(),
-                )
-            })
-            .await
-            .unwrap();
+        let builder = test_pty_builder(cx, mode, program, args).await;
         cx.new(|cx| builder.subscribe(cx))
+    }
+
+    async fn test_pty_builder(
+        cx: &mut TestAppContext,
+        mode: TerminalMode,
+        program: String,
+        args: Vec<String>,
+    ) -> TerminalBuilder {
+        cx.update(|cx| {
+            TerminalBuilder::new(
+                None,
+                mode,
+                task::Shell::WithArguments {
+                    program,
+                    args,
+                    title_override: None,
+                },
+                HashMap::default(),
+                SettingsCursorShape::default(),
+                AlternateScroll::On,
+                None,
+                vec![],
+                Duration::ZERO,
+                false,
+                0,
+                cx,
+                vec![],
+                PathStyle::local(),
+            )
+        })
+        .await
+        .expect("test PTY")
     }
 
     /// Builds a non-PTY (`no_pty`) task terminal, exercising the path used by
@@ -3941,6 +4330,186 @@ mod tests {
             b"\nthree"
         );
         assert!(!previous_byte_was_cr);
+    }
+
+    fn direct_program(
+        mut command: std::process::Command,
+        task: SpawnInTerminal,
+        revoked: Arc<AtomicBool>,
+        cx: &mut TestAppContext,
+    ) -> Task<Result<TerminalBuilder>> {
+        command.current_dir(std::env::temp_dir());
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            TerminalBuilder::direct_program(
+                command,
+                TerminalMode::guarded_task(task, revoked),
+                TerminalSettings::get_global(cx),
+                0,
+                cx,
+            )
+        })
+    }
+
+    fn direct_program_metadata() -> SpawnInTerminal {
+        SpawnInTerminal {
+            id: task::TaskId("application-run".into()),
+            label: "App".into(),
+            full_label: "App".into(),
+            cwd: Some(std::env::temp_dir()),
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    async fn direct_program_keeps_arguments_private_and_accepts_console_input(
+        cx: &mut TestAppContext,
+    ) {
+        const ARGUMENT: &str = "literal $(nothing) & \"quoted\"";
+        const VALUE: &str = "only-in-the-child";
+        if std::env::var_os("LUMA_TEST_CONSOLE_CHILD").is_some() {
+            assert!(std::env::args().any(|argument| argument == ARGUMENT));
+            assert_eq!(
+                std::env::var("LUMA_TEST_CONSOLE_CHILD").as_deref(),
+                Ok(VALUE)
+            );
+            assert!(std::env::var_os("PATH").is_none());
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).expect("read input");
+            assert_eq!(line, "你好\n");
+            line.clear();
+            std::io::stdin().read_line(&mut line).expect("read paste");
+            assert_eq!(line, "second\n");
+            assert_eq!(std::io::stdin().read_line(&mut line).expect("EOF"), 0);
+            println!("stdin-ok");
+            eprintln!("stderr-ok");
+            return;
+        }
+
+        cx.executor().allow_parking();
+        for (headless, stop) in [(false, false), (true, false), (false, true)] {
+            cx.update(|cx| cx.set_global(HeadlessTerminal(headless)));
+            let mut command = std::process::Command::new(std::env::current_exe().expect("fixture"));
+            command
+                .args([
+                    "--exact",
+                    "tests::direct_program_keeps_arguments_private_and_accepts_console_input",
+                    "--nocapture",
+                    "--skip",
+                    ARGUMENT,
+                ])
+                .env("LUMA_TEST_CONSOLE_CHILD", VALUE)
+                .env("ITERATIONS", "1")
+                .env_remove("PATH");
+            let metadata = direct_program_metadata();
+            let builder = direct_program(command, metadata.clone(), Arc::default(), cx)
+                .await
+                .expect("console");
+            let terminal = cx.new(|cx| builder.subscribe(cx));
+            let completion = terminal.update(cx, |terminal, cx| {
+                assert_eq!(terminal.task().expect("task").spawned_task, metadata);
+                assert!(terminal.task_pid().is_some_and(|pid| pid > 0));
+                assert_eq!(terminal.template.shell, Shell::System);
+                assert!(terminal.template.env.is_empty());
+                if stop {
+                    assert!(terminal.request_task_stop());
+                    assert!(!terminal.request_task_stop(), "duplicate request");
+                    return terminal.wait_for_completed_task(cx);
+                }
+                terminal.write_init_command(b"not-stdin\r");
+                terminal.input("你坏".as_bytes());
+                assert!(
+                    terminal.try_keystroke(&Keystroke::parse("backspace").expect("key"), false)
+                );
+                terminal.input("好".as_bytes());
+                assert!(terminal.try_keystroke(&Keystroke::parse("enter").expect("key"), false));
+                terminal.paste("sec\x04ond\r\n");
+                terminal.input(b"\x04");
+                terminal.wait_for_completed_task(cx)
+            });
+            assert_eq!(completion.await.expect("exit").success(), !stop);
+            terminal.read_with(cx, |terminal, _| {
+                let task = terminal.task().expect("original task");
+                assert_eq!(task.stop_reason, stop.then_some(TaskStopReason::User));
+                assert!(terminal.task_pid().is_some());
+                assert_eq!(
+                    terminal.task_exit_status().map(|status| status.success()),
+                    Some(!stop)
+                );
+            });
+            if stop {
+                continue;
+            }
+            let output = terminal.update(cx, |terminal, _| terminal.get_content());
+            assert!(output.contains("stdin-ok") && output.contains("stderr-ok"));
+            assert!(output.contains("你好") && !output.contains("坏"));
+            assert!(!output.contains(ARGUMENT) && !output.contains(VALUE));
+        }
+    }
+
+    #[gpui::test]
+    async fn direct_program_rejects_stale_or_replayable_tasks_without_leaking_input(
+        cx: &mut TestAppContext,
+    ) {
+        let missing = || {
+            let mut command = std::process::Command::new(
+                std::env::temp_dir().join("luma-nonexistent-direct-program"),
+            );
+            command
+                .arg("private-argument")
+                .env("LUMA_TEST", "private-value");
+            command
+        };
+        let metadata = direct_program_metadata();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let pending = direct_program(missing(), metadata.clone(), revoked.clone(), cx);
+        revoked.store(true, Ordering::Release);
+        let error = pending.await.err().expect("revoked");
+        assert_eq!(error.to_string(), "Task launch cancelled");
+        let replayable = SpawnInTerminal {
+            show_rerun: true,
+            ..metadata.clone()
+        };
+        let error = direct_program(missing(), replayable, Arc::default(), cx)
+            .await
+            .err()
+            .expect("replayable");
+        assert!(error.to_string().contains("metadata"));
+        let error = direct_program(missing(), metadata, Arc::default(), cx)
+            .await
+            .err()
+            .expect("missing executable");
+        assert!(!format!("{error:?}").contains("private-"));
+    }
+
+    #[gpui::test]
+    async fn task_launch_cancelled_while_waiting_for_background_executor(cx: &mut TestAppContext) {
+        for headless in [true, false] {
+            let revoked = Arc::new(AtomicBool::new(false));
+            let task = cx.update(|cx| {
+                cx.set_global(HeadlessTerminal(headless));
+                TerminalBuilder::new(
+                    None,
+                    TerminalMode::guarded_task(SpawnInTerminal::default(), revoked.clone()),
+                    Shell::Program("luma-nonexistent-cancelled-command".into()),
+                    HashMap::default(),
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    vec![],
+                    Duration::ZERO,
+                    false,
+                    0,
+                    cx,
+                    vec![],
+                    PathStyle::local(),
+                )
+            });
+            revoked.store(true, Ordering::Release);
+            let error = task.await.err().expect("revoked task started");
+            assert_eq!(error.to_string(), "Task launch cancelled");
+        }
     }
 
     /// Regression test for the agent terminal failing with `Not a tty (os error
@@ -4860,6 +5429,276 @@ mod tests {
         );
         let input_log = terminal.update(cx, |terminal, _| terminal.take_input_log());
         assert_eq!(input_log, vec![b"user input".to_vec()]);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    async fn display_task_fixture_never_launches_a_shell(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        let exit = ExitStatus::default();
+        let completion = terminal.update(cx, |terminal, cx| {
+            assert!(terminal.task().is_none());
+            assert!(terminal.completion_tx.is_none());
+            terminal.write_output(b"Inventory checked\r\n", cx);
+            assert!(terminal.task().is_none());
+            terminal
+                .complete_display_task_for_test("Inventory", exit, cx)
+                .expect("attach the fixture result");
+            let state = terminal.task().expect("completed task");
+            assert_eq!(state.status, TaskStatus::Completed { success: true });
+            assert_eq!(state.spawned_task.label, "Inventory");
+            assert!(state.spawned_task.command.is_none());
+            assert!(!state.spawned_task.show_rerun);
+            assert!(
+                terminal
+                    .complete_display_task_for_test("Other", exit, cx)
+                    .is_err()
+            );
+            assert!(!terminal.is_pty());
+            assert!(terminal.subprocess.is_none() && terminal.pid().is_none());
+            assert!(!terminal.keyboard_input_sent());
+            terminal.wait_for_completed_task(cx)
+        });
+        assert_eq!(completion.await, Some(exit));
+    }
+
+    #[gpui::test]
+    async fn task_run_output_preserves_blank_lines_without_moving_the_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        let terminal = init_terminal_test(cx, b"");
+        terminal.update(cx, |terminal, cx| {
+            assert!(terminal.task_output_rows(0..4).is_empty(), "ordinary shell");
+            let TerminalModeKind::Task { state, .. } =
+                TerminalMode::task(SpawnInTerminal::default()).0
+            else {
+                unreachable!("task mode");
+            };
+            terminal.task = Some(state);
+            terminal.write_output("alpha\r\n\r\n  表格\r\nomega".as_bytes(), cx);
+            let original = terminal.get_content();
+            assert_eq!(terminal.task_output_rows(1..3), ["", "  表格"]);
+            assert_eq!(terminal.task_output_rows(3..usize::MAX), ["omega"]);
+            assert!(terminal.task_output_rows(40..41).is_empty());
+            assert_eq!(terminal.get_content(), original);
+            let prefix = "x".repeat(terminal.last_content().columns.saturating_sub(1));
+            terminal.write_output(format!("\r\n{prefix}界").as_bytes(), cx);
+            assert_eq!(terminal.task_output_rows(4..6), [prefix, "界".to_owned()]);
+            assert_eq!(terminal.task_pid(), None);
+            assert_eq!(terminal.task_exit_status(), None);
+            assert!(!terminal.request_task_stop(), "no owned process");
+        });
+    }
+
+    #[gpui::test]
+    async fn task_run_late_child_exit_retires_the_pid_without_republishing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let executable = std::env::current_exe().expect("isolated test binary");
+        for task in [false, true] {
+            let (sender, receiver) = async_channel::unbounded();
+            let mode = if task {
+                TerminalMode::task(SpawnInTerminal {
+                    hide: HideStrategy::Never,
+                    ..Default::default()
+                })
+            } else {
+                TerminalMode::interactive_with_completion(sender)
+            };
+            let mut builder = test_pty_builder(
+                cx,
+                mode,
+                executable.to_string_lossy().into_owned(),
+                vec![
+                    "--exact".into(),
+                    "tests::test_convert_lf_to_crlf_preserves_split_crlf".into(),
+                ],
+            )
+            .await;
+            // Hold the real ChildExit until the terminal shutdown notification has
+            // been delivered. No operating-system signal is used for this test.
+            let status = loop {
+                match builder.events_rx.next().await {
+                    Some(PtyEvent::Event(TerminalBackendEvent::ChildExit(status), _)) => {
+                        break Some(status);
+                    }
+                    Some(PtyEvent::Event(TerminalBackendEvent::Exit, _)) | None => break None,
+                    _ => continue,
+                }
+            };
+            let terminal = cx.new(|_| builder.terminal);
+            let mut events = cx.events(&terminal);
+            let observed = terminal.update(cx, |terminal, cx| {
+                let receipt = terminal
+                    .task()
+                    .map(|task| task.completion_rx.clone())
+                    .unwrap_or(receiver);
+                terminal.register_task_finished(None, cx);
+                let first = receipt.try_recv();
+                terminal.register_task_finished(status, cx);
+                let cleanup = terminal.take_pty_cleanup_target();
+                assert!(status.is_some_and(|exit| exit.success()));
+                assert_eq!(first, Ok(None));
+                assert!(
+                    cleanup.is_none(),
+                    "a late child exit must retire the original PID"
+                );
+                assert_eq!(terminal.child_exited, status);
+                assert_eq!(terminal.task_exit_status(), None);
+                if task {
+                    assert_eq!(
+                        terminal.task().map(|state| state.status),
+                        Some(TaskStatus::Unknown)
+                    );
+                    assert!(receipt.try_recv().is_err(), "duplicate task completion");
+                }
+                terminal.wait_for_completed_task(cx)
+            });
+            assert_eq!(observed.await, None);
+            if task {
+                assert_eq!(events.try_recv(), Ok(Event::Wakeup));
+                assert!(events.try_recv().is_err());
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn task_run_finished_pty_has_only_a_historical_pid(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let executable = std::env::current_exe().expect("isolated test binary");
+        let terminal = build_test_terminal_with_arguments(
+            cx,
+            executable.to_string_lossy().into_owned(),
+            vec![
+                "--exact".into(),
+                "tests::test_convert_lf_to_crlf_preserves_split_crlf".into(),
+            ],
+        )
+        .await;
+        let result = terminal
+            .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+            .await;
+        terminal.update(cx, |terminal, _| {
+            // Take the cleanup target without ever sending an OS signal, including on failure.
+            let pid = terminal.task_pid();
+            let current = terminal.pid();
+            let cleanup = terminal.take_pty_cleanup_target();
+            assert!(result.is_some_and(|status| status.success()));
+            assert!(pid.is_some_and(|pid| pid > 0));
+            assert!(
+                cleanup.is_none(),
+                "an exited child must not be signalled on tab close"
+            );
+            assert_eq!(current, None);
+            assert_eq!(terminal.pid(), None);
+            assert!(terminal.pid_getter().is_none());
+            assert_eq!(terminal.task_pid(), pid);
+            assert!(!terminal.has_active_pty_resources());
+            assert!(!terminal.request_task_stop());
+        });
+    }
+
+    #[gpui::test]
+    async fn task_run_late_exit_cannot_replace_the_recorded_result(cx: &mut TestAppContext) {
+        let terminal = init_terminal_test(cx, b"");
+        let mut events = cx.events(&terminal);
+        #[cfg(unix)]
+        let failure = <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(17 << 8);
+        #[cfg(windows)]
+        let failure = <ExitStatus as std::os::windows::process::ExitStatusExt>::from_raw(17);
+        let first = terminal.update(cx, |terminal, cx| {
+            let TerminalModeKind::Task {
+                state,
+                completion_tx,
+            } = TerminalMode::task(SpawnInTerminal {
+                hide: HideStrategy::Never,
+                show_summary: false,
+                show_command: false,
+                ..Default::default()
+            })
+            .0
+            else {
+                unreachable!("task mode");
+            };
+            terminal.task = Some(state);
+            terminal.completion_tx = Some(completion_tx);
+            let result = terminal.wait_for_completed_task(cx);
+            terminal.register_task_finished(Some(failure), cx);
+            result
+        });
+        assert_eq!(first.await, Some(failure));
+        let observed = terminal.update(cx, |terminal, cx| {
+            terminal.register_task_finished(Some(ExitStatus::default()), cx);
+            assert_eq!(terminal.child_exited, Some(failure));
+            terminal.wait_for_completed_task(cx)
+        });
+        assert_eq!(observed.await, Some(failure));
+        assert_eq!(events.try_recv(), Ok(Event::Wakeup));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    async fn silent_task_exit_wakes_the_view_once(cx: &mut TestAppContext) {
+        let terminal = init_terminal_test(cx, b"");
+        let mut events = cx.events(&terminal);
+
+        for (exit, hide, expected, event) in [
+            (
+                Some(ExitStatus::default()),
+                HideStrategy::Never,
+                TaskStatus::Completed { success: true },
+                Event::Wakeup,
+            ),
+            (
+                None,
+                HideStrategy::OnSuccess,
+                TaskStatus::Unknown,
+                Event::Wakeup,
+            ),
+            (
+                Some(ExitStatus::default()),
+                HideStrategy::OnSuccess,
+                TaskStatus::Completed { success: true },
+                Event::CloseTerminal,
+            ),
+            (
+                None,
+                HideStrategy::Always,
+                TaskStatus::Unknown,
+                Event::CloseTerminal,
+            ),
+        ] {
+            let mode = TerminalMode::task(SpawnInTerminal {
+                hide,
+                show_summary: false,
+                show_command: false,
+                ..Default::default()
+            });
+            let TerminalModeKind::Task {
+                state,
+                completion_tx,
+            } = mode.0
+            else {
+                unreachable!("task mode");
+            };
+            let completion = terminal.update(cx, |terminal, cx| {
+                terminal.task = Some(state);
+                terminal.completion_tx = Some(completion_tx);
+                terminal.wait_for_completed_task(cx)
+            });
+            terminal.update(cx, |terminal, cx| {
+                terminal.register_task_finished(exit, cx);
+                terminal.register_task_finished(None, cx);
+            });
+            assert_eq!(events.try_recv(), Ok(event));
+            assert!(events.try_recv().is_err());
+            assert_eq!(completion.await, exit);
+            assert_eq!(
+                terminal.read_with(cx, |terminal, _| terminal.task().map(|task| task.status)),
+                Some(expected)
+            );
+        }
     }
 
     #[gpui::test]

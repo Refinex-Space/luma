@@ -1,15 +1,21 @@
 ---
-title: Diagnostics - Errors and Warnings in Zed
-description: View and navigate errors, warnings, and code diagnostics from language servers in Zed.
+title: Diagnostics - Errors and Warnings in Luma
+description: View and navigate errors, warnings, and code diagnostics from language servers in Luma.
 ---
 
 # Diagnostics
 
-Zed gets its diagnostics from the language servers and supports both push and pull variants of the LSP which makes it compatible with all existing language servers.
+Luma displays diagnostics published by language servers and can also request updates from servers that support pull diagnostics.
+
+## Problems
+
+Choose **View → Tool Windows → Problems** or press {#kb diagnostics::ToggleProblems}. Switch between **Current File** and **Project** to change the scope. Select a report with the arrow keys and press `Enter` to jump to the reported range. Use {#kb pane::GoBack} to return.
+
+The list reflects reports received so far. A language server may report only open files. To inspect several excerpts in an editor tab, choose **Project Diagnostics**. Use {#kb editor::GoToDiagnostic} and {#kb editor::GoToPreviousDiagnostic} to move between problems in the editor.
 
 # Regular diagnostics
 
-By default, Zed displays all diagnostics as underlined text in the editor and the scrollbar.
+By default, Luma displays all diagnostics as underlined text in the editor and the scrollbar.
 
 Editor diagnostics could be filtered with the
 
@@ -34,7 +40,7 @@ Or, `editor::GoToDiagnostic` and `editor::GoToPreviousDiagnostic` could be used 
 
 # Inline diagnostics (Error lens)
 
-Zed supports showing diagnostics as a lens to the right of the code.
+Luma supports showing diagnostics as a lens to the right of the code.
 This is disabled by default, but can either be temporarily turned on (or off) using the editor menu, or permanently, using the
 
 ```json [settings]

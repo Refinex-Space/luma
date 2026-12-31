@@ -693,10 +693,7 @@ impl SyntaxSnapshot {
                 }
             };
 
-            let mut done = cursor.item().is_none();
-            while !done && position.cmp(&cursor.end(), text).is_gt() {
-                done = true;
-
+            while cursor.item().is_some() && position.cmp(&cursor.end(), text).is_gt() {
                 let bounded_position = SyntaxLayerPositionBeforeChange {
                     position: position.clone(),
                     change: changed_regions.start_position(text.remote_id()),
@@ -706,7 +703,7 @@ impl SyntaxSnapshot {
                     if !slice.is_empty() {
                         layers.append(slice, text);
                         if changed_regions.prune(cursor.end(), text) {
-                            done = false;
+                            continue;
                         }
                     }
                 }
@@ -737,7 +734,9 @@ impl SyntaxSnapshot {
 
                     cursor.next();
                     if changed_regions.prune(cursor.end(), text) {
-                        done = false;
+                        // The next change can be thousands of injections away. Recompute
+                        // the bound so the gap is shared as a subtree, not cloned per layer.
+                        break;
                     }
                 }
             }

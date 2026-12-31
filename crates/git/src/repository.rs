@@ -43,6 +43,7 @@ use uuid::Uuid;
 pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
 mod merge_inputs;
 pub mod rebase;
+mod timeline;
 pub use merge_inputs::MergeInputs;
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
@@ -1043,14 +1044,70 @@ pub struct TimelineCommit {
     pub subject: SharedString,
 }
 
+#[derive(Clone, Copy)]
+pub enum TimelineSource {
+    History {
+        offset: usize,
+        limit: Option<usize>,
+    },
+    /// The caller verified membership in this repository's visible graph.
+    Commit(Oid),
+}
+
+/// A raw HEAD-to-index pair. Modes participate in equality even if the object
+/// ID did not change, and the index may contain a link or gitlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedFile {
+    pub path: RepoPath,
+    pub renamed_from: Option<RepoPath>,
+    before: Option<(Oid, u32)>,
+    after: Option<(Oid, u32)>,
+}
+
+impl StagedFile {
+    pub fn versions(&self) -> (Option<Oid>, Option<Oid>) {
+        (
+            self.before.map(|(oid, _)| oid),
+            self.after.map(|(oid, _)| oid),
+        )
+    }
+
+    pub fn has_text_candidate(&self) -> bool {
+        self.after.is_some()
+            && self.before.map(|(oid, _)| oid) != self.after.map(|(oid, _)| oid)
+            && self
+                .before
+                .iter()
+                .chain(self.after.iter())
+                .all(|(_, mode)| matches!(*mode, 0o100644 | 0o100755))
+    }
+}
+
 pub trait GitRepository: Send + Sync {
+    fn staged_status(&self) -> Task<Result<GitStatus>> {
+        self.status(&[RepoPath::from_rel_path(RelPath::empty())])
+    }
+
+    fn staged_files(&self) -> BoxFuture<'_, Result<Vec<StagedFile>>> {
+        async { bail!("Reading the index requires a local repository") }.boxed()
+    }
+
+    fn staged_text(&self, _file: StagedFile) -> BoxFuture<'_, Result<(Arc<str>, Arc<str>)>> {
+        async { bail!("Reading staged versions requires a local repository") }.boxed()
+    }
+
     fn check_staged_changes(&self) -> BoxFuture<'_, Result<()>> {
         async { bail!("Checking staged changes requires a local repository") }.boxed()
     }
 
-    fn timeline(&self, _limit: usize) -> BoxFuture<'_, Result<Vec<TimelineCommit>>> {
-        async { bail!("Timeline requires a local Git repository") }.boxed()
-    }
+    /// Local starting objects for the same traversal as LogSource::All.
+    /// None means a ref list alone cannot establish reachability.
+    fn timeline_references(&self) -> BoxFuture<'_, Result<Option<Vec<Oid>>>>;
+
+    fn timeline_commits(
+        &self,
+        source: TimelineSource,
+    ) -> futures::stream::BoxStream<'static, Result<TimelineCommit>>;
 
     fn merge_inputs(&self, _path: RepoPath) -> BoxFuture<'_, Result<MergeInputs>> {
         async { bail!("Merge inputs require a local repository") }.boxed()
@@ -1636,6 +1693,38 @@ impl RealGitRepository {
         ))
     }
 
+    fn read_status(
+        &self,
+        git: Result<GitBinary>,
+        path_prefixes: &[RepoPath],
+    ) -> Task<Result<GitStatus>> {
+        let args = git_status_args(path_prefixes);
+        log::debug!("Checking for git status in {path_prefixes:?}");
+        self.executor.spawn(async move {
+            let git = git?;
+            let output = git.build_command(&args).output().await?;
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                stdout.parse()
+            } else {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                anyhow::bail!("git status failed: {stderr}");
+            }
+        })
+    }
+
+    fn staged_check_binary(&self) -> Result<GitBinary> {
+        // Check the objects named by HEAD and the index, even when local
+        // replacement refs change what a normal Git viewer would display.
+        let mut git = self.git_binary_in_worktree()?;
+        git.envs.extend([
+            ("GIT_NO_REPLACE_OBJECTS".to_owned(), "1".to_owned()),
+            ("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned()),
+            ("GIT_ALLOW_PROTOCOL".to_owned(), String::new()),
+        ]);
+        Ok(git)
+    }
+
     fn git_binary(&self) -> GitBinary {
         GitBinary::new(
             self.any_git_binary_path.clone(),
@@ -1740,8 +1829,107 @@ fn parse_remote_urls(stdout: &str) -> HashMap<String, String> {
 }
 
 impl GitRepository for RealGitRepository {
+    fn staged_status(&self) -> Task<Result<GitStatus>> {
+        self.read_status(
+            self.staged_check_binary(),
+            &[RepoPath::from_rel_path(RelPath::empty())],
+        )
+    }
+
+    fn staged_files(&self) -> BoxFuture<'_, Result<Vec<StagedFile>>> {
+        let git = self.staged_check_binary();
+        let trust = self.is_trusted.clone();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                anyhow::ensure!(
+                    git.is_trusted && trust.load(std::sync::atomic::Ordering::Acquire),
+                    "Untrusted repository"
+                );
+                let output = git
+                    .build_command(&[
+                        "diff",
+                        "--cached",
+                        "--raw",
+                        "--no-abbrev",
+                        "--find-renames=50%",
+                        "-z",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--ignore-submodules=none",
+                        "--",
+                    ])
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success() && trust.load(std::sync::atomic::Ordering::Acquire),
+                    "Cannot read the index"
+                );
+                let object = |value: CommitDiffObject<'_>| {
+                    anyhow::Ok((
+                        value.oid.parse::<Oid>()?,
+                        u32::from_str_radix(value.mode, 8)?,
+                    ))
+                };
+                parse_git_diff_raw(std::str::from_utf8(&output.stdout)?)
+                    .map(|entry| {
+                        let entry = entry?;
+                        let renamed_from = if entry.status == StatusCode::Renamed {
+                            let path = entry.original_path.context("Missing original path")?;
+                            Some(RepoPath::from_rel_path(RelPath::from_unix_str(path)?))
+                        } else {
+                            None
+                        };
+                        Ok(StagedFile {
+                            path: RepoPath::from_rel_path(RelPath::from_unix_str(entry.path)?),
+                            renamed_from,
+                            // A copy is new code at its destination. Only a move
+                            // can transfer unchanged lines from the previous path.
+                            before: entry
+                                .old_object
+                                .filter(|_| entry.status != StatusCode::Copied)
+                                .map(object)
+                                .transpose()?,
+                            after: entry.new_object.map(object).transpose()?,
+                        })
+                    })
+                    .collect()
+            })
+            .boxed()
+    }
+
+    fn staged_text(&self, file: StagedFile) -> BoxFuture<'_, Result<(Arc<str>, Arc<str>)>> {
+        let git = self.staged_check_binary();
+        let trust = self.is_trusted.clone();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                anyhow::ensure!(
+                    git.is_trusted && trust.load(std::sync::atomic::Ordering::Acquire),
+                    "Untrusted repository"
+                );
+                anyhow::ensure!(file.has_text_candidate(), "Unsupported index entry");
+                // Object IDs pin both inputs even if another client stages the same path again.
+                let before = match file.before {
+                    Some((oid, _)) => merge_inputs::read_blob(&git, oid).await?,
+                    None => Arc::from(""),
+                };
+                let (oid, _) = file.after.context("Deleted index entry")?;
+                let after = merge_inputs::read_blob(&git, oid).await?;
+                anyhow::ensure!(
+                    trust.load(std::sync::atomic::Ordering::Acquire),
+                    "Untrusted repository"
+                );
+                Ok((before, after))
+            })
+            .boxed()
+    }
+
     fn check_staged_changes(&self) -> BoxFuture<'_, Result<()>> {
-        let git = self.git_binary_in_worktree();
+        let git = self.staged_check_binary();
         let trust = self.is_trusted.clone();
         self.executor
             .spawn(async move {
@@ -1772,45 +1960,15 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
-    fn timeline(&self, limit: usize) -> BoxFuture<'_, Result<Vec<TimelineCommit>>> {
-        let git = self.git_binary();
-        self.executor
-            .spawn(async move {
-                let source = LogSource::All.get_args();
-                let maximum = format!("--max-count={limit}");
-                let mut args = vec![
-                    "log",
-                    "--no-show-signature",
-                    "--no-notes",
-                    "--no-decorate",
-                    "--format=%H%x00%ct%x00%an%x00%s",
-                    "-z",
-                    &maximum,
-                ];
-                args.extend(source.iter().map(|arg| arg.as_ref()));
-                let output = git
-                    .build_command(&args)
-                    .stdin(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output()
-                    .await?;
-                anyhow::ensure!(output.status.success(), "Cannot load repository timeline");
-                let mut entries = Vec::new();
-                let mut fields = output.stdout.split(|byte| *byte == 0);
-                while let Some(sha) = fields.next().filter(|field| !field.is_empty()) {
-                    let timestamp = fields.next().context("Missing commit time")?;
-                    let author = fields.next().context("Missing author")?;
-                    let subject = fields.next().context("Missing subject")?;
-                    entries.push(TimelineCommit {
-                        sha: std::str::from_utf8(sha)?.parse()?,
-                        timestamp: std::str::from_utf8(timestamp)?.parse()?,
-                        author: String::from_utf8_lossy(author).into_owned().into(),
-                        subject: String::from_utf8_lossy(subject).into_owned().into(),
-                    });
-                }
-                Ok(entries)
-            })
-            .boxed()
+    fn timeline_references(&self) -> BoxFuture<'_, Result<Option<Vec<Oid>>>> {
+        self.git_binary().timeline_references().boxed()
+    }
+
+    fn timeline_commits(
+        &self,
+        source: TimelineSource,
+    ) -> futures::stream::BoxStream<'static, Result<TimelineCommit>> {
+        self.git_binary().timeline_commits(source)
     }
 
     fn merge_inputs(&self, path: RepoPath) -> BoxFuture<'_, Result<MergeInputs>> {
@@ -2482,20 +2640,7 @@ impl GitRepository for RealGitRepository {
     }
 
     fn status(&self, path_prefixes: &[RepoPath]) -> Task<Result<GitStatus>> {
-        let git = self.git_binary_in_worktree();
-        let args = git_status_args(path_prefixes);
-        log::debug!("Checking for git status in {path_prefixes:?}");
-        self.executor.spawn(async move {
-            let git = git?;
-            let output = git.build_command(&args).output().await?;
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                stdout.parse()
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                anyhow::bail!("git status failed: {stderr}");
-            }
-        })
+        self.read_status(self.git_binary_in_worktree(), path_prefixes)
     }
 
     fn check_access(&self) -> BoxFuture<'_, Result<GitAccess>> {
@@ -7155,11 +7300,71 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn timeline_references_change_when_an_external_tag_disappears(cx: &mut TestAppContext) {
+        use futures::TryStreamExt as _;
+        let (directory, repo, main, feature) = branch_operation_repository(cx);
+        let path = directory.path();
+        git_command(path, ["tag", "only-tag", "feature"]);
+        git_command(path, ["branch", "-D", "feature"]);
+        let before = repo
+            .timeline_references()
+            .await
+            .expect("refs")
+            .expect("full");
+        assert!(before.contains(&main) && before.contains(&feature));
+        git_command(path, ["tag", "-d", "only-tag"]);
+        let after = repo
+            .timeline_references()
+            .await
+            .expect("refs")
+            .expect("full");
+        assert!(after.contains(&main) && !after.contains(&feature));
+        let dangling = repo
+            .timeline_commits(TimelineSource::Commit(feature))
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("loose object");
+        assert_eq!(dangling.len(), 1);
+        let visible = repo
+            .timeline_commits(TimelineSource::History {
+                offset: 0,
+                limit: None,
+            })
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("all refs");
+        assert!(visible.iter().all(|commit| commit.sha != feature));
+        git_command(path, ["replace", "main", &feature.to_string()]);
+        assert!(
+            repo.timeline_references()
+                .await
+                .expect("replacement")
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
     async fn test_timeline_includes_other_branches_and_obeys_limit(cx: &mut TestAppContext) {
         let (_directory, repo, main, feature) = branch_operation_repository(cx);
-        assert!(repo.timeline(0).await.expect("empty page").is_empty());
-        assert_eq!(repo.timeline(2).await.expect("partial page").len(), 2);
-        let entries = repo.timeline(100).await.expect("local history");
+        use futures::TryStreamExt as _;
+        let read = |offset, limit| {
+            repo.timeline_commits(TimelineSource::History { offset, limit })
+                .try_collect::<Vec<_>>()
+        };
+        assert!(read(0, Some(0)).await.expect("empty page").is_empty());
+        let mut pages = read(0, Some(2)).await.expect("partial page");
+        assert_eq!(pages.len(), 2);
+        pages.extend(read(2, None).await.expect("rest of history"));
+        let entries = read(0, Some(100)).await.expect("local history");
+        let known = repo
+            .timeline_commits(TimelineSource::Commit(feature))
+            .try_collect::<Vec<_>>()
+            .await
+            .expect("Known graph member");
+        assert!(
+            matches!(known.as_slice(), [commit] if commit.sha == feature && commit.subject == "feature")
+        );
+        assert_eq!(pages, entries);
         assert_eq!(entries.len(), 3);
         assert!(
             entries
@@ -7175,6 +7380,133 @@ mod tests {
             entries
                 .iter()
                 .all(|entry| entry.timestamp > 0 && !entry.author.is_empty())
+        );
+    }
+
+    #[gpui::test]
+    async fn staged_review_binds_head_index_and_modes_not_working_bytes(cx: &mut TestAppContext) {
+        let (directory, repo, _, _) = branch_operation_repository(cx);
+        let root = directory.path();
+        let path = root.join("common");
+        fs::write(&path, "staged\n").expect("stage candidate");
+        git_command(root, ["add", "--", "common"]);
+        let initial = repo.staged_files().await.expect("raw index");
+        let file = initial.first().expect("modified file").clone();
+        fs::write(&path, "working\n").expect("partial edit");
+        assert_eq!(initial, repo.staged_files().await.expect("same index"));
+        let (old, new) = repo
+            .staged_text(file.clone())
+            .await
+            .expect("source versions");
+        assert_eq!(&*old, "base");
+        assert_eq!(&*new, "staged\n");
+        git_command(root, ["update-index", "--chmod=+x", "common"]);
+        let executable = repo.staged_files().await.expect("mode");
+        assert_ne!(initial, executable);
+        git_command(root, ["add", "--", "common"]);
+        assert_ne!(initial, repo.staged_files().await.expect("restaged"));
+        assert_eq!(
+            &*repo.staged_text(file.clone()).await.expect("pinned").1,
+            "staged\n"
+        );
+        repo.set_trusted(false);
+        assert!(repo.staged_files().await.is_err());
+        assert!(repo.staged_text(file).await.is_err());
+    }
+
+    #[gpui::test]
+    async fn staged_review_status_and_index_use_the_same_head(cx: &mut TestAppContext) {
+        let (directory, repo, _, _) = branch_operation_repository(cx);
+        let root = directory.path();
+        fs::write(root.join("common"), "feature").expect("feature content");
+        git_command(root, ["add", "--", "common"]);
+        git_command(root, ["replace", "HEAD", "feature"]);
+        let file = repo
+            .staged_files()
+            .await
+            .expect("index")
+            .pop()
+            .expect("file");
+        let status = repo.staged_status().await.expect("staged status");
+        assert!(
+            status
+                .entries
+                .iter()
+                .any(|(path, status)| path == &file.path && status.staging().is_fully_staged()),
+            "A replaced HEAD hid a staged change from the check"
+        );
+    }
+
+    #[gpui::test]
+    async fn staged_review_reads_actual_blobs_even_with_local_replacement_refs(
+        cx: &mut TestAppContext,
+    ) {
+        let (directory, repo, _, _) = branch_operation_repository(cx);
+        let root = directory.path();
+        fs::write(root.join("common"), "staged").expect("new version");
+        git_command(root, ["add", "--", "common"]);
+        let file = repo
+            .staged_files()
+            .await
+            .expect("index")
+            .pop()
+            .expect("file");
+        let (Some(base), Some(staged)) = file.versions() else {
+            panic!("Missing staged versions");
+        };
+        git_command(root, ["replace", &base.to_string(), &staged.to_string()]);
+        let (before, after) = repo.staged_text(file).await.expect("pinned objects");
+        assert_eq!(before.as_ref(), "base");
+        assert_eq!(after.as_ref(), "staged");
+    }
+
+    #[gpui::test]
+    async fn staged_review_compares_the_renamed_blob_and_preserves_partial_changes(
+        cx: &mut TestAppContext,
+    ) {
+        let (directory, repo, _, _) = branch_operation_repository(cx);
+        let root = directory.path();
+        let contents = (0..40)
+            .map(|index| format!("value {index}\n"))
+            .collect::<String>();
+        fs::write(root.join("common"), &contents).expect("original");
+        git_command(root, ["commit", "-am", "previous version"]);
+        let destination = "renamed 快照.txt";
+        git_command(root, ["mv", "common", destination]);
+        let renamed = repo.staged_files().await.expect("renamed index");
+        assert_eq!(renamed.len(), 1, "A rename is a single change");
+        assert!(!renamed[0].has_text_candidate());
+        let staged = format!("{contents}indexed\n");
+        fs::write(root.join(destination), &staged).expect("new version");
+        git_command(root, ["add", "--", destination]);
+        fs::write(root.join(destination), format!("{staged}not staged\n")).expect("partial change");
+        let entries = repo.staged_files().await.expect("changed index");
+        assert_eq!(entries.len(), 1);
+        let file = entries.first().expect("one rename");
+        assert_eq!(file.path.as_unix_str(), destination);
+        assert_eq!(
+            file.renamed_from.as_ref().map(|path| path.as_unix_str()),
+            Some("common")
+        );
+        let (base, indexed) = file.versions();
+        assert_eq!(
+            base.expect("original object").to_string(),
+            git_command_output(root, ["rev-parse", "HEAD:common"])
+        );
+        assert_eq!(
+            indexed.expect("index object").to_string(),
+            git_command_output(root, ["rev-parse", ":renamed 快照.txt"])
+        );
+        let (before, after) = repo.staged_text(file.clone()).await.expect("pinned blobs");
+        assert_eq!(&*before, contents);
+        assert_eq!(&*after, staged);
+        assert_eq!(
+            git_command_output(root, ["show", ":renamed 快照.txt"]),
+            staged.trim_end()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(destination)).expect("working file"),
+            format!("{staged}not staged\n")
         );
     }
 

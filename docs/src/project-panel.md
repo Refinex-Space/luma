@@ -1,16 +1,12 @@
 ---
-title: Project Panel - Zed
-description: Navigate workspace files and directories with Zed's project panel. Create, rename, trash and delete files and directories.
+title: Project Tool Window - Luma
+description: Browse files, modules, and packages in Luma. Preview and open files, rename items, and undo file operations.
 ---
 
 # Project Panel
 
-The project panel shows a tree view of your workspace's files and directories.
-Toggle it with {#action project_panel::ToggleFocus} ({#kb
-project_panel::ToggleFocus}), or click the **Project Panel** button in the
-status bar.
-
-![Project Panel](https://images.zed.dev/docs/project-panel/panel.png)
+Choose **View → Tool Windows → Project** or press {#kb project_panel::ToggleFocus}.
+In a local project, use the view selector to switch between **Project**, **Modules**, and **Packages**. With the tree focused, press {#kb project_panel::PreviousView} or {#kb project_panel::NextView} to cycle through these views. Luma keeps the current file selected when it appears in the new view.
 
 ## Navigating
 
@@ -18,11 +14,12 @@ Use the arrow keys to move through entries. {#kb
 project_panel::ExpandSelectedEntry} expands a directory and {#kb
 project_panel::CollapseSelectedEntry} collapses it. {#kb
 project_panel::CollapseAllEntries} collapses every directory at once. {#kb
-project_panel::ExpandAllEntries} expands every directory at once. Press {#kb
-project_panel::Open} or click to preview a selected file, without giving it a
-permanent tab. Editing the file or double-clicking it promotes it to a permanent tab.
-Middle-clicking a file skips the preview and opens it in a permanent, focused tab
-right away.
+project_panel::ExpandAllEntries} expands every directory at once.
+
+Press {#kb project_panel::Open} to preview a file and keep navigating the tree.
+Press {#kb project_panel::OpenPermanent} to keep the file open and move focus to the editor. If you're already previewing that file, Luma keeps the same tab.
+Editing a preview or double-clicking the file also makes the tab permanent.
+Middle-click a file to open a permanent tab directly.
 
 Set [`preview_tabs.enable_preview_from_project_panel`](./reference/all-settings.md#enable-preview-from-project-panel)
 to `false` to open permanent tabs with a single click or {#action project_panel::Open}
@@ -92,10 +89,7 @@ keybindings below.
 
 ### Creating Files and Directories
 
-- {#action project_panel::NewFile} ({#kb project_panel::NewFile}) creates a new
-  file inside the selected directory.
-- {#action project_panel::NewDirectory} ({#kb project_panel::NewDirectory})
-  creates a new directory.
+Select a folder and press {#kb project_panel::NewElement} to open the **New** menu. You can also run {#action project_panel::NewFile} or {#action project_panel::NewDirectory} with the project tree focused.
 
 An inline editor appears so you can type the name. Press `enter` to
 confirm or `escape` to cancel.
@@ -116,14 +110,13 @@ cancel.
 - {#action project_panel::Paste} ({#kb project_panel::Paste}) places them in the
   selected directory.
 
-When pasting would create a name conflict, Zed appends a "copy" suffix (e.g.,
+When pasting would create a name conflict, Luma appends a "copy" suffix (e.g.,
 `file copy.txt`, `file copy 2.txt`). If a single file is pasted with a generated
 suffix, the rename editor opens automatically so you can adjust the name.
 
 ### Duplicate
 
-{#action project_panel::Duplicate} ({#kb project_panel::Duplicate}) duplicates
-the selected entries without changing the clipboard.
+Run {#action project_panel::Duplicate} to duplicate the selected entries without changing the clipboard.
 
 ### Trash and Delete
 
@@ -231,7 +224,7 @@ The following operations are tracked:
 - {#action project_panel::Duplicate}
 
 Besides these actions, moving items within the panel using drag and drop, as
-well as dragging files into the panel from outside Zed, are also tracked.
+well as dragging files into the panel from outside Luma, are also tracked.
 
 Undoing a move or rename (for example {#action project_panel::Rename}, a
 {#action project_panel::Cut} followed by paste, or a drag within the panel)
@@ -240,7 +233,7 @@ returns the item to its original name or location.
 Undoing an operation that creates a file or directory (for example
 {#action project_panel::NewFile}, {#action project_panel::NewDirectory},
 {#action project_panel::Duplicate}, a {#action project_panel::Copy} followed by
-paste, or a drag from outside Zed) moves the new item to your system trash
+paste, or a drag from outside Luma) moves the new item to your system trash
 rather than deleting it. This keeps it recoverable and lets redo restore it, but
 it also means you may notice these items appear in your trash.
 
@@ -264,12 +257,12 @@ single step, and a failure in one of the operations does not block the rest.
 - Undoing a {#action project_panel::Trash} restores the item from your system's
   trash. If you empty the trash, the item can no longer be restored.
 - Undo and redo act on the current state of the filesystem. If something changed
-  outside Zed, for example, a conflicting file now exists at the destination, or
+  outside Luma, for example, a conflicting file now exists at the destination, or
   the item was moved or deleted by another program, the operation may no longer
-  be undoable, and Zed will show a notification accordingly.
+  be undoable, and Luma will show a notification accordingly.
 - On remote hosts without system trash support, {#action project_panel::Trash}
   will fail when used, along with anything that relies on it, such as undoing a
   trash or undoing an operation that creates a file or directory. At the time of
-  writing, Zed does not reliably detect trash support ahead of time, so the
+  writing, Luma does not reliably detect trash support ahead of time, so the
   action is always available but may report an error.
-- The undo history is not persisted across sessions, so quitting Zed clears it.
+- The undo history is not persisted across sessions, so quitting Luma clears it.

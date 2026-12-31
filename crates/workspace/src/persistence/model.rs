@@ -170,11 +170,39 @@ impl RemoteConnectionKind {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SplitDocks<T> {
+    left: Option<T>,
+    right: Option<T>,
+    bottom: Option<T>,
+}
+
 impl Column for DockStructure {
     fn column(statement: &mut Statement, start_index: i32) -> Result<(Self, i32)> {
-        let (left, next_index) = DockData::column(statement, start_index)?;
-        let (right, next_index) = DockData::column(statement, next_index)?;
-        let (bottom, next_index) = DockData::column(statement, next_index)?;
+        let (mut left, next_index) = DockData::column(statement, start_index)?;
+        let (mut right, next_index) = DockData::column(statement, next_index)?;
+        let (mut bottom, next_index) = DockData::column(statement, next_index)?;
+        // Even invalid UTF-8 in the optional extension must not lose the workspace.
+        let (bytes, next_index) = Option::<Vec<u8>>::column(statement, next_index)?;
+        if let Some(bytes) = bytes
+            && let Ok(splits) = serde_json::from_slice::<SplitDocks<DockData>>(&bytes)
+        {
+            // Older builds only rewrite the original columns, leaving stale splits behind.
+            for (dock, snapshot) in [
+                (&mut left, splits.left),
+                (&mut right, splits.right),
+                (&mut bottom, splits.bottom),
+            ] {
+                if let Some(snapshot) = snapshot
+                    && dock.visible == snapshot.visible
+                    && dock.active_panel == snapshot.active_panel
+                    && dock.zoom == snapshot.zoom
+                {
+                    dock.split = snapshot.split;
+                }
+            }
+        }
         Ok((
             DockStructure {
                 left,
@@ -190,15 +218,106 @@ impl Bind for DockStructure {
     fn bind(&self, statement: &Statement, start_index: i32) -> Result<i32> {
         let next_index = statement.bind(&self.left, start_index)?;
         let next_index = statement.bind(&self.right, next_index)?;
-        statement.bind(&self.bottom, next_index)
+        let next_index = statement.bind(&self.bottom, next_index)?;
+        let splits = SplitDocks {
+            left: self.left.split_snapshot(),
+            right: self.right.split_snapshot(),
+            bottom: self.bottom.split_snapshot(),
+        };
+        let json = (splits.left.is_some() || splits.right.is_some() || splits.bottom.is_some())
+            .then(|| serde_json::to_string(&splits))
+            .transpose()?;
+        statement.bind(&json, next_index)
     }
 }
 
-#[derive(Debug, PartialEq, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Clone, Default, Serialize)]
 pub struct DockData {
     pub visible: bool,
     pub active_panel: Option<String>,
     pub zoom: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<DockSplitData>,
+}
+
+impl DockData {
+    fn split_snapshot(&self) -> Option<&Self> {
+        self.split.as_ref()?.matches(self).then_some(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for DockData {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct StoredDock {
+            visible: bool,
+            active_panel: Option<String>,
+            zoom: bool,
+            split: Option<serde_json::Value>,
+        }
+
+        let stored = StoredDock::deserialize(deserializer)?;
+        let mut dock = Self {
+            visible: stored.visible,
+            active_panel: stored.active_panel,
+            zoom: stored.zoom,
+            split: None,
+        };
+        // The default layout is also JSON. Decode the optional part independently so
+        // malformed or future split data does not discard a usable single-panel layout.
+        dock.split = stored
+            .split
+            .and_then(|value| serde_json::from_value::<DockSplitData>(value).ok())
+            .filter(|split| split.matches(&dock));
+        Ok(dock)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockSplitData {
+    pub secondary_panels: Vec<String>,
+    pub primary: Option<String>,
+    pub secondary: Option<String>,
+    pub primary_open: bool,
+    pub secondary_open: bool,
+    pub active_secondary: bool,
+    pub proportion: f32,
+}
+
+impl DockSplitData {
+    fn matches(&self, dock: &DockData) -> bool {
+        if self.secondary_panels.is_empty() || !(self.proportion > 0.0 && self.proportion < 1.0) {
+            return false;
+        }
+        let mut members = HashSet::default();
+        for name in &self.secondary_panels {
+            if name.trim().is_empty() || !members.insert(name) {
+                return false;
+            }
+        }
+        if self
+            .primary
+            .as_ref()
+            .is_some_and(|name| name.trim().is_empty() || members.contains(name))
+            || self
+                .secondary
+                .as_ref()
+                .is_some_and(|name| !members.contains(name))
+        {
+            return false;
+        }
+        let (active, open) = if self.active_secondary {
+            (&self.secondary, self.secondary_open)
+        } else {
+            (&self.primary, self.primary_open)
+        };
+        (!self.primary_open || self.primary.is_some())
+            && (!self.secondary_open || self.secondary.is_some())
+            && active == &dock.active_panel
+            && (!dock.visible || open)
+            && (!dock.zoom || active.is_some())
+    }
 }
 
 impl Column for DockData {
@@ -211,6 +330,7 @@ impl Column for DockData {
                 visible: visible.unwrap_or(false),
                 active_panel,
                 zoom: zoom.unwrap_or(false),
+                split: None,
             },
             next_index,
         ))

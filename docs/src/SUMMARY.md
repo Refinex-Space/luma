@@ -18,7 +18,7 @@
   - [Local Code Quality](./code-quality.md)
   - [Multibuffers](./multibuffers.md)
 - [Finding & Navigating](./finding-navigating.md)
-  - [Command Palette](./command-palette.md)
+  - [Find Action](./command-palette.md)
   - [Outline Panel](./outline-panel.md)
   - [Project Panel](./project-panel.md)
   - [Tab Switcher](./tab-switcher.md)
@@ -108,6 +108,7 @@
 
 # Customization
 
+- [Settings and Preferences](./configuring-zed.md)
 - [Appearance](./appearance.md)
   - [Themes](./themes.md)
   - [Icon Themes](./icon-themes.md)
@@ -218,7 +219,6 @@
 
 # Coming From…
 
-- [VS Code](./migrate/vs-code.md)
 - [IntelliJ IDEA](./migrate/intellij.md)
 - [PyCharm](./migrate/pycharm.md)
 - [WebStorm](./migrate/webstorm.md)

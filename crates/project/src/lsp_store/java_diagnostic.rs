@@ -90,9 +90,38 @@ impl LocalLspStore {
             return;
         };
         if latest.snapshot.version() != &buffer.version() {
+            latest.commit_diagnostics = None;
             latest.jdt_tags = None;
             return;
         }
+        // An unversioned publish is suitable for editor feedback but cannot certify
+        // the staged file. Synthetic clears and merges carry no such proof either.
+        latest.commit_diagnostics = (report.version == Some(latest.version) && retained.is_empty())
+            .then(|| {
+                report
+                    .diagnostics
+                    .iter()
+                    .filter_map(|entry| {
+                        let diagnostic = &entry.diagnostic;
+                        if !diagnostic.is_primary {
+                            return None;
+                        }
+                        let error = match diagnostic.severity {
+                            lsp::DiagnosticSeverity::ERROR => true,
+                            lsp::DiagnosticSeverity::WARNING => false,
+                            _ => return None,
+                        };
+                        let start = entry.range.start.0.row;
+                        let end = entry.range.end.0;
+                        Some((
+                            start,
+                            end.row
+                                .saturating_sub(u32::from(end.column == 0 && end.row > start)),
+                            error,
+                        ))
+                    })
+                    .collect()
+            });
         // Without an LSP version we can only bind the notification to the
         // text at arrival. A synthetic merge cannot refresh retained groups.
         let mut groups = if report
@@ -177,6 +206,61 @@ impl LspStore {
             .is_some_and(|buffer| {
                 self.is_current_document_version(buffer.read(cx), server_id, version)
             })
+    }
+
+    pub(crate) fn invalidate_java_commit_reports(&mut self, server: Option<LanguageServerId>) {
+        if let Some(local) = self.as_local_mut() {
+            for documents in local.buffer_snapshots.values_mut() {
+                for (id, snapshots) in documents {
+                    if server.is_none_or(|server| *id == server)
+                        && let Some(document) = snapshots.last_mut()
+                    {
+                        document.commit_diagnostics = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Inclusive, zero-based line ranges. Only an explicit report for the unique
+    /// current JDT document can prove the absence of warnings or errors.
+    pub fn current_java_commit_diagnostics(
+        &self,
+        path: &ProjectPath,
+        cx: &App,
+    ) -> Option<Vec<(u32, u32, bool)>> {
+        if path.path.extension() != Some("java") || self.downstream_client.is_some() {
+            return None;
+        }
+        let local = self.as_local()?;
+        let buffer = self.buffer_store.read(cx).get_by_path(path)?;
+        let buffer = buffer.read(cx);
+        if !local.registered_buffers.contains_key(&buffer.remote_id())
+            || buffer.has_conflict()
+            || buffer.file()?.is_private()
+        {
+            return None;
+        }
+        let mut documents = local
+            .buffer_snapshots
+            .get(&buffer.remote_id())?
+            .iter()
+            .filter(|(id, _)| {
+                local.is_running_jdt(**id)
+                    && local.language_server_ids.iter().any(|(seed, instance)| {
+                        seed.worktree_id == path.worktree_id
+                            && seed.name == JDTLS
+                            && instance.id == **id
+                    })
+            });
+        let (server, snapshots) = documents.next()?;
+        let latest = snapshots.last()?;
+        if documents.next().is_some()
+            || !self.is_current_document_version(buffer, *server, latest.version)
+        {
+            return None;
+        }
+        latest.commit_diagnostics.clone()
     }
 
     /// Primary JDT diagnostics in the original document's UTF-16 coordinates.
@@ -398,6 +482,18 @@ mod tests {
             .await
             .text_document
             .version;
+        let reports = |cx: &mut TestAppContext| {
+            project.read_with(cx, |project, cx| {
+                let path = project
+                    .find_project_path(path!("/src/A.java"), cx)
+                    .expect("project path");
+                project
+                    .lsp_store()
+                    .read(cx)
+                    .current_java_commit_diagnostics(&path, cx)
+            })
+        };
+        assert_eq!(reports(cx), None);
         let messages = |cx: &mut TestAppContext| {
             buffer.read_with(cx, |buffer, _| {
                 buffer
@@ -418,16 +514,42 @@ mod tests {
         let current = change.text_document.version;
         publish(&server, Some(initial), vec![issue("late")], cx);
         assert!(messages(cx).is_empty());
-        publish(&server, Some(current), vec![issue("current")], cx);
+        publish(
+            &server,
+            Some(current),
+            vec![lsp::Diagnostic {
+                severity: Some(DiagnosticSeverity::ERROR),
+                ..issue("current")
+            }],
+            cx,
+        );
+        assert_eq!(reports(cx), Some(vec![(0, 0, true)]));
         publish(&server, Some(initial), vec![], cx);
         assert_eq!(messages(cx), ["current"]);
         publish(&server, None, vec![issue("unversioned")], cx);
         publish(&server, Some(initial), vec![issue("late")], cx);
         assert_eq!(messages(cx), ["unversioned"]);
+        assert_eq!(reports(cx), None);
         publish(&server, Some(current), vec![], cx);
+        assert_eq!(reports(cx), Some(vec![]));
+        project.update(cx, |project, cx| {
+            let server = server.server.server_id();
+            project.lsp_store().update(cx, |store, _| {
+                store.invalidate_java_commit_reports(Some(server))
+            });
+        });
+        assert!(
+            reports(cx).is_none(),
+            "An old clean publication must not survive a project update"
+        );
+        publish(&server, Some(current), vec![], cx);
+        assert_eq!(reports(cx), Some(vec![]));
         assert!(messages(cx).is_empty());
-        drop(handle);
-        cx.run_until_parked();
+        cx.update(|_| drop(handle));
+        server
+            .receive_notification::<lsp::notification::DidCloseTextDocument>()
+            .await;
+        assert_eq!(reports(cx), None);
         publish(&server, Some(initial), vec![issue("closed")], cx);
         assert!(messages(cx).is_empty());
         publish(&server, None, vec![issue("workspace")], cx);

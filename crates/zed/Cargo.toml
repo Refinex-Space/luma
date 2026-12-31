@@ -3,7 +3,7 @@ description = "Luma, an AI-native developer workbench."
 repository = "https://github.com/Refinex-Space/luma"
 edition.workspace = true
 name = "zed"
-version = "1.42.0"
+version = "1.43.0"
 publish.workspace = true
 license = "GPL-3.0-or-later"
 default-run = "zed"
@@ -12,6 +12,7 @@ default-run = "zed"
 workspace = true
 
 [features]
+startup-probe = ["workspace/startup-probe"]
 tracy = ["ztracing/tracy"]
 # LEAK_BACKTRACE=1 cargo run --features zed/track-project-leak --profile release-fast
 track-project-leak = ["gpui/leak-detection"]
@@ -29,7 +30,10 @@ test-support = [
     "title_bar/test-support",
 ]
 visual-tests = [
+    "call_hierarchy/test-support",
+    "git_ui/test-support",
     "diagnostics/test-support",
+    "keymap_editor/test-support",
     "database_ui/test-support",
     "lsp_locations/test-support",
     "debugger_ui/test-support",
@@ -180,7 +184,6 @@ migrator.workspace = true
 mimalloc = { version = "0.1", optional = true }
 miniprofiler_ui.workspace = true
 notifications.workspace = true
-onboarding.workspace = true
 outline.workspace = true
 outline_panel.workspace = true
 parking_lot.workspace = true
@@ -248,6 +251,7 @@ zlog_settings.workspace = true
 ztracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+gpui_apple = { path = "../gpui_apple" }
 nix = { workspace = true, features = ["user"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]

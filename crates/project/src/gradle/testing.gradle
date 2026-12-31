@@ -1,0 +1,156 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import org.gradle.api.tasks.testing.Test
+import org.gradle.api.tasks.testing.TestListener
+import org.gradle.api.tasks.testing.TestResult
+import org.gradle.api.tasks.testing.TestDescriptor
+import org.gradle.api.plugins.JavaPluginExtension
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
+import static java.nio.charset.StandardCharsets.UTF_8
+
+// Task names are not evidence of source-set membership. A custom Test task
+// may even use the class files of a different project.
+class LumaGradleTests implements TestListener {
+    File output
+    Map selection
+    List cases = []
+    boolean truncated = false
+    boolean unexpected = false
+
+    static List paths(files) {
+        files.collect { it.toPath().toAbsolutePath().normalize().toString() }.sort()
+    }
+
+    static String identity(Test task) {
+        Project project = task.project
+        if (!project.hasProperty('buildTreePath')) return task.path
+        String path = project.buildTreePath
+        path == ':' ? ':' + task.name : path + ':' + task.name
+    }
+
+    static def sourceSet(Test task) {
+        def java = task.project.extensions.findByType(JavaPluginExtension)
+        if (java == null) return null
+        def classes = paths(task.testClassesDirs.files)
+        if (!classes) return null
+        def matches = java.sourceSets.findAll { set -> paths(set.output.classesDirs.files) == classes }
+        matches.size() == 1 && matches.first().name != 'main' ? matches.first() : null
+    }
+
+    static void write(File output, Object data) {
+        byte[] bytes = JsonOutput.toJson(data).getBytes('UTF-8')
+        if (bytes.length > 4194304) throw new GradleException('Test metadata exceeded the limit')
+        Files.write(output.toPath(), bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+    }
+
+    void beforeSuite(TestDescriptor descriptor) {}
+    void beforeTest(TestDescriptor descriptor) {}
+
+    synchronized void afterTest(TestDescriptor descriptor, TestResult result) {
+        if (cases.size() >= 4096) {
+            truncated = true
+            return
+        }
+        String name = descriptor.name
+        if (!name || name.length() > 1024 || descriptor.className != selection.className) {
+            unexpected = true
+            return
+        }
+        String method = name.split(/[\[(]/, 2)[0]
+        if (!selection.methods.contains(method) || (selection.method && method != selection.method)) {
+            unexpected = true
+            return
+        }
+        // Do not copy exception messages, test arguments, streams or arbitrary file paths.
+        def line = null
+        if (result.resultType == TestResult.ResultType.FAILURE) {
+            for (def exception : result.exceptions) {
+                def frame = exception.stackTrace.find {
+                    it.className == selection.className && it.methodName == method &&
+                        it.fileName == selection.fileName && it.lineNumber > 0
+                }
+                if (frame) {
+                    line = frame.lineNumber
+                    break
+                }
+            }
+        }
+        cases.add([method:method, status:result.resultType.name(),
+                   duration:Math.max(0L, result.endTime - result.startTime), line:line])
+    }
+
+    synchronized void afterSuite(TestDescriptor descriptor, TestResult result) {
+        if (descriptor.parent != null) return
+        write(output, [id:selection.id, task:selection.task, sourceSet:selection.sourceSet,
+                       className:selection.className, method:selection.method,
+                       total:result.testCount, failed:result.failedTestCount,
+                       skipped:result.skippedTestCount, truncated:truncated,
+                       unexpected:unexpected, cases:cases])
+    }
+}
+
+def invocation = gradle
+while (invocation.parent != null) invocation = invocation.parent
+def directory = new File(invocation.startParameter.projectProperties['lumaTestDirectory'])
+def request = new File(directory, 'selection.json')
+if (invocation.startParameter.projectProperties.containsKey('lumaGradleReport')) {
+    gradle.projectsEvaluated { build ->
+        if (!build.rootProject.tasks.names.contains('lumaGradleModel')) return
+        def path = build.rootProject.hasProperty('buildTreePath') ? build.rootProject.buildTreePath : ':'
+        def file = 'test-tasks.json'
+        if (path != ':') {
+            def id = MessageDigest.getInstance('SHA-256').digest(path.getBytes(UTF_8)).encodeHex()
+            file = 'tests-' + id + '.json'
+        }
+        build.rootProject.tasks.named('lumaGradleModel').configure { model ->
+            model.doLast {
+                def bindings = []
+                build.rootProject.allprojects.each { project ->
+                    project.tasks.withType(Test).each { task ->
+                        try {
+                            def set = LumaGradleTests.sourceSet(task)
+                            if (set != null && set.java.srcDirs &&
+                                set.java.srcDirs.every { it.toPath().normalize().startsWith(project.projectDir.toPath()) } &&
+                                task.testClassesDirs.files.every { it.toPath().normalize().startsWith(build.rootProject.projectDir.toPath()) } &&
+                                bindings.size() < 16384) {
+                                bindings.add([task:LumaGradleTests.identity(task), sourceSet:set.name])
+                            }
+                        } catch (Exception unavailable) {
+                            // A plugin can leave test outputs unresolved. Never guess the owner.
+                        }
+                    }
+                }
+                LumaGradleTests.write(new File(directory, file), bindings)
+            }
+        }
+    }
+} else {
+    def selection = new JsonSlurper().parse(request)
+    gradle.taskGraph.whenReady { graph ->
+        def tests = graph.allTasks.findAll { it instanceof Test }
+        String build = gradle.rootProject.hasProperty('buildTreePath') ? gradle.rootProject.buildTreePath : ':'
+        if (gradle.parent != null && build == ':' && tests.isEmpty()) return
+        if (build != selection.buildPath && tests.isEmpty()) return
+        if (!invocation.startParameter.offline || !invocation.startParameter.rerunTasks ||
+            invocation.startParameter.buildCacheEnabled || tests.size() != 1 ||
+            build != selection.buildPath || LumaGradleTests.identity(tests.first()) != selection.task) {
+            throw new GradleException('Unexpected test task graph')
+        }
+        def task = tests.first()
+        def set = LumaGradleTests.sourceSet(task)
+        if (set == null || set.name != selection.sourceSet ||
+            LumaGradleTests.paths(set.java.srcDirs) != selection.java ||
+            LumaGradleTests.paths(task.testClassesDirs.files) != selection.classes ||
+            task.filter.commandLineIncludePatterns != [selection.selector].toSet()) {
+            throw new GradleException('Gradle test selection changed')
+        }
+        // Gradle also accepts a simple class name. Never let a default-package
+        // target pick up a same-named class from a package or another suite.
+        String classFile = selection.className.replace('.', '/') + '.class'
+        task.exclude { entry -> !entry.directory && entry.relativePath.pathString != classFile }
+        task.addTestListener(new LumaGradleTests(selection:selection,
+            output:new File(directory, 'result.json')))
+    }
+}

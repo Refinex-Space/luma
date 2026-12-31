@@ -4,7 +4,7 @@ use std::{
     borrow::Cow,
     cmp::{self, Reverse},
     collections::hash_map,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -39,11 +39,20 @@ pub struct DebugScenarioContext {
     pub active_buffer: Option<WeakEntity<Buffer>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ScheduledDebugScenario {
+    pub source: TaskSourceKind,
+    pub scenario: DebugScenario,
+    pub context: DebugScenarioContext,
+}
+
 /// Inventory tracks available tasks for a given project.
 pub struct Inventory {
+    configuration_revision: u64,
     last_scheduled_tasks: VecDeque<(TaskSourceKind, ResolvedTask)>,
     last_scheduled_task_id: Option<TaskId>,
-    last_scheduled_scenarios: VecDeque<(DebugScenario, DebugScenarioContext)>,
+    last_scheduled_scenarios: VecDeque<ScheduledDebugScenario>,
+    can_rerun_last_scenario: bool,
     templates_from_settings: InventoryFor<TaskTemplate>,
     scenarios_from_settings: InventoryFor<DebugScenario>,
 }
@@ -84,37 +93,39 @@ struct InventoryFor<T> {
 }
 
 impl<T: InventoryContents> InventoryFor<T> {
+    fn worktree_source(id: WorktreeId, directory: Arc<RelPath>) -> TaskSourceKind {
+        TaskSourceKind::Worktree {
+            id,
+            id_base: Cow::Owned(format!(
+                "local worktree {} from directory {directory:?}",
+                T::LABEL
+            )),
+            directory_in_worktree: directory,
+        }
+    }
+
+    fn global_source(path: &Path) -> TaskSourceKind {
+        TaskSourceKind::AbsPath {
+            id_base: Cow::Owned(format!("global {}", T::GLOBAL_SOURCE_FILE)),
+            abs_path: path.to_owned(),
+        }
+    }
+
     fn worktree_scenarios(
         &self,
         worktree: WorktreeId,
     ) -> impl '_ + Iterator<Item = (TaskSourceKind, T)> {
-        let worktree_dirs = self.worktree.get(&worktree);
-        let has_zed_dir = worktree_dirs
-            .map(|dirs| {
-                dirs.keys()
-                    .any(|dir| dir.file_name().is_some_and(|name| name == ".zed"))
-            })
-            .unwrap_or(false);
-
-        worktree_dirs
+        self.worktree
+            .get(&worktree)
             .into_iter()
             .flatten()
-            .filter(move |(directory, _)| {
-                !(has_zed_dir && directory.file_name().is_some_and(|name| name == ".vscode"))
-            })
+            .filter(|(directory, _)| paths::is_local_settings_directory(directory))
             .flat_map(|(directory, templates)| {
                 templates.iter().map(move |template| (directory, template))
             })
             .map(move |(directory, template)| {
                 (
-                    TaskSourceKind::Worktree {
-                        id: worktree,
-                        directory_in_worktree: directory.clone(),
-                        id_base: Cow::Owned(format!(
-                            "local worktree {} from directory {directory:?}",
-                            T::LABEL
-                        )),
-                    },
+                    Self::worktree_source(worktree, directory.clone()),
                     template.clone(),
                 )
             })
@@ -122,15 +133,9 @@ impl<T: InventoryContents> InventoryFor<T> {
 
     fn global_scenarios(&self) -> impl '_ + Iterator<Item = (TaskSourceKind, T)> {
         self.global.iter().flat_map(|(file_path, templates)| {
-            templates.iter().map(|template| {
-                (
-                    TaskSourceKind::AbsPath {
-                        id_base: Cow::Owned(format!("global {}", T::GLOBAL_SOURCE_FILE)),
-                        abs_path: file_path.clone(),
-                    },
-                    template.clone(),
-                )
-            })
+            templates
+                .iter()
+                .map(|template| (Self::global_source(file_path), template.clone()))
         })
     }
 }
@@ -149,13 +154,13 @@ impl<T> Default for InventoryFor<T> {
 pub enum TaskSourceKind {
     /// bash-like commands spawned by users, not associated with any path
     UserInput,
-    /// Tasks from the worktree's .zed/task.json
+    /// Definitions in a worktree's root or nested .zed directory.
     Worktree {
         id: WorktreeId,
         directory_in_worktree: Arc<RelPath>,
         id_base: Cow<'static, str>,
     },
-    /// ~/.config/zed/task.json - like global files with task definitions, applicable to any path
+    /// Explicitly configured files independent of worktree discovery.
     AbsPath {
         id_base: Cow<'static, str>,
         abs_path: PathBuf,
@@ -202,6 +207,9 @@ impl TaskContexts {
         kind: &TaskSourceKind,
         template: &TaskTemplate,
     ) -> Option<&TaskContext> {
+        if !kind.is_supported() {
+            return None;
+        }
         let id_base = kind.to_id_base();
         self.contexts_for_source(kind)
             .find(|&context| template.resolve_task(&id_base, context).is_some())
@@ -212,6 +220,9 @@ impl TaskContexts {
         kind: &TaskSourceKind,
         template: &TaskTemplate,
     ) -> Option<ResolvedTask> {
+        if !kind.is_supported() {
+            return None;
+        }
         let id_base = kind.to_id_base();
         self.contexts_for_source(kind)
             .find_map(|context| template.resolve_task(&id_base, context))
@@ -288,6 +299,19 @@ impl TaskContexts {
 }
 
 impl TaskSourceKind {
+    /// A cached worktree source must still refer to a native settings directory.
+    pub fn is_supported(&self) -> bool {
+        match self {
+            Self::Worktree {
+                directory_in_worktree,
+                ..
+            } => paths::is_local_settings_directory(directory_in_worktree),
+            Self::AbsPath { .. } | Self::UserInput | Self::Language { .. } | Self::Lsp { .. } => {
+                true
+            }
+        }
+    }
+
     pub fn to_id_base(&self) -> String {
         match self {
             Self::UserInput => "oneshot".to_string(),
@@ -313,38 +337,56 @@ impl TaskSourceKind {
 impl Inventory {
     pub fn new(cx: &mut App) -> Entity<Self> {
         cx.new(|_| Self {
+            configuration_revision: 0,
             last_scheduled_tasks: VecDeque::default(),
             last_scheduled_task_id: None,
             last_scheduled_scenarios: VecDeque::default(),
+            can_rerun_last_scenario: false,
             templates_from_settings: InventoryFor::default(),
             scenarios_from_settings: InventoryFor::default(),
         })
     }
 
+    /// A pending selection must expire even if the replacement file fails to parse.
+    pub fn configuration_revision(&self) -> u64 {
+        self.configuration_revision
+    }
+
     pub fn scenario_scheduled(
         &mut self,
+        source: TaskSourceKind,
         scenario: DebugScenario,
-        task_context: SharedTaskContext,
-        worktree_id: Option<WorktreeId>,
-        active_buffer: Option<WeakEntity<Buffer>>,
+        context: DebugScenarioContext,
     ) {
+        if !source.is_supported() {
+            return;
+        }
+        if let TaskSourceKind::Worktree { id, .. } = &source
+            && Some(*id) != context.worktree_id
+        {
+            return;
+        }
+        self.last_scheduled_scenarios.retain(|previous| {
+            previous.source != source
+                || previous.context.worktree_id != context.worktree_id
+                || previous.scenario != scenario
+        });
         self.last_scheduled_scenarios
-            .retain(|(s, _)| s.label != scenario.label);
-        self.last_scheduled_scenarios.push_front((
-            scenario,
-            DebugScenarioContext {
-                task_context,
-                worktree_id,
-                active_buffer,
-            },
-        ));
+            .push_front(ScheduledDebugScenario {
+                source,
+                scenario,
+                context,
+            });
+        self.can_rerun_last_scenario = true;
         if self.last_scheduled_scenarios.len() > 5_000 {
             self.last_scheduled_scenarios.pop_front();
         }
     }
 
-    pub fn last_scheduled_scenario(&self) -> Option<&(DebugScenario, DebugScenarioContext)> {
-        self.last_scheduled_scenarios.front()
+    pub fn last_scheduled_scenario(&self) -> Option<&ScheduledDebugScenario> {
+        self.last_scheduled_scenarios
+            .front()
+            .filter(|entry| self.can_rerun_last_scenario && entry.source.is_supported())
     }
 
     pub fn list_debug_scenarios(
@@ -355,7 +397,7 @@ impl Inventory {
         add_current_language_tasks: bool,
         cx: &mut App,
     ) -> Task<(
-        Vec<(DebugScenario, DebugScenarioContext)>,
+        Vec<ScheduledDebugScenario>,
         Vec<(TaskSourceKind, DebugScenario)>,
     )> {
         let mut scenarios = Vec::new();
@@ -371,7 +413,12 @@ impl Inventory {
         }
         scenarios.extend(self.global_debug_scenarios_from_settings());
 
-        let last_scheduled_scenarios = self.last_scheduled_scenarios.iter().cloned().collect();
+        let last_scheduled_scenarios = self
+            .last_scheduled_scenarios
+            .iter()
+            .filter(|entry| entry.source.is_supported())
+            .cloned()
+            .collect();
 
         let adapter = task_contexts.location().and_then(|location| {
             let buffer = location.buffer.read(cx);
@@ -388,13 +435,13 @@ impl Inventory {
         });
         cx.background_spawn(async move {
             if let Some((adapter, locators)) = adapter {
-                for (kind, task) in
-                    lsp_tasks
-                        .into_iter()
-                        .chain(current_resolved_tasks.into_iter().filter(|(kind, _)| {
-                            add_current_language_tasks
-                                || !matches!(kind, TaskSourceKind::Language { .. })
-                        }))
+                for (kind, task) in lsp_tasks
+                    .into_iter()
+                    .chain(current_resolved_tasks.into_iter().filter(|(kind, _)| {
+                        add_current_language_tasks
+                            || !matches!(kind, TaskSourceKind::Language { .. })
+                    }))
+                    .filter(|(source, _)| source.is_supported())
                 {
                     let adapter = adapter.clone().into();
 
@@ -510,17 +557,6 @@ impl Inventory {
         });
         let buffer = location.map(|location| location.buffer.clone());
 
-        let worktrees_with_zed_tasks: HashSet<WorktreeId> = self
-            .templates_from_settings
-            .worktree
-            .iter()
-            .filter(|(_, dirs)| {
-                dirs.keys()
-                    .any(|dir| dir.file_name().is_some_and(|name| name == ".zed"))
-            })
-            .map(|(id, _)| *id)
-            .collect();
-
         let mut task_labels_to_ids = HashMap::<String, HashSet<TaskId>>::default();
         let mut lru_score = 0_u32;
         let previously_spawned_tasks = self
@@ -528,19 +564,9 @@ impl Inventory {
             .iter()
             .rev()
             .filter(|(task_kind, _)| {
-                if matches!(task_kind, TaskSourceKind::Language { .. }) {
-                    Some(task_kind) == task_source_kind.as_ref()
-                } else if let TaskSourceKind::Worktree {
-                    id,
-                    directory_in_worktree: dir,
-                    ..
-                } = task_kind
-                {
-                    !(worktrees_with_zed_tasks.contains(id)
-                        && dir.file_name().is_some_and(|name| name == ".vscode"))
-                } else {
-                    true
-                }
+                task_kind.is_supported()
+                    && (!matches!(task_kind, TaskSourceKind::Language { .. })
+                        || Some(task_kind) == task_source_kind.as_ref())
             })
             .map(|(task_source_kind, resolved_task)| {
                 let reresolved = task_contexts.reresolve_task(task_source_kind, resolved_task);
@@ -642,12 +668,14 @@ impl Inventory {
         if let Some(task_id) = task_id {
             self.last_scheduled_tasks
                 .iter()
-                .find(|(_, task)| &task.id == task_id)
+                .find(|(source, task)| &task.id == task_id && source.is_supported())
                 .cloned()
         } else {
             self.last_scheduled_tasks
                 .back()
-                .filter(|(_, task)| Some(&task.id) == self.last_scheduled_task_id.as_ref())
+                .filter(|(source, task)| {
+                    source.is_supported() && Some(&task.id) == self.last_scheduled_task_id.as_ref()
+                })
                 .cloned()
         }
     }
@@ -658,6 +686,9 @@ impl Inventory {
         task_source_kind: TaskSourceKind,
         resolved_task: ResolvedTask,
     ) {
+        if !task_source_kind.is_supported() {
+            return;
+        }
         self.last_scheduled_task_id = Some(resolved_task.id.clone());
         self.last_scheduled_tasks
             .push_back((task_source_kind, resolved_task));
@@ -734,20 +765,20 @@ impl Inventory {
         self.templates_from_settings.global_scenarios()
     }
 
-    fn global_debug_scenarios_from_settings(
+    pub fn global_debug_scenarios_from_settings(
         &self,
     ) -> impl '_ + Iterator<Item = (TaskSourceKind, DebugScenario)> {
         self.scenarios_from_settings.global_scenarios()
     }
 
-    pub(crate) fn worktree_scenarios_from_settings(
+    pub fn worktree_scenarios_from_settings(
         &self,
         worktree: WorktreeId,
     ) -> impl '_ + Iterator<Item = (TaskSourceKind, DebugScenario)> {
         self.scenarios_from_settings.worktree_scenarios(worktree)
     }
 
-    fn worktree_templates_from_settings(
+    pub fn worktree_templates_from_settings(
         &self,
         worktree: WorktreeId,
     ) -> impl '_ + Iterator<Item = (TaskSourceKind, TaskTemplate)> {
@@ -763,24 +794,22 @@ impl Inventory {
         location: TaskSettingsLocation<'_>,
         raw_tasks_json: Option<&str>,
     ) -> Result<(), InvalidSettingsError> {
-        let raw_tasks = match parse_json_with_comments::<Vec<serde_json::Value>>(
-            raw_tasks_json.unwrap_or("[]"),
-        ) {
-            Ok(tasks) => tasks,
-            Err(e) => {
-                return Err(InvalidSettingsError::Tasks {
-                    path: match location {
-                        TaskSettingsLocation::Global(path) => path.to_owned(),
-                        TaskSettingsLocation::Worktree(settings_location) => {
-                            settings_location.path.as_std_path().join(task_file_name())
-                        }
-                    },
-                    message: format!("Failed to parse tasks file content as a JSON array: {e}"),
-                });
-            }
-        };
-
+        if !location.is_supported() {
+            return Ok(());
+        }
+        self.configuration_revision = self.configuration_revision.wrapping_add(1);
         let mut validation_errors = Vec::new();
+        let raw_tasks =
+            parse_json_with_comments::<Vec<serde_json::Value>>(raw_tasks_json.unwrap_or("[]"))
+                .unwrap_or_else(|error| {
+                    // A parse failure must retire the old commands and their history
+                    // before the error is surfaced, just like a broken debug profile.
+                    validation_errors.push(format!(
+                        "Failed to parse tasks file content as a JSON array: {error}"
+                    ));
+                    Vec::new()
+                });
+
         let new_templates = raw_tasks.into_iter().filter_map(|raw_template| {
             let template = serde_json::from_value::<TaskTemplate>(raw_template).log_err()?;
 
@@ -882,83 +911,109 @@ impl Inventory {
         location: TaskSettingsLocation<'_>,
         raw_tasks_json: Option<&str>,
     ) -> Result<(), InvalidSettingsError> {
-        let raw_tasks = match parse_json_with_comments::<Vec<serde_json::Value>>(
-            raw_tasks_json.unwrap_or("[]"),
-        ) {
-            Ok(tasks) => tasks,
-            Err(e) => {
-                return Err(InvalidSettingsError::Debug {
-                    path: match location {
-                        TaskSettingsLocation::Global(path) => path.to_owned(),
-                        TaskSettingsLocation::Worktree(settings_location) => settings_location
-                            .path
-                            .as_std_path()
-                            .join(debug_task_file_name()),
-                    },
-                    message: format!("Failed to parse tasks file content as a JSON array: {e}"),
-                });
+        if !location.is_supported() {
+            return Ok(());
+        }
+        self.configuration_revision = self.configuration_revision.wrapping_add(1);
+        let parsed =
+            parse_json_with_comments::<Vec<serde_json::Value>>(raw_tasks_json.unwrap_or("[]"));
+        let (templates, result) = match parsed {
+            Ok(rows) => (
+                rows.into_iter()
+                    .filter_map(|row| serde_json::from_value::<DebugScenario>(row).log_err())
+                    .collect::<Vec<_>>(),
+                Ok(()),
+            ),
+            Err(error) => {
+                // A broken file must not leave a previous command available for launch.
+                let path = match &location {
+                    TaskSettingsLocation::Global(path) => path.to_path_buf(),
+                    TaskSettingsLocation::Worktree(location) => {
+                        location.path.as_std_path().join(debug_task_file_name())
+                    }
+                };
+                (
+                    Vec::new(),
+                    Err(InvalidSettingsError::Debug {
+                        path,
+                        message: format!(
+                            "Failed to parse debug configurations as a JSON array: {error}"
+                        ),
+                    }),
+                )
             }
         };
+        let definitions = &mut self.scenarios_from_settings;
+        let (source, previous) = match &location {
+            TaskSettingsLocation::Global(path) => (
+                InventoryFor::<DebugScenario>::global_source(path),
+                definitions.global.get(*path),
+            ),
+            TaskSettingsLocation::Worktree(location) => (
+                InventoryFor::<DebugScenario>::worktree_source(
+                    location.worktree_id,
+                    Arc::from(location.path),
+                ),
+                definitions
+                    .worktree
+                    .get(&location.worktree_id)
+                    .and_then(|files| files.get(location.path)),
+            ),
+        };
 
-        let new_templates = raw_tasks
+        // Labels identify revisions only within the same file, and only when
+        // unique on both sides. Never guess which duplicate the user launched.
+        let old_counts = previous
             .into_iter()
-            .filter_map(|raw_template| {
-                serde_json::from_value::<DebugScenario>(raw_template).log_err()
-            })
-            .collect::<Vec<_>>();
-
-        let parsed_scenarios = &mut self.scenarios_from_settings;
-        let mut new_definitions: HashMap<_, _> = new_templates
+            .flatten()
+            .map(|scenario| &scenario.label)
+            .counts();
+        let by_label = templates
             .iter()
-            .map(|template| (template.label.clone(), template.clone()))
-            .collect();
-        let previously_existing_scenarios;
+            .into_group_map_by(|scenario| &scenario.label);
+        let mut first = true;
+        self.last_scheduled_scenarios.retain_mut(|entry| {
+            let latest = std::mem::take(&mut first);
+            if entry.source != source {
+                return true;
+            }
+            let label = &entry.scenario.label;
+            let replacements = by_label.get(label).map(Vec::as_slice).unwrap_or_default();
+            if replacements.contains(&&entry.scenario) {
+                return true;
+            }
+            if old_counts.get(label) == Some(&1)
+                && let [unique] = replacements
+            {
+                entry.scenario = (*unique).clone();
+                return true;
+            }
+            // Losing the newest item must not redirect Rerun into another module.
+            if latest {
+                self.can_rerun_last_scenario = false;
+            }
+            false
+        });
 
         match location {
             TaskSettingsLocation::Global(path) => {
-                previously_existing_scenarios = parsed_scenarios
-                    .global_scenarios()
-                    .map(|(_, scenario)| scenario.label)
-                    .collect::<HashSet<_>>();
-                parsed_scenarios
-                    .global
-                    .entry(path.to_owned())
-                    .insert_entry(new_templates);
+                definitions.global.insert(path.to_owned(), templates);
             }
             TaskSettingsLocation::Worktree(location) => {
-                previously_existing_scenarios = parsed_scenarios
-                    .worktree_scenarios(location.worktree_id)
-                    .map(|(_, scenario)| scenario.label)
-                    .collect::<HashSet<_>>();
-
-                if new_templates.is_empty() {
-                    if let Some(worktree_tasks) =
-                        parsed_scenarios.worktree.get_mut(&location.worktree_id)
-                    {
-                        worktree_tasks.remove(location.path);
+                if templates.is_empty() {
+                    if let Some(files) = definitions.worktree.get_mut(&location.worktree_id) {
+                        files.remove(location.path);
                     }
                 } else {
-                    parsed_scenarios
+                    definitions
                         .worktree
                         .entry(location.worktree_id)
                         .or_default()
-                        .insert(Arc::from(location.path), new_templates);
+                        .insert(Arc::from(location.path), templates);
                 }
             }
         }
-        self.last_scheduled_scenarios.retain_mut(|(scenario, _)| {
-            if !previously_existing_scenarios.contains(&scenario.label) {
-                return true;
-            }
-            if let Some(new_definition) = new_definitions.remove(&scenario.label) {
-                *scenario = new_definition;
-                true
-            } else {
-                false
-            }
-        });
-
-        Ok(())
+        result
     }
 }
 
@@ -1159,6 +1214,136 @@ impl ContextProvider for ContextProviderWithTasks {
 mod tests {
     use super::*;
 
+    #[gpui::test]
+    async fn native_configuration_malformed_tasks_cannot_reopen_an_old_command(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let inventory = cx.update(Inventory::new);
+        let tree = WorktreeId::from_usize(1);
+        let location = |directory: &'static str| {
+            TaskSettingsLocation::Worktree(settings::SettingsLocation {
+                worktree_id: tree,
+                path: util::rel_path::rel_path(directory),
+            })
+        };
+        let global = Path::new(util::path!("/personal/tasks.json"));
+        inventory.update(cx, |inventory, _| {
+            let template = r#"[{"label":"Report","command":"report"}]"#;
+            for source in [
+                location(".zed"),
+                location("nested/.zed"),
+                TaskSettingsLocation::Global(global),
+            ] {
+                inventory
+                    .update_file_based_tasks(source, Some(template))
+                    .expect("valid task");
+            }
+            let (source, template) = inventory
+                .worktree_templates_from_settings(tree)
+                .find(|(source, _)| {
+                    matches!(
+                        source,
+                        TaskSourceKind::Worktree { directory_in_worktree, .. }
+                            if directory_in_worktree.as_unix_str() == "nested/.zed"
+                    )
+                })
+                .expect("nested task");
+            let task = template
+                .resolve_task(&source.to_id_base(), &TaskContext::default())
+                .expect("resolve");
+            inventory.task_scheduled(source, task);
+            assert!(inventory.last_scheduled_task(None).is_some());
+            let invalid = inventory.update_file_based_tasks(location("nested/.zed"), Some("["));
+            assert!(invalid.is_err());
+            assert!(inventory.last_scheduled_task(None).is_none());
+            let remaining = inventory
+                .worktree_templates_from_settings(tree)
+                .collect::<Vec<_>>();
+            assert!(matches!(
+                remaining.as_slice(),
+                [(TaskSourceKind::Worktree { directory_in_worktree, .. }, _)]
+                    if directory_in_worktree.as_unix_str() == ".zed"
+            ));
+            assert_eq!(inventory.global_templates_from_settings().count(), 1);
+            let invalid =
+                inventory.update_file_based_tasks(TaskSettingsLocation::Global(global), Some("{"));
+            assert!(invalid.is_err());
+            assert_eq!(inventory.global_templates_from_settings().count(), 0);
+            assert_eq!(inventory.worktree_templates_from_settings(tree).count(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn native_configuration_legacy_history_cannot_retarget_rerun(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let inventory = cx.update(Inventory::new);
+        let tree = WorktreeId::from_usize(1);
+        let stale = TaskSourceKind::Worktree {
+            id: tree,
+            directory_in_worktree: util::rel_path::rel_path(".vscode").into(),
+            id_base: "obsolete".into(),
+        };
+        let scenario: DebugScenario = serde_json::from_value(serde_json::json!({
+            "label": "Shop", "adapter": "CodeLLDB", "request": "launch"
+        }))
+        .expect("debug scenario");
+        let task = |source: &TaskSourceKind| {
+            TaskTemplate {
+                label: "Shop".into(),
+                command: "check".into(),
+                ..Default::default()
+            }
+            .resolve_task(&source.to_id_base(), &Default::default())
+            .expect("task template")
+        };
+        inventory.update(cx, |inventory, _| {
+            inventory.task_scheduled(TaskSourceKind::UserInput, task(&TaskSourceKind::UserInput));
+            inventory.scenario_scheduled(
+                TaskSourceKind::UserInput,
+                scenario.clone(),
+                Default::default(),
+            );
+            // Seed pre-existing entries directly so write-side checks cannot mask stale reads.
+            let previous = task(&stale);
+            let id = previous.id.clone();
+            inventory.last_scheduled_task_id = Some(id.clone());
+            inventory
+                .last_scheduled_tasks
+                .push_back((stale.clone(), previous));
+            inventory
+                .last_scheduled_scenarios
+                .push_front(ScheduledDebugScenario {
+                    source: stale,
+                    scenario,
+                    context: DebugScenarioContext {
+                        worktree_id: Some(tree),
+                        ..Default::default()
+                    },
+                });
+            assert!(inventory.last_scheduled_task(Some(&id)).is_none());
+            assert!(inventory.last_scheduled_task(None).is_none());
+            assert!(inventory.last_scheduled_scenario().is_none());
+        });
+        let contexts = Arc::new(TaskContexts {
+            active_worktree_context: Some((tree, TaskContext::default())),
+            ..Default::default()
+        });
+        let (debug, tasks) = inventory.update(cx, |inventory, cx| {
+            (
+                inventory.list_debug_scenarios(&contexts, vec![], vec![], true, cx),
+                inventory.used_and_current_resolved_tasks(contexts, cx),
+            )
+        });
+        assert!(
+            matches!(debug.await.0.as_slice(), [entry] if entry.source == TaskSourceKind::UserInput)
+        );
+        assert!(matches!(
+            tasks.await.0.as_slice(),
+            [(TaskSourceKind::UserInput, _)]
+        ));
+    }
+
     fn context_with_greeting(value: &str) -> TaskContext {
         TaskContext {
             task_variables: TaskVariables::from_iter([(
@@ -1209,7 +1394,7 @@ mod tests {
         let other_worktree = WorktreeId::from_usize(2);
         let kind = TaskSourceKind::Worktree {
             id: task_worktree,
-            directory_in_worktree: RelPath::empty_arc(),
+            directory_in_worktree: util::rel_path::rel_path(".zed").into(),
             id_base: Cow::Borrowed("worktree"),
         };
 

@@ -444,20 +444,11 @@ impl ModalView for RemoteConnectionModal {
 pub struct RemoteClientDelegate {
     window: AnyWindowHandle,
     ui: WeakEntity<RemoteConnectionPrompt>,
-    known_password: Option<EncryptedPassword>,
 }
 
 impl RemoteClientDelegate {
-    pub fn new(
-        window: AnyWindowHandle,
-        ui: WeakEntity<RemoteConnectionPrompt>,
-        known_password: Option<EncryptedPassword>,
-    ) -> Self {
-        Self {
-            window,
-            ui,
-            known_password,
-        }
+    pub fn new(window: AnyWindowHandle, ui: WeakEntity<RemoteConnectionPrompt>) -> Self {
+        Self { window, ui }
     }
 }
 
@@ -469,18 +460,13 @@ impl remote::RemoteClientDelegate for RemoteClientDelegate {
         cancellation: oneshot::Receiver<()>,
         cx: &mut AsyncApp,
     ) {
-        let mut known_password = self.known_password.clone();
-        if let Some(password) = known_password.take() {
-            tx.send(password).ok();
-        } else {
-            self.window
-                .update(cx, |_, window, cx| {
-                    self.ui.update(cx, |modal, cx| {
-                        modal.set_prompt(prompt, tx, cancellation, window, cx);
-                    })
+        self.window
+            .update(cx, |_, window, cx| {
+                self.ui.update(cx, |modal, cx| {
+                    modal.set_prompt(prompt, tx, cancellation, window, cx);
                 })
-                .ok();
-        }
+            })
+            .ok();
     }
 
     fn set_status(&self, status: Option<&str>, cx: &mut AsyncApp) {
@@ -713,21 +699,10 @@ pub fn connect(
     cx: &mut App,
 ) -> Task<Result<Option<Entity<RemoteClient>>>> {
     let window = window.window_handle();
-    let known_password = match &connection_options {
-        RemoteConnectionOptions::Ssh(ssh_connection_options) => ssh_connection_options
-            .password
-            .as_deref()
-            .and_then(|pw| pw.try_into().ok()),
-        _ => None,
-    };
     let (tx, mut rx) = oneshot::channel();
     ui.update(cx, |ui, _cx| ui.set_cancellation_tx(tx));
 
-    let delegate = Arc::new(RemoteClientDelegate {
-        window,
-        ui: ui.downgrade(),
-        known_password,
-    });
+    let delegate = Arc::new(RemoteClientDelegate::new(window, ui.downgrade()));
 
     cx.spawn(async move |cx| {
         let connection = remote::connect(connection_options, delegate.clone(), cx);

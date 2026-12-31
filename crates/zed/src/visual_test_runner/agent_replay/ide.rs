@@ -75,13 +75,23 @@ pub(crate) fn configure(
         root.is_absolute() && root.canonicalize()? == root && root.join(".git/index").is_file()
     );
     let home = output.join("offline");
+    let sdk = project::java_runtime::inspect_jdk(
+        Path::new(&env::var("JAVA_HOME")?),
+        std::slice::from_ref(&root),
+    )?;
+    // A fresh JDT workspace may omit the inferred VM until the first full
+    // classpath refresh. Supply the same verified SDK to both test services.
+    let runtimes = json!([{"name":format!("JavaSE-{}",sdk.major),"path":sdk.home,"default":true}]);
     let settings = json!({
         "theme":"Luma Dark",
         "maven":{"auto_import":false,"offline":true,"local_repository":home.join(".m2/repository")},
-        "jdk":{"projects":{(root.to_str().context("project path")?):{"spring":env::var("JAVA_HOME")?}}},
+        "jdk":{"projects":{(root.to_str().context("project path")?):{
+            "sdk":env::var("JAVA_HOME")?, "spring":env::var("JAVA_HOME")?
+        }}},
         "lsp":{
             "spring-boot":{"settings":{"server_jar":env::var("LUMA_TEST_SPRING_JAR")?}},
             "jdtls":{
+                "settings":{"java":{"configuration":{"runtimes":runtimes}}},
                 "binary":{"path":env::var("LUMA_IDE_TEST_JDTLS")?,
                     "arguments":[format!("--jvm-arg=-Duser.home={}", home.display()),
                         "--jvm-arg=-Xms128m", "-data", home.join("jdt-workspace"),
@@ -89,7 +99,7 @@ pub(crate) fn configure(
                     "env":{"HOME": home, "JAVA_HOME":env::var("JAVA_HOME")?}},
                 "initialization_options":{"settings":{"java":{
                     "import":{"maven":{"enabled":true}, "gradle":{"enabled":false}},
-                    "configuration":{"updateBuildConfiguration":"automatic"},
+                    "configuration":{"updateBuildConfiguration":"automatic","runtimes":runtimes},
                     "maven":{"offline":{"enabled":true}}}}}
             },
             "vtsls":{"binary":{"path":env::var("LUMA_IDE_TEST_NODE")?,
@@ -142,7 +152,21 @@ fn checks(label: &str, result: &Value) -> Result<()> {
         "selection" => ensure!(data["unsaved"] == true && data["text"] == UNSAVED),
         "definition" => ensure!(data["status"] == "ok" && contains(POLICY)),
         "references" | "callers" => {
-            ensure!(data["status"] == "ok" && contains(POLICY) && contains(SERVICE))
+            ensure!(data["status"] == "ok" && contains(POLICY) && contains(SERVICE));
+            if label == "references" {
+                ensure!(
+                    sites
+                        .iter()
+                        .any(|site| site["path"] == POLICY && site["line"] == 34)
+                        && sites
+                            .iter()
+                            .any(|site| site["path"] == SERVICE && site["line"] == 29)
+                        && !sites
+                            .iter()
+                            .any(|site| site["path"] == POLICY && site["line"] == 33),
+                    "Reference search confused the single-argument overload with its call"
+                );
+            }
         }
         "modules" => {
             ensure!(data.to_string().contains("policy") && data.to_string().contains("shop"))
@@ -440,6 +464,7 @@ fn visit_location(
 }
 
 fn review(
+    frame: &str,
     workspace: &Entity<Workspace>,
     editor: &Entity<Editor>,
     recording: &mut Recording<'_>,
@@ -477,12 +502,154 @@ fn review(
                 .active_item_as::<Editor>(cx)
                 .is_some_and(|editor| editor.read(cx).text(cx).contains(REPAIRED))
     })?;
-    recording.frame("unstaged", 500, cx)?;
+    recording.frame(frame, 500, cx)?;
     ensure!(cx.update_window(recording.handle.into(), |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
             workspace.activate_item(editor, true, true, window, cx)
         })
     })?);
+    Ok(())
+}
+
+fn manual_order_tests(directory: &Path, failing: bool) -> Result<()> {
+    let executable = env::var_os("LUMA_IDE_TEST_MAVEN").context("No Maven fixture")?;
+    let home = directory.join("offline");
+    let project = directory.join("orders");
+    ensure!(project.canonicalize()? == project && home.canonicalize()? == home);
+    let result = std::process::Command::new(executable)
+        .current_dir(&project)
+        .env_clear()
+        .env(
+            "JAVA_HOME",
+            env::var_os("JAVA_HOME").context("No JDK fixture")?,
+        )
+        .env("HOME", &home)
+        .env("MAVEN_OPTS", format!("-Duser.home={}", home.display()))
+        .env("MAVEN_SKIP_RC", "1")
+        .env("PATH", "/usr/bin:/bin")
+        .args([
+            "-o",
+            "-B",
+            "-Dstyle.color=never",
+            "-Dsurefire.failIfNoSpecifiedTests=false",
+            "-Dtest=shop.OrderServiceTest",
+            "test",
+        ])
+        .output()?;
+    let output = String::from_utf8_lossy(&result.stdout);
+    let summary = if failing {
+        "Tests run: 2, Failures: 1, Errors: 0, Skipped: 0"
+    } else {
+        "Tests run: 2, Failures: 0, Errors: 0, Skipped: 0"
+    };
+    ensure!(
+        result.status.success() != failing && output.contains(summary),
+        "Unexpected manual Maven verdict"
+    );
+    if failing {
+        ensure!(
+            output.contains("OrderServiceTest.emptyOrder:24"),
+            "Wrong failing test"
+        );
+    }
+    println!("Editor verification · {summary}");
+    Ok(())
+}
+
+fn manual_order(
+    workspace: &Entity<Workspace>,
+    editor: &Entity<Editor>,
+    recording: &mut Recording<'_>,
+    cx: &mut VisualTestAppContext,
+) -> Result<()> {
+    let selection = select(editor, ORIGINAL, recording, cx)?;
+    cx.update_window(recording.handle.into(), |_, window, cx| {
+        editor.update(cx, |editor, cx| {
+            let point = editor::MultiBufferOffset(selection.start + 1);
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::center()),
+                window,
+                cx,
+                |ranges| ranges.select_ranges([point..point]),
+            );
+        });
+    })?;
+    cx.dispatch_action(recording.handle.into(), editor::actions::TraceSymbolOrigins);
+    pump(cx, "verified symbol origins", |cx| {
+        workspace
+            .read(cx)
+            .active_modal::<lsp_locations::LspLocationsPicker>(cx)
+            .is_some()
+    })?;
+    recording.frame("editor-origins", 400, cx)?;
+    cx.dispatch_action(recording.handle.into(), menu::Cancel);
+    pump(cx, "return from symbol origins", |cx| {
+        workspace
+            .read(cx)
+            .active_modal::<lsp_locations::LspLocationsPicker>(cx)
+            .is_none()
+            && workspace.read(cx).active_item_as::<Editor>(cx).as_ref() == Some(editor)
+    })?;
+    cx.update_window(recording.handle.into(), |_, window, cx| {
+        window.focus(&editor.focus_handle(cx), cx)
+    })?;
+    cx.dispatch_action(
+        recording.handle.into(),
+        editor::actions::GoToDefinition::default(),
+    );
+    pump(cx, "editor definition in policy", |cx| {
+        let current = workspace.read(cx);
+        current
+            .active_project_path(cx)
+            .is_some_and(|path| path.path.as_unix_str() == POLICY)
+            && super::selected_line(current, cx) == Some(23)
+    })?;
+    recording.frame("editor-definition", 400, cx)?;
+    let handle = recording.handle;
+    let activate = |cx: &mut VisualTestAppContext| -> Result<()> {
+        ensure!(cx.update_window(handle.into(), |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.activate_item(editor, true, true, window, cx)
+            })
+        })?);
+        Ok(())
+    };
+    activate(cx)?;
+    select(editor, ORIGINAL, recording, cx)?;
+    cx.dispatch_action(
+        recording.handle.into(),
+        editor::actions::AnalyzeSymbolImpact,
+    );
+    pump(cx, "editor impact and both tests", |cx| {
+        agent_ui::java_context::testing::ready(workspace.read(cx), cx)
+            .ok()
+            .flatten()
+            .and_then(|snapshot| snapshot.page)
+            .is_some_and(|page| {
+                let methods = page
+                    .records
+                    .iter()
+                    .filter(|row| row.kind == "related_test")
+                    .map(|row| row.name.as_str())
+                    .collect::<std::collections::BTreeSet<_>>();
+                methods == std::collections::BTreeSet::from(["emptyOrder", "regularOrder"])
+            })
+    })?;
+    recording.frame("editor-impact", 400, cx)?;
+    activate(cx)?;
+    manual_order_tests(recording.output, true)?;
+    select(editor, ORIGINAL, recording, cx)?;
+    cx.simulate_input(recording.handle.into(), REPAIRED);
+    save(workspace, recording, cx)?;
+    recording.frame("editor-saved", 400, cx)?;
+    manual_order_tests(recording.output, false)?;
+    review("editor-diff", workspace, editor, recording, cx)?;
+    // Give the later approved Agent path the same original input and staged state.
+    select(editor, REPAIRED, recording, cx)?;
+    cx.simulate_input(recording.handle.into(), ORIGINAL);
+    save(workspace, recording, cx)?;
+    select(editor, ORIGINAL, recording, cx)?;
+    println!("Editor order verified · definition 23 · two indirect tests · unstaged diff");
     Ok(())
 }
 
@@ -570,7 +737,81 @@ pub(super) fn run(
                 })
                 .inspect_err(|_| cx.read(report_index))?;
             }
-            select(&editor, ORIGINAL, recording, cx)?;
+            let selected = select(&editor, ORIGINAL, recording, cx)?;
+            let request = project.update(cx, |project, cx| {
+                let anchor = buffer.read(cx).anchor_after(selected.start);
+                let symbol = project.java_symbol(buffer.clone(), anchor, cx)?;
+                ensure!(symbol.spelling() == "charge");
+                anyhow::Ok(project.java_usages(
+                    &symbol,
+                    project::java_project::JavaUsageKind::References,
+                    cx,
+                ))
+            })?;
+            cx.background_executor.allow_parking();
+            let results = cx.foreground_executor.block_test(request);
+            cx.background_executor.forbid_parking();
+            let results = results?;
+            let found = |path: &str, line: u32| {
+                results.project.iter().any(|row| {
+                    row.label == path
+                        && row.range.start.line + 1 == line
+                        && row.scope == project::java_project::JavaUsageScope::Production
+                        && row.module.is_some()
+                })
+            };
+            ensure!(
+                found(POLICY, 34) && found(SERVICE, 29) && !found(POLICY, 33),
+                "JDT LS did not resolve the production callers of the two-argument overload"
+            );
+            println!("Confirmed production callers of charge(int, int) in policy and shop");
+            let session = project::java_context::Session::new(&project);
+            let mut query = project::java_context::Query::new(
+                project::java_context::Operation::SymbolImpact,
+                format!("orders/{SERVICE}"),
+            );
+            let position = cx.read(|cx| buffer.read(cx).offset_to_point_utf16(selected.start));
+            query.line = Some(position.row);
+            query.column = Some(position.column);
+            query.limit = Some(50);
+            let request = cx.update(|cx| session.query(query, cx));
+            cx.background_executor.allow_parking();
+            let page = cx.foreground_executor.block_test(request);
+            cx.background_executor.forbid_parking();
+            let page = page?;
+            let mut methods = page
+                .records
+                .iter()
+                .filter(|record| record.kind == "related_test")
+                .map(|record| {
+                    ensure!(
+                        record.site.path == format!("orders/{TEST}")
+                            && record
+                                .detail
+                                .get("class")
+                                .is_some_and(|name| name == "shop.OrderServiceTest")
+                            && record.detail.get("depth").is_some_and(|depth| depth == "2")
+                            && record
+                                .detail
+                                .get("call_path")
+                                .is_some_and(|path| path.contains("OrderService.total")),
+                        "Invalid indirect test identity"
+                    );
+                    anyhow::Ok(record.name.as_str())
+                })
+                .collect::<Result<Vec<_>>>()?;
+            methods.sort_unstable();
+            ensure!(
+                methods == ["emptyOrder", "regularOrder"],
+                "Unexpected related tests: {methods:?}, gaps: {:?}",
+                page.reasons
+            );
+            println!("Confirmed both indirect tests through OrderService.total");
+            manual_order(workspace, &editor, recording, cx)?;
+            ensure!(
+                fs::read_to_string(&absolute)? == before,
+                "Editor verification did not restore its fixture"
+            );
             cx.simulate_input(recording.handle.into(), UNSAVED);
         }
         let range = select(&editor, selection, recording, cx)?;
@@ -795,7 +1036,7 @@ pub(super) fn run(
                     open_tools(recording, "preserved", cx)?;
                     details(recording, cx)?;
                 }
-                "diff" => review(workspace, &editor, recording, cx)?,
+                "diff" => review("unstaged", workspace, &editor, recording, cx)?,
                 "tsx-clean" => {
                     cx.update(|cx| {
                         AcpIdeTools::for_thread(thread, cx)

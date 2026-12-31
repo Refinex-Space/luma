@@ -510,9 +510,13 @@ pub struct NavigationEntry {
     pub data: Option<Arc<dyn Any + Send + Sync>>,
     pub timestamp: usize,
     pub is_preview: bool,
-    /// Row position for Neovim-style deduplication. When set, entries with the
-    /// same item and row are considered duplicates and deduplicated.
+    /// Ordinary cursor movement coalesces by row. Explicit navigation
+    /// must keep separate occurrences even on the same line.
     pub row: Option<u32>,
+    column: Option<u32>,
+    // A split copies the history but must not inherit permission to move
+    // focus out of its own pane. Only the pane that received this entry may.
+    pub(crate) reveal_from: Option<EntityId>,
 }
 
 #[derive(Clone)]
@@ -687,37 +691,42 @@ impl Pane {
             toolbar.focus_changed(true, window, cx);
         });
 
-        if let Some(active_item) = self.active_item() {
-            if self.focus_handle.is_focused(window) {
-                // Schedule a redraw next frame, so that the focus changes below take effect
-                cx.on_next_frame(window, |_, _, cx| {
-                    cx.notify();
-                });
-
-                // Pane was focused directly. We need to either focus a view inside the active item,
-                // or focus the active item itself
-                if let Some(weak_last_focus_handle) =
-                    self.last_focus_handle_by_item.get(&active_item.item_id())
-                    && let Some(focus_handle) = weak_last_focus_handle.upgrade()
-                {
-                    focus_handle.focus(window, cx);
-                    return;
-                }
-
-                active_item.item_focus_handle(cx).focus(window, cx);
-            } else if let Some(focused) = window.focused(cx)
-                && !self.context_menu_focused(window, cx)
-            {
-                self.last_focus_handle_by_item
-                    .insert(active_item.item_id(), focused.downgrade());
+        if self.focus_handle.is_focused(window) {
+            let target = self.preferred_focus_handle(window, cx);
+            if target != self.focus_handle {
+                // The focus event runs inside draw, so invalidate on the next frame.
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+                target.focus(window, cx);
             }
-        } else if self.should_display_welcome_page
-            && let Some(welcome_page) = self.welcome_page.as_ref()
+        } else if let Some(active_item) = self.active_item()
+            && let Some(focused) = window.focused(cx)
+            && !self.context_menu_focused(window, cx)
         {
-            if self.focus_handle.is_focused(window) {
-                welcome_page.read(cx).focus_handle(cx).focus(window, cx);
-            }
+            self.last_focus_handle_by_item
+                .insert(active_item.item_id(), focused.downgrade());
         }
+    }
+
+    pub(super) fn preferred_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
+        if let Some(item) = self.active_item() {
+            // A modal can keep a detached field alive after the item replaces it.
+            if let Some(handle) = self
+                .last_focus_handle_by_item
+                .get(&item.item_id())
+                .and_then(|handle| handle.upgrade())
+                .filter(|handle| self.focus_handle.contains(handle, window))
+            {
+                return handle;
+            }
+            return item.item_focus_handle(cx);
+        }
+        if self.should_display_welcome_page
+            && let Some(page) = &self.welcome_page
+            && page.focus_handle(cx).is_rendered(window)
+        {
+            return page.focus_handle(cx);
+        }
+        self.focus_handle.clone()
     }
 
     pub fn context_menu_focused(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -834,6 +843,10 @@ impl Pane {
         self.should_display_tab_bar = Rc::new(should_display_tab_bar);
     }
 
+    pub(crate) fn welcome_page(&self) -> Option<&Entity<crate::welcome::WelcomePage>> {
+        self.welcome_page.as_ref()
+    }
+
     pub fn set_should_display_welcome_page(&mut self, should_display_welcome_page: bool) {
         self.should_display_welcome_page = should_display_welcome_page;
     }
@@ -896,6 +909,44 @@ impl Pane {
     pub fn set_nav_history(&mut self, history: NavHistory, cx: &Context<Self>) {
         self.nav_history = history;
         self.nav_history().0.lock().pane = cx.entity().downgrade();
+    }
+
+    pub(crate) fn navigate_to_revealed_item(
+        &mut self,
+        owner: &Entity<Pane>,
+        entry: &NavigationEntry,
+        mode: NavigationMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = owner.read(cx).index_for_item_id(entry.item.id()) else {
+            return false;
+        };
+
+        if let Some(active) = self.active_item() {
+            let previous = self.nav_history.mode();
+            self.nav_history.set_mode(mode);
+            active.deactivated(window, cx);
+            let destination = owner.read(cx).nav_history.clone();
+            self.nav_history
+                .transfer_reveal(&destination, active.item_id(), cx);
+            self.nav_history.set_mode(previous);
+        }
+
+        owner.update(cx, |pane, cx| {
+            // Deactivating an intervening tab in normal mode would erase the
+            // forward entry that just arrived in this pane.
+            let previous = pane.nav_history.mode();
+            pane.disable_history();
+            pane.activate_item(index, true, true, window, cx);
+            pane.nav_history.set_mode(previous);
+            if let Some(data) = &entry.data
+                && let Some(item) = pane.active_item()
+            {
+                item.navigate(data.clone(), window, cx);
+            }
+        });
+        true
     }
 
     pub fn disable_history(&mut self) {
@@ -991,10 +1042,20 @@ impl Pane {
             .is_agent_mode()
             .then(|| workspace.agent_editor_tools(window, cx));
         if tools.is_none() && !split && project.read(cx).visible_worktrees(cx).next().is_none() {
+            // The empty pane can receive focus before its first child belongs
+            // to the dispatch tree. Never steal it back from a modal or tab.
+            if self.focus_handle.is_focused(window) {
+                cx.on_next_frame(window, |pane, window, cx| {
+                    if pane.focus_handle.is_focused(window) && pane.active_item().is_none() {
+                        let target = pane.preferred_focus_handle(window, cx);
+                        if target != pane.focus_handle {
+                            target.focus(window, cx);
+                        }
+                    }
+                });
+            }
             let welcome = self.welcome_page.get_or_insert_with(|| {
-                cx.new(|cx| {
-                    crate::welcome::WelcomePage::new(self.workspace.clone(), true, window, cx)
-                })
+                cx.new(|cx| crate::welcome::WelcomePage::new(self.workspace.clone(), window, cx))
             });
             return Some(welcome.clone().into_any_element());
         }
@@ -1009,9 +1070,12 @@ impl Pane {
                 .rev()
                 .any(|entry| history.paths_by_item.contains_key(&entry.item.id()))
         };
+        let focus = self.focus_handle.clone();
         Some(
-            crate::welcome::idle_actions(self.focus_handle.clone(), split, can_reopen, tools, cx)
-                .into_any_element(),
+            gpui::container_query(move |size, window, cx| {
+                crate::welcome::idle_actions(focus, split, can_reopen, tools, size, window, cx)
+            })
+            .into_any_element(),
         )
     }
 
@@ -1275,7 +1339,9 @@ impl Pane {
         let mut replaces_existing_item_in_pane = false;
 
         if !item_already_exists && item.downcast::<AgentToolTab>().is_none() {
-            self.close_items_on_item_open(window, cx);
+            // A background tab must not evict the item that still owns input.
+            let target = self.max_tabs.map(|limit| limit.get());
+            self.close_items_to_target_count(target, !activate, window, cx);
         }
 
         if item.buffer_kind(cx) == ItemBufferKind::Singleton
@@ -1868,12 +1934,6 @@ impl Pane {
             action.save_intent.unwrap_or(SaveIntent::Close),
             &|item_id| action.close_pinned || !pinned_item_ids.contains(&item_id),
         )
-    }
-
-    fn close_items_on_item_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.max_tabs.map(|m| m.get());
-        let protect_active_item = false;
-        self.close_items_to_target_count(target, protect_active_item, window, cx);
     }
 
     fn close_items_on_settings_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3738,11 +3798,6 @@ impl Pane {
             && workspace.panes().contains(&cx.entity())
             && !self.zoomed
         {
-            // Splitting can shrink a pane without activating a different tab.
-            // Respect manual scrolling until the user selects a tab again.
-            if !self.suppress_scroll {
-                self.update_active_tab(self.active_item_index);
-            }
             if workspace.panes().len() == 1 {
                 let split = render_split_menu(self, cx).into_any_element();
                 return tab_bar.end_child(workspace.render_agent_controls(window, Some(split)));
@@ -3820,19 +3875,24 @@ impl Pane {
                 cx,
             )
             .children(pinned_tabs.len().ne(&0).then(|| {
-                let max_scroll = self.tab_bar_scroll_handle.max_offset().x;
-                // We need to check both because offset returns delta values even when the scroll handle is not scrollable
-                let is_scrolled = self.tab_bar_scroll_handle.offset().x < px(0.);
-                // Avoid flickering when max_offset is very small (< 2px).
-                // The border adds 1-2px which can push max_offset back to 0, creating a loop.
-                let is_scrollable = max_scroll > px(2.0);
+                let is_scrolled = self.tab_bar_scroll_handle.max_offset().x > px(0.)
+                    && self.tab_bar_scroll_handle.offset().x < px(0.);
                 let has_active_unpinned_tab = self.active_item_index >= self.pinned_tab_count;
+                // Scroll state comes from the preceding frame. A layout border would
+                // resize the viewport a second time after restoring a split.
                 h_flex()
+                    .relative()
                     .children(pinned_tabs)
-                    .when(is_scrollable && is_scrolled, |this| {
-                        this.when(has_active_unpinned_tab, |this| this.border_r_2())
-                            .when(!has_active_unpinned_tab, |this| this.border_r_1())
-                            .border_color(cx.theme().colors().border)
+                    .when(is_scrolled, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(px(if has_active_unpinned_tab { 2. } else { 1. }))
+                                .bg(cx.theme().colors().border),
+                        )
                     })
             }))
             .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, cx));
@@ -3884,6 +3944,11 @@ impl Pane {
         tab_count: usize,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement {
+        // Focus-dependent buttons and splits can resize the strip without a tab change.
+        // GPUI checks the new bounds in prepaint and scrolls only if the tab no longer fits.
+        if !self.suppress_scroll && self.active_item_index < tab_count {
+            self.update_active_tab(self.active_item_index);
+        }
         h_flex()
             .id("unpinned tabs")
             .overflow_x_scroll()
@@ -4972,6 +5037,35 @@ impl ItemNavHistory {
         }
     }
 
+    pub fn push_position<D: 'static + Any + Send + Sync>(
+        &mut self,
+        data: D,
+        position: language::Point,
+        precise: bool,
+        cx: &mut App,
+    ) {
+        if self
+            .item
+            .upgrade()
+            .is_some_and(|item| item.include_in_nav_history())
+        {
+            let column = (precise
+                || matches!(
+                    self.history.mode(),
+                    NavigationMode::GoingBack | NavigationMode::GoingForward
+                ))
+            .then_some(position.column);
+            self.history.push_at(
+                Some(data),
+                self.item.clone(),
+                self.is_preview_item(),
+                Some(position.row),
+                column,
+                cx,
+            );
+        }
+    }
+
     pub fn navigation_entry(&self, data: Option<Arc<dyn Any + Send + Sync>>) -> NavigationEntry {
         NavigationEntry {
             item: self.item.clone(),
@@ -4979,6 +5073,8 @@ impl ItemNavHistory {
             timestamp: 0,
             is_preview: self.is_preview_item(),
             row: None,
+            column: None,
+            reveal_from: None,
         }
     }
 
@@ -5008,6 +5104,56 @@ impl ItemNavHistory {
 }
 
 impl NavHistory {
+    /// Move just the position recorded by the departing item. Replacing the
+    /// destination history would discard its earlier, unrelated navigation.
+    pub fn transfer_reveal(&self, destination: &Self, item_id: EntityId, cx: &mut App) {
+        if Arc::ptr_eq(&self.0, &destination.0)
+            || matches!(destination.mode(), NavigationMode::Disabled)
+        {
+            return;
+        }
+        let (mut entry, path, forward) = {
+            let mut history = self.0.lock();
+            let forward = match history.mode {
+                NavigationMode::GoingBack => true,
+                NavigationMode::Normal | NavigationMode::GoingForward => false,
+                _ => return,
+            };
+            let stack = if forward {
+                &mut history.forward_stack
+            } else {
+                &mut history.backward_stack
+            };
+            if stack.back().is_none_or(|entry| entry.item.id() != item_id) {
+                return;
+            }
+            let Some(entry) = stack.pop_back() else {
+                return;
+            };
+            let path = history.paths_by_item.get(&item_id).cloned();
+            history.did_update(cx);
+            (entry, path, forward)
+        };
+        let mut history = destination.0.lock();
+        entry.reveal_from = Some(history.pane.entity_id());
+        if let Some(path) = path {
+            history.paths_by_item.insert(item_id, path);
+        }
+        let stack = if forward {
+            &mut history.forward_stack
+        } else {
+            &mut history.backward_stack
+        };
+        stack.retain(|prior| {
+            prior.item.id() != item_id || prior.row != entry.row || prior.column != entry.column
+        });
+        if stack.len() >= MAX_NAVIGATION_HISTORY_LEN {
+            stack.pop_front();
+        }
+        stack.push_back(entry);
+        history.did_update(cx);
+    }
+
     pub fn for_each_entry(
         &self,
         cx: &App,
@@ -5095,11 +5241,24 @@ impl NavHistory {
         row: Option<u32>,
         cx: &mut App,
     ) {
+        self.push_at(data, item, is_preview, row, None, cx);
+    }
+
+    fn push_at<D: 'static + Any + Send + Sync>(
+        &mut self,
+        data: Option<D>,
+        item: Arc<dyn WeakItemHandle + Send + Sync>,
+        is_preview: bool,
+        row: Option<u32>,
+        column: Option<u32>,
+        cx: &mut App,
+    ) {
         let state = &mut *self.0.lock();
         let new_item_id = item.id();
 
-        let is_same_location =
-            |entry: &NavigationEntry| entry.item.id() == new_item_id && entry.row == row;
+        let is_same_location = |entry: &NavigationEntry| {
+            entry.item.id() == new_item_id && entry.row == row && entry.column == column
+        };
 
         match state.mode {
             NavigationMode::Disabled => {}
@@ -5117,6 +5276,8 @@ impl NavHistory {
                     timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
                     is_preview,
                     row,
+                    column,
+                    reveal_from: None,
                 });
                 state.forward_stack.clear();
             }
@@ -5132,6 +5293,8 @@ impl NavHistory {
                     timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
                     is_preview,
                     row,
+                    column,
+                    reveal_from: None,
                 });
             }
             NavigationMode::GoingForward => {
@@ -5148,6 +5311,8 @@ impl NavHistory {
                     timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
                     is_preview,
                     row,
+                    column,
+                    reveal_from: None,
                 });
             }
             NavigationMode::ClosingItem if is_preview => return,
@@ -5161,6 +5326,8 @@ impl NavHistory {
                     timestamp: state.next_timestamp.fetch_add(1, Ordering::SeqCst),
                     is_preview,
                     row,
+                    column,
+                    reveal_from: None,
                 });
             }
         }
@@ -5510,6 +5677,8 @@ mod tests {
             timestamp: 0,
             is_preview: false,
             row: None,
+            column: None,
+            reveal_from: None,
         };
         pane.update(cx, |pane, cx| {
             {
@@ -9009,6 +9178,183 @@ mod tests {
             assert!(!b.read(cx).is_dirty);
             assert!(!c.read(cx).is_dirty);
         });
+    }
+
+    fn assert_tab_visible(
+        selector: &'static str,
+        scroll: &ScrollHandle,
+        cx: &mut VisualTestContext,
+    ) {
+        let tab = cx.debug_bounds(selector).expect("active tab");
+        let visible = scroll.bounds();
+        assert!(
+            tab.size.width <= visible.size.width,
+            "fixture must fit one full tab"
+        );
+        assert!(
+            tab.left() >= visible.left() && tab.right() <= visible.right(),
+            "Active tab {tab:?} outside {visible:?} at {:?}",
+            scroll.offset()
+        );
+    }
+
+    #[gpui::test]
+    async fn pane_active_tab_returns_inside_toolbar_after_hidden_dock_focus(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(480.), px(632.)));
+        let pane = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| {
+                crate::dock::test::TestPanel::new(crate::dock::DockPosition::Bottom, 11, cx)
+            });
+            workspace.add_panel(panel, window, cx);
+            workspace.active_pane().clone()
+        });
+        for index in 0..12 {
+            add_labeled_item(&pane, &format!("item-{index}"), false, cx);
+        }
+        cx.deactivate_window();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .focus_panel::<crate::dock::test::TestPanel>(window, cx)
+                .expect("bottom panel");
+        });
+        cx.run_until_parked();
+        let scroll = pane.update_in(cx, |pane, window, cx| {
+            pane.activate_item(11, false, false, window, cx);
+            pane.tab_bar_scroll_handle.clone()
+        });
+        cx.run_until_parked();
+        let before = scroll.bounds();
+        assert_tab_visible("TAB-11", &scroll, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<crate::dock::test::TestPanel>(window, cx);
+            workspace.focus_center_pane(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            before.size.width > scroll.bounds().size.width,
+            "buttons should occupy space"
+        );
+        assert_tab_visible("TAB-11", &scroll, cx);
+        let tab = cx.debug_bounds("TAB-11").expect("active tab");
+        let plus = cx.debug_bounds("ICON-Plus").expect("new item");
+        assert!(tab.right() <= plus.left());
+    }
+
+    #[gpui::test]
+    async fn pane_active_tab_stays_visible_on_resize_until_manual_scroll(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        cx.simulate_resize(size(px(1480.), px(720.)));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        for index in 0..12 {
+            add_labeled_item(&pane, &format!("item-{index}"), false, cx);
+        }
+        let scroll = pane.update_in(cx, |pane, window, cx| {
+            pane.activate_item(11, true, true, window, cx);
+            pane.tab_bar_scroll_handle.clone()
+        });
+        cx.run_until_parked();
+        assert_eq!(scroll.offset().x, px(0.));
+        cx.simulate_resize(size(px(480.), px(632.)));
+        cx.run_until_parked();
+        assert!(scroll.max_offset().x > px(0.));
+        assert_tab_visible("TAB-11", &scroll, cx);
+        let position = scroll.bounds().center();
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(1600.), px(0.))),
+            ..Default::default()
+        });
+        assert!(pane.read_with(cx, |pane, _| pane.suppress_scroll));
+        assert_tab_visible("TAB-0", &scroll, cx);
+        let manual = scroll.offset();
+        for _ in 0..3 {
+            pane.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert_eq!(scroll.offset(), manual);
+            assert_tab_visible("TAB-0", &scroll, cx);
+        }
+        pane.update_in(cx, |pane, window, cx| {
+            pane.activate_item(11, true, true, window, cx)
+        });
+        cx.run_until_parked();
+        assert_tab_visible("TAB-11", &scroll, cx);
+        let restored = scroll.offset();
+        for _ in 0..3 {
+            pane.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            assert_eq!(scroll.offset(), restored);
+        }
+    }
+
+    #[gpui::test]
+    async fn pane_active_tab_follows_split_and_zoom_with_pinned_tabs(cx: &mut TestAppContext) {
+        init_test(cx);
+        for separate_row in [false, true] {
+            set_pinned_tabs_separate_row(cx, separate_row);
+            let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            cx.simulate_resize(size(px(1100.), px(720.)));
+            let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+            for index in 0..16 {
+                add_labeled_item(&pane, &format!("document-{index}"), false, cx);
+            }
+            let scroll = pane.update_in(cx, |pane, window, cx| {
+                pane.pin_tab_at(0, window, cx);
+                pane.pin_tab_at(1, window, cx);
+                pane.activate_item(14, true, true, window, cx);
+                pane.tab_bar_scroll_handle.clone()
+            });
+            cx.run_until_parked();
+            assert_tab_visible("TAB-14", &scroll, cx);
+            let full = scroll.bounds().size.width;
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.split_pane_without_focus(
+                    pane.clone(),
+                    crate::SplitDirection::Right,
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            let split = scroll.bounds().size.width;
+            assert!(split < full);
+            assert_tab_visible("TAB-14", &scroll, cx);
+            // PaneGroup applies p_2 and border_1 on both sides of the maximized pane.
+            let maximized_width = full - cx.update(|window, _| window.rem_size()) - px(2.);
+            assert!(maximized_width > split);
+            for maximized in [true, false] {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace.toggle_editor_zoom(&crate::ToggleEditorZoom, window, cx);
+                    assert_eq!(workspace.is_pane_maximized(), maximized);
+                });
+                cx.run_until_parked();
+                assert_eq!(pane.read_with(cx, |pane, _| pane.pinned_count()), 2);
+                assert_tab_visible("TAB-14", &scroll, cx);
+                let first = scroll.bounds();
+                let offset = scroll.offset();
+                assert_eq!(
+                    first.size.width,
+                    if maximized { maximized_width } else { split },
+                    "separate_row={separate_row} maximized={maximized} full={full:?} split={split:?}"
+                );
+                pane.update(cx, |_, cx| cx.notify());
+                cx.run_until_parked();
+                assert_tab_visible("TAB-14", &scroll, cx);
+                assert_eq!(scroll.bounds(), first);
+                assert_eq!(scroll.offset(), offset);
+            }
+        }
     }
 
     #[gpui::test]

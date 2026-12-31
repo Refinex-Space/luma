@@ -4,6 +4,22 @@ use smallvec::SmallVec;
 use crate::Tab;
 use crate::prelude::*;
 
+pub fn tool_window_header(label: impl Into<SharedString>, cx: &App) -> gpui::Stateful<Div> {
+    h_flex()
+        .id("tool-window-header")
+        .role(gpui::Role::Toolbar)
+        .aria_label(label.into())
+        .tab_group()
+        .flex_none()
+        .w_full()
+        .h(Tab::container_height(cx))
+        .pl_2()
+        .pr_1p5()
+        .gap_0p5()
+        .border_b_1()
+        .border_color(cx.theme().colors().border_variant)
+}
+
 #[derive(IntoElement, RegisterComponent)]
 pub struct TabBar {
     id: ElementId,
@@ -209,5 +225,95 @@ impl Component for TabBar {
                 ),
             ])
             .into_any_element()
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, point, size};
+    use serde::Deserialize;
+
+    struct ToolbarFixture {
+        clicks: usize,
+        disabled: bool,
+    }
+
+    impl Render for ToolbarFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex().size_full().child(
+                tool_window_header("Inspection tools", cx)
+                    .child(
+                        IconButton::toolbar("check", IconName::ListTodo, "Inspect")
+                            .disabled(self.disabled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clicks += 1;
+                                this.disabled = true;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        IconButton::toolbar("next", IconName::ChevronDown, "Next")
+                            .disabled(true)
+                            .aria_description("No more results"),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn toolbar_density_hitbox_and_accessibility(cx: &mut TestAppContext) {
+        #[derive(Deserialize)]
+        struct Tree {
+            nodes: std::collections::HashMap<String, Node>,
+        }
+        #[derive(Deserialize)]
+        struct Node {
+            aria: Attributes,
+        }
+        #[derive(Deserialize)]
+        struct Attributes {
+            role: String,
+            label: Option<String>,
+            description: Option<String>,
+        }
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (view, cx) = cx.add_window_view(|_, _| ToolbarFixture {
+            clicks: 0,
+            disabled: false,
+        });
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("ICON-ListTodo").expect("inspect control");
+        let extent = cx.update(|window, cx| DynamicSpacing::Base24.rems(cx) * window.rem_size());
+        assert_eq!(bounds.size, size(extent, extent));
+        for position in [bounds.origin + point(px(2.), px(2.)), bounds.center()] {
+            cx.simulate_click(position, Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(view.read_with(&*cx, |view, _| view.clicks), 1);
+            assert_eq!(cx.debug_bounds("ICON-ListTodo"), Some(bounds));
+        }
+        cx.update(|window, _| {
+            let json = window.debug_a11y_tree_json().expect("accessibility tree");
+            let tree: Tree = settings::parse_json_with_comments(&json).expect("toolbar tree");
+            for (role, label, description) in [
+                ("Toolbar", "Inspection tools", None),
+                ("Button", "Inspect", Some(crate::t("Unavailable"))),
+                ("Button", "Next", Some("No more results")),
+            ] {
+                let node = tree
+                    .nodes
+                    .values()
+                    .find(|node| {
+                        node.aria.role == role && node.aria.label.as_deref() == Some(label)
+                    })
+                    .expect(label);
+                assert_eq!(node.aria.description.as_deref(), description);
+            }
+        });
     }
 }

@@ -100,6 +100,13 @@ struct PendingUpdateMatches {
     _task: Task<Result<()>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PickerState {
+    Active,
+    Dismissed,
+    Retired,
+}
+
 #[derive(Clone, Copy)]
 enum Presentation {
     /// A self-contained modal: draws its own elevated background and dismisses
@@ -121,6 +128,18 @@ fn default_shape_for_layout(hidden: shape::Centered, layout: preview::Layout) ->
     match layout {
         preview::Layout::Hidden => hidden,
         preview::Layout::Right | preview::Layout::Below => shape::Centered::default(),
+    }
+}
+
+fn explicit_preview_shape(window: &Window) -> shape::Centered {
+    let viewport = window.viewport_size();
+    let rem = window.rem_size();
+    let width = (viewport.width * 0.94).min(rems(68.).to_pixels(rem));
+    let preview_width = (width - rems(26.).to_pixels(rem)).max(width * 0.55);
+    shape::Centered {
+        width: RelativeWidth::from_pixels(width, window),
+        height: RelativeHeight::viewport(0.7),
+        preview_size: shape::ViewportFraction::from_width_pixels(preview_width, window),
     }
 }
 
@@ -150,6 +169,7 @@ pub struct Picker<D: PickerDelegate> {
     /// picker open while that menu has focus.
     actions_menu_handle: PopoverMenuHandle<ContextMenu>,
     reopenable: bool,
+    state: PickerState,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -169,6 +189,13 @@ pub trait PickerDelegate: Sized + 'static {
     fn name() -> &'static str;
     fn match_count(&self) -> usize;
     fn selected_index(&self) -> usize;
+
+    /// Change this when the same index can represent a different target.
+    /// Ordinary repaints must keep the revision of a pending click.
+    fn match_revision(&self) -> Option<usize> {
+        None
+    }
+
     fn separators_after_indices(&self) -> Vec<usize> {
         Vec::new()
     }
@@ -368,6 +395,12 @@ pub trait PickerDelegate: Sized + 'static {
 
     fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<PreviewUpdate> {
         None
+    }
+
+    /// A command explicitly requesting a preview can reveal a hidden pane for
+    /// this invocation without writing to the shared picker's layout settings.
+    fn show_preview_on_open(&self) -> bool {
+        false
     }
 
     /// Called on the delegate when opening a preview to the side. Delegates can
@@ -592,11 +625,15 @@ impl<D: PickerDelegate> Picker<D> {
         cx: &mut Context<Self>,
     ) -> Self {
         let element_container = Self::create_element_container(container);
+        let explicit_preview = preview.is_some() && delegate.show_preview_on_open();
         if let Some(preview) = &mut preview {
             preview.layout = persistence::load_last_preview_layout(D::name(), cx)
                 .log_err()
                 .flatten()
                 .unwrap_or_default();
+            if preview.layout == PreviewLayout::Hidden && explicit_preview {
+                preview.layout = PreviewLayout::Right;
+            }
         };
         let has_preview = preview.is_some();
         let persisted_shape =
@@ -629,10 +666,11 @@ impl<D: PickerDelegate> Picker<D> {
             preview,
             shape_loaded_from_persistence: persisted_shape.is_some(),
             shape: persisted_shape.unwrap_or_else(|| {
-                shape::Shape::HorizontallyCentered(default_shape_for_layout(
-                    default_shape,
-                    initial_layout,
-                ))
+                shape::Shape::HorizontallyCentered(if explicit_preview {
+                    explicit_preview_shape(window)
+                } else {
+                    default_shape_for_layout(default_shape, initial_layout)
+                })
             }),
             default_shape,
             show_scrollbar: false,
@@ -644,6 +682,7 @@ impl<D: PickerDelegate> Picker<D> {
             size_bounds,
             actions_menu_handle: PopoverMenuHandle::default(),
             reopenable: true,
+            state: PickerState::Active,
         };
         // give delegate the initial preview layout
         this.delegate
@@ -668,6 +707,20 @@ impl<D: PickerDelegate> Picker<D> {
                 ElementContainer::List(ListState::new(0, gpui::ListAlignment::Top, px(1000.)))
             }
         }
+    }
+
+    /// Sets the minimum readable sizes for a preview picker. These also
+    /// determine when a side-by-side preview must move below the results.
+    pub fn preview_minimums(
+        mut self,
+        results: gpui::Size<Rems>,
+        preview: gpui::Size<Rems>,
+    ) -> Self {
+        if self.preview.is_some() {
+            self.size_bounds.min_results = results;
+            self.size_bounds.min_preview = preview;
+        }
+        self
     }
 
     /// Overrides the width the picker opens at (and resets to). Plain pickers
@@ -747,6 +800,27 @@ impl<D: PickerDelegate> Picker<D> {
         self
     }
 
+    /// Permanently closes a picker whose source is no longer valid, including
+    /// one that was already dismissed and retained by the modal layer.
+    pub fn retire(&mut self, cx: &mut Context<Self>) {
+        if self.state == PickerState::Retired {
+            return;
+        }
+        self.state = PickerState::Retired;
+        self.confirm_on_update = None;
+        self.pending_update_matches = None;
+        if self.reopenable {
+            self.reopenable = false;
+            workspace::deregister_reopenable_picker(&self.focus_handle(cx), cx);
+        }
+        if let Some(preview) = self.preview.take() {
+            preview.clear(cx);
+        }
+        self.actions_menu_handle.hide(cx);
+        cx.emit(DismissEvent);
+        cx.notify();
+    }
+
     /// Presents the picker as embedded inside a larger container that provides
     /// its own chrome and dismissal, rather than the default self-contained
     /// modal. Use [`popover`](Self::popover) instead for menu-attached pickers.
@@ -806,6 +880,9 @@ impl<D: PickerDelegate> Picker<D> {
     }
 
     pub fn set_hovered_index(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state != PickerState::Active {
+            return;
+        }
         let match_count = self.delegate.match_count();
         if match_count == 0 {
             return;
@@ -846,6 +923,9 @@ impl<D: PickerDelegate> Picker<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state == PickerState::Retired {
+            return;
+        }
         let match_count = self.delegate.match_count();
         if match_count == 0 {
             return;
@@ -884,7 +964,7 @@ impl<D: PickerDelegate> Picker<D> {
         self.delegate.set_selected_index(ix, window, cx);
         let current_index = self.delegate.selected_index();
 
-        if previous_index != current_index {
+        if previous_index != current_index && self.state == PickerState::Active {
             if let Some(action) = self.delegate.selected_index_changed(ix, window, cx) {
                 action(window, cx);
             }
@@ -979,12 +1059,27 @@ impl<D: PickerDelegate> Picker<D> {
     }
 
     pub fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.delegate.should_dismiss() {
+        if self.state == PickerState::Active && self.delegate.should_dismiss() {
+            self.suspend(cx);
             self.select_instead_of_open = false;
             self.delegate.clear_selection(cx);
             self.delegate.dismissed(window, cx);
             cx.emit(DismissEvent);
         }
+    }
+
+    fn suspend(&mut self, cx: &mut Context<Self>) {
+        if self.state != PickerState::Active {
+            return;
+        }
+        // The modal can reopen with the same query. Let its filter finish,
+        // but never carry an Enter press across dismissal.
+        self.state = PickerState::Dismissed;
+        self.confirm_on_update = None;
+        if let Some(preview) = &mut self.preview {
+            preview.clear(cx);
+        }
+        cx.notify();
     }
 
     fn toggle_multi_select(
@@ -1024,6 +1119,9 @@ impl<D: PickerDelegate> Picker<D> {
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state != PickerState::Active {
+            return;
+        }
         if self.pending_update_matches.is_some()
             && !self.delegate.finalize_update_matches(
                 self.query(cx),
@@ -1045,6 +1143,9 @@ impl<D: PickerDelegate> Picker<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state != PickerState::Active {
+            return;
+        }
         if self.pending_update_matches.is_some()
             && !self.delegate.finalize_update_matches(
                 self.query(cx),
@@ -1060,7 +1161,9 @@ impl<D: PickerDelegate> Picker<D> {
     }
 
     fn confirm_input(&mut self, input: &ConfirmInput, window: &mut Window, cx: &mut Context<Self>) {
-        self.delegate.confirm_input(input.secondary, window, cx);
+        if self.state == PickerState::Active {
+            self.delegate.confirm_input(input.secondary, window, cx);
+        }
     }
 
     fn confirm_completion(
@@ -1141,7 +1244,7 @@ impl<D: PickerDelegate> Picker<D> {
     ) {
         cx.stop_propagation();
         window.prevent_default();
-        if !self.delegate.can_select(ix, window, cx) {
+        if self.state != PickerState::Active || !self.delegate.can_select(ix, window, cx) {
             return;
         }
         self.set_selected_index(ix, None, false, window, cx);
@@ -1155,6 +1258,9 @@ impl<D: PickerDelegate> Picker<D> {
     }
 
     fn do_confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state != PickerState::Active {
+            return;
+        }
         if self.delegate.supports_multi_select() && self.delegate.selected_item_count() > 0 {
             self.select_instead_of_open = false;
             self.delegate.confirm_multi(secondary, window, cx);
@@ -1234,6 +1340,9 @@ impl<D: PickerDelegate> Picker<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state == PickerState::Retired {
+            return;
+        }
         let delegate_pending_update_matches = self.delegate.update_matches(query, window, cx);
 
         self.matches_updated(scroll_behavior, window, cx);
@@ -1246,14 +1355,14 @@ impl<D: PickerDelegate> Picker<D> {
         self.pending_update_matches = Some(PendingUpdateMatches {
             delegate_update_matches: Some(delegate_pending_update_matches),
             _task: cx.spawn_in(window, async move |this, cx| {
-                let delegate_pending_update_matches = this.update(cx, |this, _| {
+                let Some(delegate_pending_update_matches) = this.update(cx, |this, _| {
                     this.pending_update_matches
                         .as_mut()
-                        .unwrap()
-                        .delegate_update_matches
-                        .take()
-                        .unwrap()
-                })?;
+                        .and_then(|pending| pending.delegate_update_matches.take())
+                })?
+                else {
+                    return Ok(());
+                };
                 delegate_pending_update_matches.await;
                 this.update_in(cx, |this, window, cx| {
                     this.matches_updated(scroll_behavior, window, cx);
@@ -1272,12 +1381,6 @@ impl<D: PickerDelegate> Picker<D> {
         cx: &mut Context<Self>,
     ) {
         let match_count = self.delegate.match_count();
-        if match_count == 0
-            && let Some(preview) = &mut self.preview
-        {
-            preview.clear(cx)
-        }
-
         match &mut self.element_container {
             ElementContainer::List(state) => match scroll_behavior {
                 ScrollBehavior::RevealSelected => {
@@ -1305,11 +1408,15 @@ impl<D: PickerDelegate> Picker<D> {
     }
 
     fn update_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(preview) = &mut self.preview
+        if self.state == PickerState::Active
+            && let Some(preview) = &mut self.preview
             && preview.layout != preview::Layout::Hidden
-            && let Some(update) = self.delegate.try_get_preview_data_for_match(cx)
         {
-            preview.update(update, window, cx);
+            if let Some(update) = self.delegate.try_get_preview_data_for_match(cx) {
+                preview.update(update, window, cx);
+            } else {
+                preview.clear(cx);
+            }
         }
     }
 
@@ -1383,9 +1490,16 @@ impl<D: PickerDelegate> Picker<D> {
         let use_fallback_indicator =
             multi_select_active && selectable && item_with_checkbox.is_none();
         let focus_handle = self.focus_handle(cx);
+        let revision = self.delegate.match_revision();
+        // GPUI stores a pending pointer press under the outer element's ID.
+        // The release can also arrive after a refresh but before the next paint.
+        let row_id = match revision {
+            Some(revision) => ElementId::named_usize(format!("item-{revision}"), ix),
+            None => ("item", ix).into(),
+        };
 
         div()
-            .id(("item", ix))
+            .id(row_id)
             .when(selectable, |this| this.cursor_pointer())
             .when(use_fallback_indicator, |this| {
                 this.hover(|s| s.bg(cx.theme().colors().ghost_element_hover))
@@ -1432,23 +1546,38 @@ impl<D: PickerDelegate> Picker<D> {
                 })
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.handle_click(ix, event.modifiers().secondary(cx), window, cx)
+                if this.delegate.match_revision() == revision {
+                    this.handle_click(ix, event.modifiers().secondary(cx), window, cx)
+                }
             }))
-            // As of this writing, GPUI intercepts `ctrl-[mouse-event]`s on macOS
-            // and produces right mouse button events. This matches platforms norms
-            // but means that UIs which depend on holding ctrl down (such as the tab
-            // switcher) can't be clicked on. Hence, this handler.
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-                    // We specifically want to use the platform key here, as
-                    // ctrl will already be held down for the tab switcher.
-                    this.handle_click(ix, event.modifiers.platform, window, cx)
-                }),
+            // macOS translates Ctrl-click to a right click. Pair both ends of
+            // this gesture for revisioned rows, retaining the tab switcher's
+            // existing mouse-up behavior when Ctrl is already held.
+            .when_else(
+                revision.is_some(),
+                |row| {
+                    row.on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if let ClickEvent::Mouse(event) = event
+                            && event.down.button == MouseButton::Right
+                            && event.up.button == MouseButton::Right
+                            && this.delegate.match_revision() == revision
+                        {
+                            this.handle_click(ix, event.up.modifiers.platform, window, cx)
+                        }
+                    }))
+                },
+                |row| {
+                    row.on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                            this.handle_click(ix, event.modifiers.platform, window, cx)
+                        }),
+                    )
+                },
             )
             .when(self.delegate.select_on_hover(), |this| {
                 this.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-                    if *hovered {
+                    if *hovered && this.delegate.match_revision() == revision {
                         this.set_hovered_index(ix, window, cx);
                         cx.notify();
                     }
@@ -1639,6 +1768,27 @@ impl<D: PickerDelegate> Picker<D> {
             });
         self.delegate
             .preview_layout_changed(matches!(layout, preview::Layout::Right));
+        if self.preview_layout_rendered(window) == Some(preview::Layout::Below) {
+            // The list's current height still covers the old viewport. Wait
+            // for the preview to take its space before revealing the selection.
+            // A hidden window may never render the next frame. Its callback
+            // must not retain a picker whose source has been revoked.
+            let picker = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let Some(picker) = picker.upgrade() else {
+                    return;
+                };
+                picker.update(cx, |picker, cx| {
+                    if picker.state == PickerState::Active {
+                        let selected = picker.delegate.selected_index();
+                        if selected < picker.delegate.match_count() {
+                            picker.scroll_to_item_index(selected);
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        }
         cx.notify();
     }
 }
@@ -1656,6 +1806,8 @@ mod tests {
         confirmed_index: Rc<Cell<Option<usize>>>,
         confirmations: Vec<(usize, bool)>,
         match_update: Option<(Duration, usize)>,
+        preview_available: bool,
+        show_preview_on_open: bool,
         supports_multi_select: bool,
         selected_items: Vec<usize>,
         multi_confirmed: Rc<Cell<Option<Vec<usize>>>>,
@@ -1669,6 +1821,8 @@ mod tests {
                 confirmed_index: Rc::new(Cell::new(None)),
                 confirmations: Vec::new(),
                 match_update: None,
+                preview_available: true,
+                show_preview_on_open: false,
                 supports_multi_select: false,
                 selected_items: Vec::new(),
                 multi_confirmed: Rc::new(Cell::new(None)),
@@ -1686,6 +1840,10 @@ mod tests {
 
         fn name() -> &'static str {
             "test"
+        }
+
+        fn show_preview_on_open(&self) -> bool {
+            self.show_preview_on_open
         }
 
         fn match_count(&self) -> usize {
@@ -1790,6 +1948,9 @@ mod tests {
         fn dismissed(&mut self, _window: &mut Window, _cx: &mut Context<Picker<Self>>) {}
 
         fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<PreviewUpdate> {
+            if !self.preview_available {
+                return None;
+            }
             let selected_index = self.selected_index;
             Some(PreviewUpdate::message(HighlightedText {
                 text: SharedString::from(format!("Item {selected_index}")),
@@ -1815,11 +1976,245 @@ mod tests {
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
+            // TestDelegate shares a persistence key. A previous picker may have
+            // left its preview visible, changing the next test's first frame.
+            cx.set_global(db::AppDatabase::test_new());
             let store = settings::SettingsStore::test(cx);
             cx.set_global(store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             editor::init(cx);
         });
+    }
+
+    #[gpui::test]
+    async fn test_picker_cancel_during_filter_does_not_confirm_on_reopen(cx: &mut TestAppContext) {
+        init_test(cx);
+        for secondary in [false, true] {
+            let (layer, cx) = cx.add_window_view(|_, _| workspace::ModalLayer::new());
+            let updates = Arc::new(Mutex::new(Vec::new()));
+            let picker = layer.update_in(cx, |layer, window, cx| {
+                layer.toggle_modal(window, cx, |window, cx| {
+                    Picker::uniform_list_with_preview(
+                        TestDelegate::new(vec![true, true, true]),
+                        Arc::new(TestPreview(updates.clone())),
+                        window,
+                        cx,
+                    )
+                });
+                layer
+                    .active_modal::<Picker<TestDelegate>>()
+                    .expect("visible picker")
+            });
+            cx.run_until_parked();
+            picker.update_in(cx, |picker, window, cx| {
+                picker.set_preview_layout(PreviewLayout::Right, window, cx);
+                picker.delegate.match_update = Some((Duration::from_millis(50), 2));
+                picker.set_query("Item 2", window, cx);
+            });
+            cx.run_until_parked();
+            if secondary {
+                cx.dispatch_action(menu::SecondaryConfirm);
+            } else {
+                cx.dispatch_action(menu::Confirm);
+            }
+            picker.read_with(cx, |picker, _| {
+                assert_eq!(picker.confirm_on_update, Some(secondary))
+            });
+            cx.dispatch_action(menu::Cancel);
+            cx.run_until_parked();
+            layer.read_with(cx, |layer, _| assert!(!layer.has_active_modal()));
+            updates.lock().expect("preview log").clear();
+            cx.executor().advance_clock(Duration::from_millis(50));
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, cx| {
+                assert!(
+                    picker.delegate.confirmations.is_empty(),
+                    "cancelled confirm escaped"
+                );
+                assert_eq!(picker.delegate.selected_index, 2);
+                assert_eq!(picker.query(cx), "Item 2");
+            });
+            assert!(
+                updates.lock().expect("preview log").is_empty(),
+                "updated while hidden"
+            );
+            layer.update_in(cx, |layer, window, cx| {
+                assert!(layer.reveal_stashed_modal(window, cx));
+                assert_eq!(
+                    layer.active_modal::<Picker<TestDelegate>>().as_ref(),
+                    Some(&picker)
+                );
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                updates
+                    .lock()
+                    .expect("preview log")
+                    .last()
+                    .map(|text| text.as_ref()),
+                Some("Item 2")
+            );
+            cx.dispatch_action(menu::Confirm);
+            picker.read_with(cx, |picker, _| {
+                assert_eq!(picker.delegate.confirmations, vec![(2, false)])
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_picker_retirement_releases_active_and_stashed_results(cx: &mut TestAppContext) {
+        init_test(cx);
+        for hidden in [false, true] {
+            let (layer, cx) = cx.add_window_view(|_, _| workspace::ModalLayer::new());
+            let preview = Arc::new(TestPreview(Arc::new(Mutex::new(Vec::new()))));
+            let backend = Arc::downgrade(&preview);
+            let picker = layer.update_in(cx, |layer, window, cx| {
+                layer.toggle_modal(window, cx, |window, cx| {
+                    Picker::uniform_list_with_preview(
+                        TestDelegate::new(vec![true, true]),
+                        preview,
+                        window,
+                        cx,
+                    )
+                });
+                layer
+                    .active_modal::<Picker<TestDelegate>>()
+                    .expect("visible picker")
+            });
+            cx.run_until_parked();
+            picker.update_in(cx, |picker, window, cx| {
+                picker.set_preview_layout(PreviewLayout::Below, window, cx);
+                picker.delegate.match_update = Some((Duration::from_millis(30), 1));
+                picker.set_query("Item 1", window, cx);
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(menu::Confirm);
+            picker.read_with(cx, |picker, _| {
+                assert_eq!(picker.confirm_on_update, Some(false))
+            });
+            if hidden {
+                cx.dispatch_action(menu::Cancel);
+                cx.run_until_parked();
+                layer.update_in(cx, |layer, window, cx| {
+                    layer.toggle_modal(window, cx, |window, cx| {
+                        Picker::uniform_list(TestDelegate::new(vec![true]), window, cx)
+                            .reopenable(false, cx)
+                    });
+                    assert!(!layer.reveal_stashed_modal(window, cx));
+                });
+                cx.run_until_parked();
+            }
+            picker.update(cx, |picker, cx| {
+                picker.retire(cx);
+                picker.retire(cx);
+            });
+            cx.executor().advance_clock(Duration::from_millis(30));
+            cx.run_until_parked();
+            picker.update_in(cx, |picker, window, cx| {
+                picker.refresh(window, cx);
+                picker.confirm(&menu::Confirm, window, cx);
+                assert!(picker.delegate.confirmations.is_empty());
+                assert_eq!(picker.delegate.selected_index, 0);
+                assert!(picker.confirm_on_update.is_none());
+                assert!(picker.pending_update_matches.is_none());
+                assert!(picker.preview.is_none());
+            });
+            assert!(backend.upgrade().is_none());
+            let retired = picker.downgrade();
+            layer.read_with(cx, |layer, _| {
+                assert_eq!(layer.has_active_modal(), hidden);
+                assert_ne!(
+                    layer.active_modal::<Picker<TestDelegate>>().as_ref(),
+                    Some(&picker)
+                );
+            });
+            drop(picker);
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+            assert!(
+                retired.upgrade().is_none(),
+                "retired delegate retained in layer, hidden={hidden}"
+            );
+            layer.update_in(cx, |layer, window, cx| {
+                if hidden {
+                    let current = layer
+                        .active_modal::<Picker<TestDelegate>>()
+                        .expect("other modal");
+                    assert!(current.focus_handle(cx).is_focused(window));
+                    assert!(layer.hide_modal(window, cx));
+                }
+                assert!(!layer.has_active_modal());
+                assert!(!layer.reveal_stashed_modal(window, cx));
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_picker_retirement_ignores_input_from_the_old_frame(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            Picker::uniform_list(TestDelegate::new(vec![true, true]), window, cx)
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            picker.retire(cx);
+            picker.handle_click(1, false, window, cx);
+            picker.set_hovered_index(1, window, cx);
+            assert_eq!(picker.delegate.selected_index, 0);
+            assert!(picker.delegate.confirmations.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_modal_layer_rechecks_stashed_picker_registration(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (layer, cx) = cx.add_window_view(|_, _| workspace::ModalLayer::new());
+        layer.update_in(cx, |layer, window, cx| {
+            layer.toggle_modal(window, cx, |window, cx| {
+                Picker::uniform_list(TestDelegate::new(vec![true]), window, cx)
+            });
+        });
+        cx.run_until_parked();
+        layer.update_in(cx, |layer, window, cx| {
+            let picker = layer
+                .active_modal::<Picker<TestDelegate>>()
+                .expect("visible picker");
+            let focus = picker.focus_handle(cx);
+            assert!(layer.hide_modal(window, cx));
+            workspace::deregister_reopenable_picker(&focus, cx);
+            assert!(
+                !layer.reveal_stashed_modal(window, cx),
+                "revoked picker reopened"
+            );
+            assert!(!layer.has_active_modal());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_picker_missing_preview_drops_the_previous_location(cx: &mut TestAppContext) {
+        init_test(cx);
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            Picker::uniform_list_with_preview(
+                TestDelegate::new(vec![true, true]),
+                Arc::new(TestPreview(updates.clone())),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_preview_layout(PreviewLayout::Right, window, cx);
+            picker.delegate.preview_available = false;
+            picker.set_selected_index(1, None, true, window, cx);
+        });
+        assert_eq!(
+            *updates.lock().expect("preview log"),
+            vec![SharedString::from("Item 0"), SharedString::from("cleared")],
+        );
     }
 
     #[gpui::test]
@@ -1935,6 +2330,86 @@ mod tests {
                 picker.delegate.selected_index(),
                 0,
                 "select_previous should skip non-selectable item at index 1"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn explicit_preview_does_not_change_the_next_pickers_preference(cx: &mut TestAppContext) {
+        init_test(cx);
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            let mut delegate = TestDelegate::new(vec![true]);
+            delegate.show_preview_on_open = true;
+            Picker::list_with_preview(delegate, Arc::new(TestPreview(updates.clone())), window, cx)
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            assert_eq!(picker.preview_layout(), Some(PreviewLayout::Right));
+            let layout = picker
+                .preview_layout_rendered(window)
+                .expect("visible preview");
+            let width = picker
+                .shape
+                .preview_width(layout, &picker.size_bounds, window);
+            assert!(width > picker.results_width(window));
+            picker.shape.set_initial_width(rems(24.));
+            assert_eq!(
+                picker.preview_layout_rendered(window),
+                Some(PreviewLayout::Below)
+            );
+            assert_eq!(
+                updates.lock().expect("preview events").last(),
+                Some(&SharedString::from("Item 0"))
+            );
+            let ordinary = cx.new(|cx| {
+                Picker::list_with_preview(
+                    TestDelegate::new(vec![true]),
+                    Arc::new(TestPreview(updates.clone())),
+                    window,
+                    cx,
+                )
+            });
+            assert_eq!(
+                ordinary.read(cx).preview_layout(),
+                Some(PreviewLayout::Hidden)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn narrow_source_preview_moves_below_without_changing_preference(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            Picker::list_with_preview(
+                TestDelegate::new(vec![true, true]),
+                Arc::new(TestPreview(Arc::new(Mutex::new(Vec::new())))),
+                window,
+                cx,
+            )
+            .preview_minimums(
+                gpui::size(rems(20.), rems(18.)),
+                gpui::size(rems(18.), rems(8.)),
+            )
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_preview_layout(preview::Layout::Right, window, cx);
+            picker
+                .shape
+                .set_initial_width(RelativeWidth::rems(rems(26.)));
+            assert_eq!(
+                picker.preview_layout_rendered(window),
+                Some(preview::Layout::Below)
+            );
+            assert_eq!(picker.preview_layout(), Some(preview::Layout::Right));
+            picker
+                .shape
+                .set_initial_width(RelativeWidth::rems(rems(50.)));
+            assert_eq!(
+                picker.preview_layout_rendered(window),
+                Some(preview::Layout::Right)
             );
         });
     }
@@ -2114,10 +2589,21 @@ mod tests {
 
         fn adjust_to_new_size(&self, _: &mut Window, _: &mut App) {}
 
-        fn clear(&self, _: &mut App) {}
+        fn clear(&self, _: &mut App) {
+            self.0.lock().expect("preview log").push("cleared".into());
+        }
     }
 }
 
 impl<D: PickerDelegate> EventEmitter<DismissEvent> for Picker<D> {}
-impl<D: PickerDelegate> ModalView for Picker<D> {}
+impl<D: PickerDelegate> ModalView for Picker<D> {
+    fn on_before_dismiss(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> workspace::DismissDecision {
+        self.suspend(cx);
+        workspace::DismissDecision::Dismiss(true)
+    }
+}
 impl<D: PickerDelegate> ui::FluentBuilder for Picker<D> {}

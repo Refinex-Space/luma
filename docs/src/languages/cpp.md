@@ -97,7 +97,7 @@ PointerAlignment: Left
 
 See [Clang-Format Style Options](https://clang.llvm.org/docs/ClangFormatStyleOptions.html) for a complete list of options.
 
-You can trigger formatting via {#kb editor::Format} or the {#action editor::Format} action from the command palette or by enabling format on save.
+You can trigger formatting via {#kb editor::Format} or the {#action editor::Format} action from **Find Action** or by enabling format on save.
 
 Configure formatting in Settings ({#kb zed::OpenSettings}) under Languages > C++, or add to your settings file:
 
@@ -177,7 +177,7 @@ Automatically dims inactive sections of code due to preprocessor directives, suc
 ### Switch Between Source and Header Files
 
 Allows switching between corresponding C++ source files (e.g., `.cpp`) and header files (e.g., `.h`)
-by running the command {#action editor::SwitchSourceHeader} from the command palette or by setting
+by running the command {#action editor::SwitchSourceHeader} from **Find Action** or by setting
 a keybinding for the `editor::SwitchSourceHeader` action.
 
 ```json [keymap]

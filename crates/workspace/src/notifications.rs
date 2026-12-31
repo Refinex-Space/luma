@@ -8,13 +8,12 @@ use gpui::{
     TextStyleRefinement, UnderlineStyle, WeakEntity,
 };
 use markdown::{CopyButtonVisibility, Markdown, MarkdownElement, MarkdownStyle};
-use parking_lot::Mutex;
 use project::{LanguageServerPromptRequest, project_settings::ProjectSettings};
 use settings::Settings;
 use theme_settings::ThemeSettings;
 
 use std::ops::Deref;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::{any::TypeId, time::Duration};
 use ui::{CopyButton, LabelLike, SplitButton, SplitButtonStyle, TintColor, Tooltip, prelude::*};
 use util::ResultExt;
@@ -690,14 +689,10 @@ impl Workspace {
     }
 
     pub fn show_initial_notifications(&mut self, cx: &mut Context<Self>) {
-        // Allow absence of the global so that tests don't need to initialize it.
-        let app_notifications = GLOBAL_APP_NOTIFICATIONS
-            .lock()
-            .app_notifications
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        for (id, build_notification) in app_notifications {
+        let Some(notifications) = cx.try_global::<AppNotifications>() else {
+            return;
+        };
+        for (id, build_notification) in notifications.app_notifications.clone() {
             self.show_notification_without_handling_dismiss_events(&id, cx, |cx| {
                 build_notification(cx)
             });
@@ -1981,19 +1976,17 @@ pub mod simple_message_notification {
     }
 }
 
-static GLOBAL_APP_NOTIFICATIONS: LazyLock<Mutex<AppNotifications>> = LazyLock::new(|| {
-    Mutex::new(AppNotifications {
-        app_notifications: Vec::new(),
-    })
-});
-
-/// Stores app notifications so that they can be shown in new workspaces.
+/// Builders may capture GPUI entities. New workspaces can only reuse them
+/// within the App that owns those entities.
+#[derive(Default)]
 struct AppNotifications {
     app_notifications: Vec<(
         NotificationId,
         Arc<dyn Fn(&mut Context<Workspace>) -> AnyView + Send + Sync>,
     )>,
 }
+
+impl gpui::Global for AppNotifications {}
 
 impl AppNotifications {
     pub fn insert(
@@ -2046,8 +2039,7 @@ pub fn show_app_notification<V: Notification + 'static>(
             });
 
         // Store the notification so that new workspaces also receive it.
-        GLOBAL_APP_NOTIFICATIONS
-            .lock()
+        cx.default_global::<AppNotifications>()
             .insert(id.clone(), build_notification.clone());
 
         for window in cx.windows() {
@@ -2074,7 +2066,7 @@ pub fn dismiss_app_notification(id: &NotificationId, cx: &mut App) {
     let id = id.clone();
     // Defer notification dismissal so that windows on the stack can be returned to GPUI
     cx.defer(move |cx| {
-        GLOBAL_APP_NOTIFICATIONS.lock().remove(&id);
+        cx.default_global::<AppNotifications>().remove(&id);
         for window in cx.windows() {
             if let Some(multi_workspace) = window.downcast::<MultiWorkspace>() {
                 let id = id.clone();
@@ -2272,6 +2264,52 @@ mod tests {
     use crate::tests::init_test;
 
     use super::*;
+
+    #[gpui::test]
+    async fn app_notifications_belong_to_their_gpui_app(
+        first: &mut TestAppContext,
+        second: &mut TestAppContext,
+    ) {
+        struct KeymapWarning;
+        let id = NotificationId::unique::<KeymapWarning>();
+        init_test(first);
+        init_test(second);
+        let open = async |cx: &mut TestAppContext| {
+            let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+            let (multi, window) =
+                cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+            window.run_until_parked();
+            multi.read_with(&*window, |multi, _| multi.workspace().clone())
+        };
+        let publish = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                show_app_notification(id.clone(), cx, |cx| {
+                    cx.new(|cx| simple_message_notification::MessageNotification::new("Keymap", cx))
+                })
+            });
+            cx.run_until_parked();
+        };
+        let visible = |workspace: &Entity<Workspace>, cx: &TestAppContext| {
+            workspace.read_with(cx, |workspace, _| workspace.has_notification(&id))
+        };
+        publish(first);
+        let original = open(first).await;
+        let unrelated = open(second).await;
+        assert!(visible(&original, first));
+        assert!(!visible(&unrelated, second));
+        publish(second);
+        let another = open(first).await;
+        assert!(visible(&another, first));
+        assert!(visible(&unrelated, second));
+        first.update(|cx| dismiss_app_notification(&id, cx));
+        first.run_until_parked();
+        assert!(!visible(&original, first));
+        assert!(!visible(&another, first));
+        assert!(!visible(&open(first).await, first));
+        assert!(visible(&unrelated, second));
+        assert!(visible(&open(second).await, second));
+        second.update(|cx| dismiss_app_notification(&id, cx));
+    }
 
     #[gpui::test]
     async fn resource_approval_routes_to_originating_project(cx: &mut TestAppContext) {

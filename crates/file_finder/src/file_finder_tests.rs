@@ -21,6 +21,36 @@ fn init_logger() {
     zlog::init_test();
 }
 
+#[gpui::test]
+async fn recent_navigation_actions_are_available_from_the_workspace(cx: &mut TestAppContext) {
+    let state = init_test(cx);
+    let project = Project::test(state.fs.clone(), [], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+    for name in ["file_finder::RecentFiles", "file_finder::RecentLocations"] {
+        cx.update(|window, cx| {
+            let action = cx
+                .build_action(name, None)
+                .expect("registered history action");
+            window.dispatch_action(action, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.has_active_modal(window, cx), "{name}");
+        });
+        cx.dispatch_action(Confirm);
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.has_active_modal(window, cx));
+            assert!(workspace.active_project_path(cx).is_none());
+        });
+        cx.dispatch_action(Cancel);
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.has_active_modal(window, cx));
+        });
+    }
+}
+
 #[test]
 fn test_path_elision() {
     #[track_caller]
@@ -5735,7 +5765,7 @@ fn simulate_input(cx: &mut VisualTestContext, input: &str) {
     cx.run_until_parked();
 }
 
-fn bind_default_keymap(cx: &mut TestAppContext) {
+pub(crate) fn bind_default_keymap(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let asset = if cfg!(target_os = "macos") {
             "keymaps/default-macos.json"

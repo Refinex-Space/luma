@@ -1,22 +1,19 @@
-use super::spring::{selected, wait_for};
+use super::{
+    related::{Probe, marker},
+    spring::wait_for,
+};
 use anyhow::{Context as _, Result, ensure};
 use database_ui::java_orm as ui;
-use editor::{
-    Editor, SelectionEffects,
-    actions::{GoToPersistenceMapping, ShowPersistence},
-    scroll::Autoscroll,
-};
-use gpui::{Entity, Focusable as _, VisualTestAppContext, WindowHandle};
-use language::{Point, point_to_lsp};
+use editor::actions::{GoToPersistenceMapping, ShowPersistence};
+use gpui::{Focusable as _, Modifiers, VisualTestAppContext, WindowHandle};
 use project::java_orm::{Kind, OrmIndex};
-use rope::Rope;
 use serde_json::json;
 use std::{fs, path::Path, sync::Arc, time::Instant};
-use workspace::{MultiWorkspace, Workspace};
+use workspace::MultiWorkspace;
 
 pub(super) const MAPPER: &str = "library/src/main/java/com/example/crm/CustomerMapper.java";
-const XML: &str = "application/src/main/resources/mappers/CustomerMapper.xml";
-const CUSTOMER: &str = "library/src/main/java/com/example/crm/Customer.java";
+pub(super) const XML: &str = "application/src/main/resources/mappers/CustomerMapper.xml";
+pub(super) const CUSTOMER: &str = "library/src/main/java/com/example/crm/Customer.java";
 
 pub(super) fn fixtures(root: &Path, prepared: &Path) -> Result<()> {
     for path in [
@@ -46,86 +43,32 @@ pub(super) fn fixtures(root: &Path, prepared: &Path) -> Result<()> {
     Ok(())
 }
 
-struct Probe<'a> {
-    handle: WindowHandle<MultiWorkspace>,
-    workspace: Entity<Workspace>,
-    root: &'a Path,
-    output: &'a Path,
-}
-
 impl Probe<'_> {
-    fn capture(&self, name: &str, cx: &mut VisualTestAppContext) -> Result<()> {
-        cx.update_window(self.handle.into(), |_, window, _| window.refresh())?;
-        cx.run_until_parked();
-        let image = cx.capture_screenshot(self.handle.into())?;
-        ensure!(
-            image.width() > 0 && image.height() > 0,
-            "Missing persistence pixels"
-        );
-        let mut file = tempfile::NamedTempFile::new_in(self.output)?;
-        image.write_to(&mut file, image::ImageFormat::Png)?;
-        file.persist(self.output.join(format!("{name}.png")))?;
-        println!("Captured {name}");
-        Ok(())
-    }
-
-    fn open_mapper(&self, caret: Point, cx: &mut VisualTestAppContext) -> Result<()> {
-        let path = cx
-            .read(|cx| {
-                self.workspace
-                    .read(cx)
-                    .project()
-                    .read(cx)
-                    .find_project_path(self.root.join(MAPPER), cx)
-            })
-            .context("Missing imported mapper")?;
-        let task = cx.update_window(self.handle.into(), |_, window, cx| {
-            self.workspace.update(cx, |workspace, cx| {
-                workspace.open_path(path, None, true, window, cx)
-            })
-        })?;
-        cx.background_executor.allow_parking();
-        let opened = cx.foreground_executor.block_test(task);
-        cx.background_executor.forbid_parking();
-        let editor = opened?
-            .downcast::<Editor>()
-            .context("Expected a Java editor")?;
-        cx.update_window(self.handle.into(), |_, window, cx| {
-            editor.update(cx, |editor, cx| {
-                editor.change_selections(
-                    SelectionEffects::scroll(Autoscroll::center()),
-                    window,
-                    cx,
-                    |selections| selections.select_ranges([caret..caret]),
-                );
-            });
-            window.focus(&editor.focus_handle(cx), cx);
-            window.refresh();
-        })?;
-        cx.run_until_parked();
-        cx.capture_screenshot(self.handle.into())?;
-        Ok(())
-    }
-
-    fn expect_source(
+    pub(super) fn connect_catalog(
         &self,
-        relative: &str,
-        position: lsp::Position,
-        symbol: &str,
-        cx: &VisualTestAppContext,
-    ) -> Result<()> {
-        let path = self.root.join(relative);
-        wait_for(cx, 45, relative, |cx| {
-            let workspace = self.workspace.read(cx);
-            if let Some(index) = ui::ready(workspace, cx) {
-                anyhow::bail!(
-                    "Expected source navigation, found {} mapping rows (incomplete={})",
-                    index.rows.len(),
-                    index.incomplete
-                );
-            }
-            Ok(selected(workspace, &path, position, symbol, cx).map(|_| ()))
-        })
+        cx: &mut VisualTestAppContext,
+    ) -> Result<(ui::MappingFixture, std::path::PathBuf, Vec<u8>)> {
+        let catalog = self.handle.update(cx, |_, window, cx| {
+            ui::MappingFixture::connect(&self.workspace, window, cx)
+        })??;
+        wait_for(cx, 15, "SQLite catalog", |cx| {
+            Ok(catalog.ready(cx)?.then_some(()))
+        })?;
+        let request = self
+            .handle
+            .update(cx, |_, window, cx| catalog.describe(window, cx))?;
+        cx.background_executor.allow_parking();
+        let columns = cx.foreground_executor.block_test(request);
+        cx.background_executor.forbid_parking();
+        ensure!(columns?.iter().any(|(column, _)| column == "login_name"));
+        let audit = paths::database_dir().join("database-audit.log");
+        ensure!(audit.starts_with(paths::home_dir()) && audit.canonicalize()? == audit);
+        let before = fs::read(&audit)?;
+        ensure!(
+            !before.is_empty(),
+            "Expected audited catalog and column loads"
+        );
+        Ok((catalog, audit, before))
     }
 
     fn inspect(&self, cx: &mut VisualTestAppContext) -> Result<Arc<OrmIndex>> {
@@ -144,6 +87,63 @@ impl Probe<'_> {
         })
     }
 
+    fn catalog(&self, login: usize, cx: &mut VisualTestAppContext) -> Result<()> {
+        let panel = cx
+            .read(|cx| {
+                self.workspace
+                    .read(cx)
+                    .panel::<database_ui::DatabasePanel>(cx)
+            })
+            .context("Database panel")?;
+        let (catalog, audit, before) = self.connect_catalog(cx)?;
+        self.capture("05a-loaded", cx)?;
+        let button = cx
+            .read(|cx| catalog.reveal_bounds(self.workspace.read(cx), cx))
+            .context("Missing cached mapping action")?;
+        println!("Cached column button bounds {button:?}");
+        let point = gpui::point(
+            button.left() + gpui::px(36.).min(button.size.width * 0.5),
+            button.center().y,
+        );
+        ensure!(button.contains(&point));
+        cx.simulate_click(self.handle.into(), point, Modifiers::none());
+        wait_for(cx, 5, "Selected cached column", |cx| {
+            Ok(
+                (panel.read(cx).selected_mapping() == Some(("customers", Some("login_name"))))
+                    .then_some(()),
+            )
+        })?;
+        self.capture("05b-database", cx)?;
+        let focused = |cx: &mut VisualTestAppContext| {
+            self.handle.update(cx, |_, window, cx| {
+                panel.focus_handle(cx).contains_focused(window, cx)
+            })
+        };
+        ensure!(focused(cx)?, "The database tree did not acquire focus");
+        cx.simulate_keystrokes(self.handle.into(), "escape");
+        cx.run_until_parked();
+        ensure!(
+            !focused(cx)?
+                && cx.read(|cx| ui::selection(self.workspace.read(cx), cx)) == Some(login),
+            "Did not return to the original mapping"
+        );
+        self.capture("05c-return", cx)?;
+        cx.update(|cx| catalog.disconnect(cx));
+        self.capture("05d-disconnected", cx)?;
+        ensure!(
+            cx.read(|cx| catalog.reveal_bounds(self.workspace.read(cx), cx))
+                .is_none()
+        );
+        ensure!(
+            fs::read(audit)? == before,
+            "Mapping navigation issued a database operation"
+        );
+        println!(
+            "Located the cached SQLite column, restored focus and mapping, disconnected, no additional database operations"
+        );
+        Ok(())
+    }
+
     fn exercise(&self, cx: &mut VisualTestAppContext) -> Result<()> {
         let source_store = cx.read(|cx| db::kvp::KeyValueStore::global(cx));
         let key = "luma.database.v1.0";
@@ -155,7 +155,7 @@ impl Probe<'_> {
         let (caret, java_position) = marker(&self.root.join(MAPPER), "findOne")?;
         let (_, xml_position) = marker(&self.root.join(XML), "findOne")?;
         let (_, column_position) = marker(&self.root.join(CUSTOMER), "login;")?;
-        self.open_mapper(caret, cx)?;
+        self.open_source(MAPPER, caret, cx)?;
         let started = Instant::now();
         cx.dispatch_action(self.handle.into(), GoToPersistenceMapping);
         self.expect_source(XML, xml_position, "findOne", cx)?;
@@ -236,6 +236,9 @@ impl Probe<'_> {
         let search = started.elapsed();
         self.select(position, login, cx)?;
         self.capture("05-column", cx)?;
+        if std::env::var_os("LUMA_RELATED_PROBE").is_some() {
+            self.catalog(login, cx)?;
+        }
         cx.simulate_keystrokes(self.handle.into(), "enter");
         let field = index.rows.get(login).context("Missing column mapping")?;
         ensure!(
@@ -262,18 +265,6 @@ impl Probe<'_> {
         println!("Persistence replay {metrics}");
         Ok(())
     }
-}
-
-fn marker(path: &Path, marker: &str) -> Result<(Point, lsp::Position)> {
-    let text = fs::read_to_string(path)?;
-    let mut offsets = text.match_indices(marker);
-    let (offset, _) = offsets.next().context("Missing fixture symbol")?;
-    ensure!(offsets.next().is_none(), "Ambiguous fixture symbol");
-    let source = Rope::from(text.as_str());
-    Ok((
-        source.offset_to_point(offset),
-        point_to_lsp(source.offset_to_point_utf16(offset)),
-    ))
 }
 
 pub(super) fn preview(

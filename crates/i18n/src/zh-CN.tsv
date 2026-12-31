@@ -46,7 +46,6 @@ ACP Docs	ACP 文档
 ACP Registry	ACP 注册表
 AI	AI
 AI generation is disabled	已禁用 AI 生成
-AI-native developer workbench	AI 原生开发工作台
 API Error	API 错误
 API Key	API 密钥
 API Key Configured	已配置 API 密钥
@@ -181,7 +180,6 @@ Agent Panel Font	智能体面板字体
 Agent Profiles	智能体配置
 Agent Review	智能体审阅
 Agent Servers	智能体服务器
-Agent Setup	配置智能体
 Agent Update Available	智能体有可用更新
 Agent Workspace Width	智能体工作台宽度
 Agent access can be requested again	已恢复智能体请求，后续操作将重新核验
@@ -262,7 +260,10 @@ Analysis Delay (ms)	分析延迟（毫秒）
 Analysis failed	分析失败
 Analysis paused or file read-only	分析已暂停或文件为只读
 Analysis target is no longer available	分析目标已不存在
+Check Java syntax and compiled dependencies, then retry.	请检查 Java 语法和已编译的依赖，再重试。
+Could not parse or index this file.	无法解析此文件或为其建立索引。
 Analyze	分析
+Cancel Analysis	取消分析
 Analyze files automatically. Turn this off to run only manual scans.	自动分析文件。关闭后仅在手动扫描时分析。
 Analyzed	已分析
 Analyzed Files	已分析的文件
@@ -352,9 +353,7 @@ Automatically close files that have been deleted.	自动关闭已删除的文件
 Automatically compact the agent's context when it grows too large, summarizing earlier messages to free up room in the model's context window.	智能体上下文过长时自动压缩，将较早的消息汇总为摘要，腾出模型上下文空间。
 Automatically download and install stable releases from GitHub in official Luma builds.	Luma 官方稳定版会自动从 GitHub 下载并安装更新。
 Automatically fetch the default branch's remote and the current branch's upstream remote.	自动从默认分支的远程仓库和当前分支的上游远程仓库获取更新。
-Automatically mark all new projects as trusted to unlock all Luma's features	自动将所有新项目标记为可信，启用 Luma 的全部功能
 Automatically open menus in the titlebar on hover.	鼠标悬停在标题栏菜单上时自动打开菜单。
-Automatically pull your settings from other editors	自动从其他编辑器导入设置
 Automatically show a signature help pop-up.	自动弹出签名帮助。
 Autoscroll On Clicks	点击时自动滚动
 Available context is added automatically.	可用的上下文会自动补充。
@@ -372,7 +371,6 @@ Bad Prediction	预测不准确
 Bar	竖线
 Base	基础
 Base Branch	目标分支
-Base Keymap	基础键位方案
 Based off the current branch	基于当前分支
 Basedpyright (Python language server) support is built-in to Luma!	Luma 已内置 Basedpyright（Python 语言服务器）支持！
 Basedpyright is now the only default language server for Python	Python 的默认语言服务器已改为仅使用 Basedpyright
@@ -703,7 +701,6 @@ Columns	列
 Columns, comma separated	列名，用英文逗号分隔
 Combined	合并
 Comfortable	宽松
-Coming from Neovim? Use our first-class implementation of Vim Mode	习惯使用 Neovim？试试内置的 Vim 模式
 Command	命令
 Command Palette	命令面板
 Command Palette...	命令面板…
@@ -1434,7 +1431,8 @@ Custom image folder	自定义图片文件夹
 Custom line height value (must be at least 1.0).	自定义行高，最小为 1.0。
 Customize	自定义
 Customize Keymaps	自定义快捷键
-Customize keybindings in the keymap editor.	在快捷键编辑器中自定义按键绑定。
+Customize keybindings in the keymap editor.	按操作查看或修改快捷键。
+Toggles a breakpoint at the current line.	在当前行设置或移除断点。
 Cut	剪切
 Cycle Favorite Models	循环切换收藏的模型
 Cycle Response Speed	循环切换响应速度
@@ -1472,6 +1470,15 @@ Debounce threshold in milliseconds after which changes are reflected in the Git 
 Debug	调试
 Debug Adapters	调试适配器
 Debug Panel	调试面板
+Debug session ended	调试会话已结束
+Close Debug Session	关闭调试会话
+Loading run configurations	正在加载运行配置
+No paused thread	没有已暂停的线程
+Pause the program first	请先暂停程序
+Run and Debug	运行和调试
+Select a Debug Thread	选择调试线程
+Show Session History	显示调试会话历史
+This task cannot be stopped	此任务无法停止
 Debug terminal	调试终端
 Debugger	调试器
 Debugger Button	调试器按钮
@@ -1912,6 +1919,7 @@ Failed to connect to WSL	无法连接到 WSL
 Failed to connect to mock server	无法连接到模拟服务器
 Failed to create branch	无法创建分支
 Failed to create buffer	创建缓冲区失败
+The target pane was closed.	目标窗格已关闭。
 Failed to create channel	无法创建频道
 Failed to create remote	无法创建远程仓库
 Failed to create tag	创建标签失败
@@ -1921,7 +1929,6 @@ Failed to edit debug.json	无法编辑 debug.json
 Failed to grant mic access	无法授予麦克风权限
 Failed to grant write access	无法授予写入权限
 Failed to hang up	无法挂断通话
-Failed to import settings. See log for details	导入设置失败，详情请查看日志
 Failed to invite member	无法邀请成员
 Failed to join channel	加入频道失败
 Failed to join project	加入项目失败
@@ -2037,7 +2044,6 @@ Find in Results	在结果中查找
 Find in page	在页面中查找
 Find references	查找引用
 Finding files…	正在查找文件…
-Finish Setup	完成设置
 Finish the current transaction first	请先结束当前事务
 Finished running tools	工具运行完毕
 First Project Directory	首个项目目录
@@ -2236,6 +2242,7 @@ Here's what you get:	你可享以下权益：
 Hidden	隐藏
 Hidden Files	隐藏文件
 Hide	隐藏
+Hide Tool Window	隐藏工具窗口
 Hide .gitignore	隐藏 .gitignore 忽略项
 Hide Branches	隐藏分支
 Hide Button	隐藏按钮
@@ -2324,7 +2331,6 @@ Implementations	实现
 Import	导入
 Import 1–100 rows with up to 64 columns	每次可导入 1 至 100 行，最多 64 列
 Import External Agent Threads	导入外部智能体会话
-Import Settings	导入设置
 Import Threads	导入会话
 Import Threads from External Agents	从外部智能体导入会话
 Import Threads from Other Channels	从其他渠道导入会话
@@ -2600,7 +2606,6 @@ Lower	小写
 Luma CLI	Luma 命令行工具
 Luma Releases	Luma 发行版
 Luma Repository	Luma 仓库
-Luma can only allow services like language servers, project settings, and MCP servers to run after you mark a new project as trusted.	只有将新项目标记为可信后，Luma 才会启用语言服务器、项目设置和 MCP 服务器等功能。
 Luma comes with basic Git support—more features are coming in the future.	Luma 已支持 Git 基本功能，后续将提供更多功能。
 Luma is running from a temporary location. Move it to Applications to finish installing it.	Luma 正在临时位置运行。移至“应用程序”以完成安装。
 Luma supports linking to a source line on GitHub and others.	Luma 支持链接到 GitHub 等平台上的源代码行。
@@ -2725,6 +2730,8 @@ Move Column Right	右移列
 Move Down	下移
 Move Line Down	向下移动行
 Move Line Up	向上移动行
+Move Statement Down	向下移动语句
+Move Statement Up	向上移动语句
 Move Luma to Applications?	将 Luma 移至“应用程序”？
 Move Path	移动路径
 Move Row Down	下移行
@@ -2895,6 +2902,7 @@ No remote configured for repository	仓库未配置远程地址
 No repositories available to this account.	此账户暂无可访问的仓库。
 No repository found	未找到仓库
 No results found in this project for the provided query	未在此项目中找到匹配的结果
+No results to preview	没有可预览的结果
 No retrieval runs yet	暂无检索记录
 No rows	无数据行
 No schema differences	未发现结构差异
@@ -2971,7 +2979,6 @@ Open	打开
 Open Agent Panel	打开智能体面板
 Open Application Menu	打开应用菜单
 Open Channel Notes	打开频道笔记
-Open Command Palette	打开命令面板
 Open Commit Modal	打开提交对话框
 Open Commit Permalink	打开提交永久链接
 Open Debug Adapter Logs	打开调试适配器日志
@@ -3141,6 +3148,7 @@ Open multiple	打开多个文件
 Open query window	打开查询窗口
 Open repo in new project	在新项目中打开仓库
 Open table	打开表
+Open terminals	已打开的终端
 Open the Markdown preview in writing mode so you can edit blocks in place.	在写作模式下打开 Markdown 预览，可直接编辑文档块。
 Open the pull request page?	打开拉取请求页面？
 Open the settings to configure providers	打开设置以配置服务商
@@ -3320,6 +3328,7 @@ Project Diagnostics	项目诊断
 Project Diff	项目差异
 Project Feedback…	项目反馈…
 Project Panel	项目面板
+Finish editing the file name first	请先完成文件名编辑
 Project Panel Button	项目面板按钮
 Project Panel Default Width	项目面板默认宽度
 Project Panel Dock	项目面板停靠位置
@@ -3637,7 +3646,6 @@ Resumed Session	已恢复会话
 Retry	重试
 Retry Generation	重新生成
 Retrying. Next attempt in 1 second.	正在重试，1 秒后再次尝试。
-Return to Onboarding	返回初始设置
 Reveal Active File	定位当前文件
 Reveal If Open	定位到已打开的文件
 Reveal In Project Panel	在项目面板中显示
@@ -3645,7 +3653,7 @@ Reveal in File Explorer	在文件资源管理器中显示
 Reveal in File Manager	在文件管理器中显示
 Reveal in Finder	在访达中显示
 Review	审查
-Review .zed/settings.json for any extensions or commands configured by this project.	请检查 .zed/settings.json 中此项目配置的扩展和命令。
+Review project commands and extensions before trusting the listed folders.	信任所列文件夹前，请先检查项目配置的命令和扩展。
 Review All Files	审查所有文件
 Review Before Sending	发送前请检查
 Review Changes	审查更改
@@ -3885,7 +3893,6 @@ Select Theme...	选择主题…
 Select Toolchain Path	选择工具链路径
 Select a Debug Session	选择调试会话
 Select a Model	选择模型
-Select a base keymap...	选择基础键位方案…
 Select a base table	请选择实体表
 Select a branch…	选择分支…
 Select a column	请选择列
@@ -3967,6 +3974,7 @@ Services	服务
 Session Token (Optional)	会话令牌（可选）
 Set Bookmark	设置书签
 Set Breakpoint	设置断点
+Set Temporary Line Breakpoint	设置临时行断点
 Set Condition	设置条件
 Set Condition Breakpoint	设置条件断点
 Set Data Breakpoint	设置数据断点
@@ -4658,6 +4666,8 @@ Toggle All Docks	切换所有停靠栏
 Toggle Bottom Dock	切换底部停靠栏
 Toggle Branch Picker	切换分支选择器
 Toggle Breakpoint	切换断点
+Toggle Temporary Line Breakpoint	切换临时行断点
+Toggle Case	切换大小写
 Toggle Chromium DevTools	切换 Chromium 开发者工具
 Toggle Code Actions	切换代码操作
 Toggle Data Breakpoint	切换数据断点
@@ -4758,6 +4768,7 @@ Uncommitted	未提交
 Uncommitted Changes	未提交的更改
 Underline	下划线
 Undo	撤销
+Local History	本地历史记录
 Undo Failed	撤销失败
 Undo style change	撤销样式更改
 Unexpected row count. Check the table before retrying	实际行数与预期不一致，重试前请检查数据表
@@ -4796,6 +4807,11 @@ Unsandboxed execution is allowed for the rest of this thread.	本次会话余下
 Unsaved changes	未保存的更改
 Unset Breakpoint	移除断点
 Unset breakpoint	移除断点
+Remove Temporary Line Breakpoint	移除临时行断点
+Temporary line breakpoint	临时行断点
+Remove after hit	命中后移除
+Alt-click to set a temporary breakpoint	按住 Alt 点击以设置临时断点
+Option-click to set a temporary breakpoint	按住 Option 点击以设置临时断点
 Unshare Project	停止共享项目
 Unstage	取消暂存
 Unstage All	全部取消暂存
@@ -4993,7 +5009,6 @@ Web Search	网页搜索
 Web Search Failed	网络搜索失败
 Web search queries	网页搜索请求
 Welcome	欢迎
-Welcome back to Luma	欢迎回到 Luma
 Welcome to Luma	欢迎使用 Luma
 Welcome to Zed AI	欢迎使用 Zed AI
 Welcome to Zed Business	欢迎使用 Zed 企业版
@@ -5155,7 +5170,7 @@ Whether to stick parent directories at top of the project panel.	将上级目录
 Whether to stick scopes to the top of the editor	将当前作用域固定在编辑器顶部。
 Whether to suggest installing extensions based on the files you open.	根据打开的文件推荐安装相应扩展。
 Whether to use additional LSP queries to format (and amend) the code after every "trigger" symbol input, defined by LSP server capabilities	每次输入语言服务器指定的触发符号后，发送额外的 LSP 请求来格式化和调整代码。
-Whether to use command history ranking for sorting in the command palette.	根据命令历史记录对命令面板中的结果排序。
+Show recent actions first when you open Find Action. Use command history to rank Vim commands too.	打开「查找操作」时优先显示近期执行的操作。Vim 命令也会参考使用记录排序。
 Whether to use language servers to provide code intelligence.	使用语言服务器提供智能代码功能。
 Whether to zoom the editor font size with the mouse wheel while holding the primary modifier key.	按住主修饰键并滚动鼠标滚轮时调整编辑器字号。
 Whether type hints should be shown.	显示类型提示。
@@ -5305,7 +5320,6 @@ unrestricted except Git metadata	除 Git 元数据外无限制
 unstaged changes	未暂存的更改
 used in this project	此项目中
 when enabled, zed will prefer already-open buffers.	开启后，优先显示已打开的缓冲区。
-your base keymap	你的基础键位方案
 your keymap	你的键位方案
 Session details	会话详情
 Search Thread	搜索会话
@@ -5892,6 +5906,9 @@ The draft changed. Review it again.	草稿已更改，请重新检查。
 The draft contains unsupported control characters.	草稿包含不受支持的控制字符。
 The file can no longer be safely edited.	无法继续安全地编辑该文件。
 The file changed. Refresh the preview.	文件已更改，请刷新预览。
+The file operation ended before publishing its result.	文件操作意外中断，请检查文件状态。
+The file moved or was removed while waiting to save. Save again.	等待保存时文件已移动或移除，请核对位置后重新保存。
+Worktree moved while saving. Save again	保存时工作树位置已更改，请重新保存。
 The file is no longer available.	该文件已不可用。
 The folder changed. Review the selection again.	文件夹已更改，请重新检查所选项目。
 The item changed. Refresh the folder and try again.	项目已更改，请刷新文件夹后重试。
@@ -6404,8 +6421,12 @@ Sync Maven projects	同步 Maven 项目
 Toggle Maven offline mode and sync	切换 Maven 离线模式并同步
 Open user settings	打开用户设置
 Not imported	尚未导入
+Last sync · Read only	上次同步 · 只读
+Source and resource roots	源码与资源目录
 Syncing Maven project…	正在同步 Maven 项目…
 Build succeeded	构建成功
+Tests passed	测试通过
+Tests failed	测试失败
 Outdated model	模型已过期
 Entire reactor	整个 Reactor
 Select entire reactor	选择整个 Reactor
@@ -6492,6 +6513,17 @@ The JDT compiler's static analysis may miss reflective calls, callbacks or test 
 The JDT compiler checks usage in the method body. Overrides and callbacks may require this parameter.	JDT 编译器检查方法体内的使用情况。重写方法或回调可能需要保留此参数。
 Java Usages	Java 用法
 Java Implementations	Java 实现
+Java project import failed	Java 项目导入失败
+Multiple Java language servers are active	有多个 Java 语言服务器在运行
+Production sources	生产源码
+Unclassified	未分类
+Java project not imported	尚未导入 Java 项目
+No matches in the available results	已有结果中没有匹配项
+Select a usage to preview its source	选择一处用法即可预览源码
+Preview Usages	预览用法
+Hide usage preview	隐藏用法预览
+Cancel search	取消查找
+Search cancelled	查找已取消
 Select a symbol in a trusted local Java project with JDT LS	请在受信任且已启动 JDT LS 的本地 Java 工程中选择符号
 The Java symbol or server changed, or the query failed. Run the search again.	Java 符号或服务已变更，或查询失败。请重新查找。
 Querying JDT LS…	正在查询 JDT LS…
@@ -6539,7 +6571,6 @@ Open a trusted local Java project with JDT LS	请在受信任的本地 Java 项�
 Waiting for Java build synchronization…	正在等待 Java 构建同步…
 Importing Java project…	正在导入 Java 项目…
 No Spring modules detected	未检测到 Spring 模块
-Set lsp.spring-boot.settings.server_jar or select a JAR	请设置 lsp.spring-boot.settings.server_jar 或选择 JAR
 Select Spring Tools JAR	选择 Spring Tools JAR
 Starting Spring Tools…	正在启动 Spring Tools…
 Indexing Spring beans…	正在索引 Spring Bean…
@@ -6646,15 +6677,69 @@ Java Refactoring	Java 重构
 JDT LS did not offer a refactoring for this selection.	JDT LS 未为当前选区提供重构操作。
 Safe delete and package moves are unavailable without semantic support from JDT LS.	缺少 JDT LS 语义支持时，安全删除和移动包不可用。
 Unreported Spring, XML and configuration references will not be updated.	未报告的 Spring、XML 和配置引用不会自动更新。
-All affected files will be saved. Use java::UndoRefactoring to undo the entire change.	将保存全部受影响文件，可使用 java::UndoRefactoring 整体撤销。
+All affected files will be saved. Use Refactor → Undo Java Refactoring to undo this change.	将保存所有受影响的文件。可通过“重构 → 撤销 Java 重构”整体撤销。
 This will undo the entire refactoring and save all affected files.	将整体撤销重构并保存全部受影响文件。
 Apply and save	应用并保存
 Undo and save	撤销并保存
 Space to select	按空格键选择
 Check Spring component scanning, constructor injection and configuration binding after this change.	变更后请复核 Spring 组件扫描、构造器注入和配置绑定。
+Some module owners are unknown. Check dependent modules manually.	部分文件的模块归属不明，请手动核对依赖方。
+Some dependent modules are outside the visible scope.	部分依赖模块不在可见范围内。
+The imported classpath is incomplete. Additional callers may exist.	导入的类路径不完整，可能遗漏调用方。
+Spring analysis is incomplete. Verify component scanning and constructor injection.	Spring 分析不完整，请检查组件扫描与构造器注入。
+Cannot verify this bean after the edit. Check its injection points.	无法确认修改后的 Bean，请检查注入点。
+Bean moves outside the known component scan	Bean 将移出已知的组件扫描范围
+Component scan scope unknown. Check the destination package.	组件扫描范围未知，请核对目标包。
+Constructor signature changed. Check Spring injection.	构造器签名已变更，请检查 Spring 注入。
+Check new constructor dependencies	请检查构造器新增的依赖
 Select one editable Java source range	请选择一处可编辑的 Java 源码
 Return type	返回类型
-Parameters in order · #1 Type name, Type newName = value	参数顺序 · #1 类型 参数名, 类型 新参数名 = 默认值
+Refresh preview	重新预览
+Call site default	调用处默认值
+Move parameter down	下移参数
+Move parameter up	上移参数
+Remove parameter	移除参数
+Reset signature	重置签名
+Signature preview	签名预览
+Package-private	包内可见
+Back to changes	返回更改
+Direct call	直接调用
+Finding related tests…	正在查找关联测试…
+Indirect call	间接调用
+No related tests found	未找到关联测试
+Not verified	尚未核实
+Related tests	关联测试
+Related tests could not be verified.	无法核实关联测试。
+Review warnings	重构注意事项
+Save all files. Undo together.	保存全部文件，可整体撤销。
+Undo and save all files	整体撤销并保存全部文件
+Show related tests	显示关联测试
+Show test changes	查看测试文件更改
+The test search may be incomplete.	可能还有未发现的关联测试。
+Some related tests could not be verified.	部分关联测试尚未核实。
+Static call path. The test has not been run.	此处显示静态调用路径，尚未运行测试。
+This module depends on a changed module. Check its callers and tests.	此模块依赖本次修改的模块，请检查调用方和测试。
+This preview has expired	预览已过期
+This test file will not be modified.	本次不会修改这个测试文件。
+Enter a default value for existing calls.	请为现有调用填写默认值。
+Enter a valid Java method name.	请输入有效的 Java 方法名。
+Enter a valid Java parameter name.	请输入有效的 Java 参数名。
+Enter a valid Java parameter type.	请输入有效的 Java 参数类型。
+Enter a valid Java return type.	请输入有效的 Java 返回类型。
+Move the variable arguments parameter to the end.	请将可变参数移至末尾。
+Parameter names must be unique.	参数名不能重复。
+The parameter list is too long.	参数列表过长。
+A Java refactoring target changed or is not saved. Save and request another preview	重构目标已更改或尚未保存。请先保存，再重新预览。
+JDT LS has restarted	JDT LS 已重启，请重新预览。
+Java project changed. Request another preview	Java 项目已更改，请重新预览。
+Select the declaration again to start a new refactoring.	请重新选择声明并发起重构。
+This project is read-only or another refactoring is running.	项目为只读，或另一项重构正在进行。
+Project access changed. Request another preview.	项目权限已更改，请重新预览。
+The Git branch or commit changed. Request another preview.	Git 分支或提交已更改，请重新预览。
+Cannot verify the Git checkout. Request another preview.	无法核实当前 Git 分支和提交，请重新预览。
+A file in the preview was closed. Request another preview.	预览中的文件已关闭，请重新预览。
+The project is closed, shared or no longer trusted.	项目已关闭、正在共享或已不受信任。
+The project root changed. Request another preview.	项目根目录已更改，请重新预览。
 Interface name	接口名
 Target class (fully qualified)	目标类（全限定名）
 Unsupported Java refactoring command	暂不支持此 Java 重构命令
@@ -6676,6 +6761,28 @@ No test methods found	未发现测试方法
 Default package	默认包
 Save to debug.json	保存到 debug.json
 Rerun failed tests	重跑失败测试
+Show only failed tests	只显示失败测试
+Show all tests	显示全部测试
+Rerun method	重跑整个方法
+Rerun methods	重跑全部方法
+Rerun class	重跑测试类
+Rerun package	重跑测试包
+Rerun module	重跑模块测试
+Rerun failed invocations	重跑失败调用
+Rerun failed methods	重跑失败方法
+Repeat the full Maven selection, including previously passing tests.	用 Maven 重跑上次选择的全部测试，包含已通过的用例。
+Compile with Maven and run only the failed JUnit invocations. Surefire JVM options do not apply.	使用 Maven 编译，仅重跑失败的 JUnit 调用。该进程不使用 Surefire 的 JVM 选项。
+Individual invocations are unavailable. Maven will repeat every invocation of the failed methods.	无法单独选择调用。Maven 会重跑失败方法的所有参数。
+Test invocations	测试调用
+No current failed tests	当前没有可重跑的失败测试
+The test JDK changed. Start a new run from Tests.	测试 JDK 已变更，请从测试列表发起新一轮运行。
+The test result changed. Run the method again.	测试结果已变更，请重新运行测试方法。
+The JUnit runtime or test changed. Run the method again.	JUnit 运行环境或测试已变更，请重新运行测试方法。
+Incomplete or unexpected JUnit execution plan	JUnit 执行计划不完整或与选择不符
+Missing JUnit Platform runner	找不到 JUnit Platform 运行器
+JUnit Platform could not complete the selected invocations.	JUnit Platform 未能完成所选的测试调用。
+Invalid JUnit selection for this runner	当前运行器无法执行所选 JUnit 测试
+Cannot prepare the JUnit Platform runner. Run the method again.	无法准备 JUnit Platform 运行器，请重新运行测试方法。
 Running tests…	正在运行测试…
 JDWP port	JDWP 端口
 Enter a local JDWP port from 1 to 65535	请输入 1 至 65535 之间的本机 JDWP 端口
@@ -6694,6 +6801,11 @@ The debugger can inspect and change this JVM. Stopping the session will only dis
 Install Java debug and test tools, then restart JDT LS	请先安装 Java 调试和测试工具，然后重启 JDT LS
 Sync the Maven reactor before running tests	运行测试前请先同步 Maven 工程
 No tests match the selected module, scope and runner	没有匹配所选模块、范围和运行器的测试
+All tests skipped	全部测试均已跳过
+No tests ran	未执行任何测试
+Incomplete test report	测试报告不完整
+Test report truncated	测试报告已截断
+Test results are out of date	测试结果已过期
 Wait for Java project synchronization	请等待 Java 工程同步
 Open a Java file and wait for JDT LS to import the project	请打开 Java 文件并等待 JDT LS 导入工程
 Save changes before running Java tests	请先保存修改，再运行 Java 测试
@@ -6716,12 +6828,12 @@ Default or 0 for a random port	留空使用默认端口，0 为随机端口
 Delete configuration	删除配置
 Delete this launch configuration?	删除这份启动配置？
 Discard this configuration and restore the application defaults?	放弃这份配置并恢复应用默认设置？
-Enter a JSON array of strings.	请输入 JSON 字符串数组。
 Enter a configuration name.	请输入配置名称。
 Enter one environment variable per line as KEY or KEY=value.	每行一个环境变量，格式为 KEY 或 KEY=value。
 Environment variable names must be unique.	环境变量名称不能重复。
 Environment variables	环境变量
 Exit code	退出码
+Exit status unknown	退出状态未知
 Health check failed	健康检查失败
 Health endpoint	健康端点
 Health endpoint unavailable	健康端点不可用
@@ -6748,7 +6860,6 @@ Save as	另存为
 Scroll to bottom	滚动到底部
 Server port	服务端口
 Server port must be between 0 and 65535.	服务端口应为 0 到 65535。
-Spring Boot Dashboard	Spring Boot 工作台
 Stop the application to edit this configuration.	请先停止应用再编辑配置。
 Stopping…	正在停止…
 The application state changed. Try again.	应用状态已变化，请重试。
@@ -6798,7 +6909,7 @@ Alternative candidate	备选项
 Auto-configuration	自动配置
 Building bean graph…	正在构建 Bean 依赖图…
 Candidate limit reached	已达候选数上限
-Check profiles and non-sensitive key=value pairs.	请检查 Profile 和非敏感的 key=value 属性。
+Check profiles and use non-sensitive key=value or !key entries.	请检查 Profile，非敏感属性请使用 key=value 或 !key。
 Choose a worktree to explore Spring beans	请选择工作树以浏览 Spring Bean
 Choose worktree	选择工作树
 Clear filters	清除筛选
@@ -6848,7 +6959,7 @@ Unknown origin	来源未知
 Unresolved	未解析
 Unsupported injection	暂不支持的注入方式
 dev, local	dev, local
-feature.enabled=true	feature.enabled=true
+feature.enabled=true, !legacy.mode	feature.enabled=true, !legacy.mode
 Selection has no unique Spring bean	选区未能唯一定位 Spring Bean
 Configuration class	配置类
 All endpoints	全部端点
@@ -6887,7 +6998,6 @@ Required	必填
 Response body	响应体
 Response handling	响应处理
 Search controller, HTTP method or URL…	搜索控制器、HTTP 方法或 URL…
-Select a trusted Spring Tools JAR in user settings to discover endpoints.	请在用户设置中选择可信的 Spring Tools JAR，以发现端点。
 Select one of the handlers at the cursor	光标处有多个处理方法，请从列表中选择
 Source analysis only. Runtime registrations are not included.	仅分析源码，不含运行时动态注册的端点。
 Spring Tools index	Spring Tools 索引
@@ -7148,6 +7258,8 @@ Confirmed	已确认
 Inferred	推断
 Ambiguous	存在歧义
 Found in cached metadata	已在缓存元数据中找到
+Show in Database	在数据库中定位
+Database metadata changed. Select the mapping again.	数据库元数据已变化，请重新选择映射。
 Table absent from cached metadata	缓存元数据中未找到此表
 Column absent from cached metadata	缓存元数据中未找到此列
 Ambiguous metadata	缓存元数据存在歧义
@@ -7175,6 +7287,11 @@ Dynamic SQL template	动态 SQL 模板
 XML mapping override	XML 映射覆盖
 Build configuration	构建配置
 Build root	构建根目录
+All builds	全部构建
+Main build	主构建
+Select Gradle build	选择 Gradle 构建
+This file belongs to more than one imported build.	此文件属于多个已导入的构建。
+Build path	构建路径
 Bundle	依赖包
 Class output	类文件输出目录
 Executable	可执行文件
@@ -7272,7 +7389,6 @@ Registry	注册中心
 Registry snapshot expired	注册快照已过期
 Related sources	关联源码
 Search service, caller or route…	搜索服务、调用者或路由…
-Select a trusted Spring Tools JAR to explore microservices.	选择受信任的 Spring Tools JAR 以浏览微服务。
 Service discovery	服务发现
 Service name	服务名
 Static analysis	静态分析
@@ -7385,6 +7501,12 @@ Dependency impact	依赖影响
 Call hierarchy	调用层次
 Type hierarchy	类型层次
 Symbol impact	符号影响
+Analyze Impact and Related Tests	分析影响和关联测试
+Related test	关联测试
+Review in Java Tests	在 Java 测试中查看
+Check the exact test before running it	运行前核对测试目标
+Call path	调用路径
+Call depth	调用深度
 Refactoring impact	重构影响
 REST endpoints	REST 端点
 Property usages	属性用法
@@ -7698,6 +7820,7 @@ Attachments	附件
 Custom connections	自定义连接
 Pinned	已置顶
 Unread	未读
+Unread terminal bell	有未读终端响铃
 Agent terminal	智能体终端
 Quote in draft	引用到草稿
 View sent message	查看发送时的消息
@@ -7965,8 +8088,6 @@ Review empty or sensitive project memory before sharing.	项目记忆为空或�
 The draft or memory changed. Preview it again.	草稿或项目记忆已更改，请重新预览。
 This plan is unavailable. Its saved copy has been kept.	此计划暂不可用，已保留保存的副本。
 This removes the steps and your verification notes from this conversation.	这会删除本次会话中的计划步骤和验证笔记。
-Choose Codex, Claude Code, OpenCode or an ACP connection in the workbench.	在工作台选择 Codex、Claude Code、OpenCode 或 ACP 连接。
-Open Agent Workbench	打开智能体工作台
 Read-only history is unavailable in this project.	此项目无法读取旧版会话。
 Sign in here for IDE assistance. To chat with Codex, choose Codex in New Thread.	在此登录以使用 IDE 辅助功能。要与 Codex 对话，请在新建会话时选择 Codex。
 ChatGPT models for IDE assistance	用于 IDE 辅助功能的 ChatGPT 模型
@@ -8212,3 +8333,668 @@ Use a project-relative file mask	文件掩码请使用项目相对路径
 Indexing symbols…	正在索引符号…
 Indexing symbols {done}/{total}	正在索引符号 {done}/{total}
 Declaration changed. Search again.	声明已变动，请重新搜索。
+Potentially affected modules	可能受影响的模块
+Show impact tree	显示影响树
+Hide impact tree	收起影响树
+Local history requires a trusted, local, unshared worktree	本地历史记录仅适用于受信任且未共享的本地工作树
+Local history changed. Open the preview again	本地历史记录已变化，请重新打开预览
+The change was saved, but local history could not be updated.	更改已保存，但本地历史记录未能更新。
+Files restored. A local backup could not be removed.	文件已还原，但有一份本地备份未能移除。
+Recovery was incomplete. Check the affected files and local backups.	恢复未完成。请检查受影响的文件和本地备份。
+Rename or move	重命名或移动
+Saved to disk. The reverse change could not be previewed. Refresh local history.	更改已保存到磁盘，但无法预览撤销操作。请刷新本地历史记录。
+The original path is occupied or has changed.	原路径已被占用或发生变化。
+Recreate file	重新创建文件
+Move file back	将文件移回原路径
+Current → Before restore	当前内容 → 还原前
+Clear worktree history	清空工作树历史记录
+Undo this restore?	撤销这次还原？
+All listed changes will be saved to disk.	下列更改将全部保存到磁盘。
+Restore all listed files?	还原下列所有文件？
+Changes will be saved to disk.	更改将保存到磁盘。
+Path or text	路径或正文
+Filter history by file path or text	按文件路径或正文筛选历史记录
+Could not search local history. Refresh or clear the filter.	无法搜索本地历史记录。请刷新或清除筛选条件。
+No matching history. Try another path or text.	没有匹配的历史记录，请尝试其他路径或正文。
+The file already matches this version.	文件内容已与此版本一致。
+Files marked for deletion will be removed from disk.	标有“删除”的文件将从磁盘移除。
+Clearing worktree history…	正在清空工作树历史记录…
+Loading local history…	正在加载本地历史记录…
+Restoring files to editors…	正在将文件还原到编辑器…
+Saving restored files…	正在保存还原的文件…
+No local history is available for this location.	此位置没有可用的本地历史记录。
+Restore undone and saved to disk.	已撤销还原并保存到磁盘。
+Restored and saved to disk.	已还原并保存到磁盘。
+Back to history	返回历史记录
+A file has changed. Resolve the conflict and refresh local history.	文件已有变化。请解决冲突后刷新本地历史记录。
+Preview of changes that will undo this restore.	正在预览撤销这次还原后的更改。
+All listed files will be restored together and saved to disk.	下列文件将整组还原并保存到磁盘。
+Restoring this version will change the file on disk.	还原此版本将更改磁盘上的文件。
+Undo restore	撤销还原
+Could not preview this local history record	无法预览此条本地历史记录
+Could not open the restored files	无法打开已还原的文件
+Could not clear local history	无法清空本地历史记录
+Could not restore these files. Refresh local history to check for conflicts.	无法还原这些文件。请刷新本地历史记录，检查是否存在冲突。
+The file changed after this operation	此文件在该操作后又有修改
+Current → Restored	当前内容 → 还原后
+Clear all local history for this worktree?	清空此工作树的全部本地历史记录？
+This cannot be undone. Project files will not change.	清空后无法恢复，项目文件将保持不变。
+Restore and save this entire Java refactoring?	还原整次 Java 重构并保存？
+All listed file operations will be applied.	将执行下方列出的全部文件操作。
+Restore the selected files to their editors?	将所选文件还原到编辑器？
+Review the changes before saving.	请在保存前检查更改。
+A file has changed. The Java operation cannot be restored.	部分文件已有新修改，无法还原整次 Java 重构。
+Changed files are excluded from restore.	已排除有后续修改的文件。
+Java refactorings are restored and saved as a group.	Java 重构将整组还原并保存。
+Restored files stay unsaved until you save them.	还原后的更改会保留在编辑器中，需手动保存。
+Restore and save	还原并保存
+Gradle tests	Gradle 测试
+Choose tests	选择测试
+Run Gradle tests?	运行 Gradle 测试？
+No Gradle tests were found in this source set.	此源集中未找到 Gradle 测试。
+Gradle test target changed. Refresh and choose it again.	Gradle 测试目标已变更，请刷新后重新选择。
+Gradle test selection is ambiguous or unavailable.	Gradle 测试目标不唯一或不可用。
+Rerun failed test	重跑失败测试
+Test results	测试结果
+Task configuration or workspace access changed	任务配置或工作区访问权限已更改
+Task failed to start	任务启动失败
+Select Run Configuration	选择运行配置
+Select a run or debug configuration	选择运行或调试配置
+Run target unavailable. Select a trusted project file and choose the configuration again.	运行目标不可用，请选择受信任的项目文件并重新选择配置。
+Choose Debug Configuration	选择调试配置
+Stop Debugging	停止调试
+Stop Task	停止任务
+Commit checks found issues	提交检查发现问题
+Could not verify the staged changes	无法验证暂存更改
+No current diagnostic report	缺少当前版本的诊断报告
+No reviewable Java additions	没有可检查的 Java 新增行
+Related tests do not verify all staged additions	关联测试的静态范围未包含所有暂存新增行
+Require Verified Staged Changes	仅提交已验证的暂存更改
+Require clean staged lines, current Java diagnostics and passing related tests.	要求暂存行无格式问题、当前 Java 诊断无新增问题且关联测试通过。
+Resolve issues and verify all staged changes before committing.	请先解决问题并验证所有暂存更改。
+Run Commit Checks	运行提交检查
+Run commit checks before committing.	请先运行提交检查。
+Running commit checks…	正在运行提交检查…
+Stage files before running strict commit checks.	请先暂存文件，再运行严格提交检查。
+Staged changes not fully verified	暂存更改尚未完整验证
+Staged changes verified	暂存更改已验证
+Staged source unavailable	暂存源码不可用
+Static test links	静态关联测试的新增行
+The staged changes or verification inputs changed. Run commit checks again.	暂存内容或验证依据已变更，请重新运行提交检查。
+Partially staged · working changes excluded	部分暂存 · 不包含工作区改动
+The editor differs from the staged version	编辑器内容与暂存版本不一致
+Renamed without content changes	仅重命名，内容未改动
+Diagnostic document version {}	诊断对应的文档版本 {}
+The working copy differs from the index	工作区内容与暂存区不一致
+Too many staged files for a complete check	暂存文件过多，无法完成全部检查
+{} errors · {} warnings on added lines	新增行中有 {} 个错误和 {} 个警告
+{} unstaged · {} unsaved	{} 个文件未暂存 · {} 个文件未保存
+Unreadable records are included in Clear History	清空历史时将一并移除无法读取的记录
+Only staged Java sources are checked	当前仅检查暂存的 Java 源码
+Could not load step-in targets	无法获取可单步进入的调用目标
+Explore from here	从此位置查找
+Previous query	上一次查询
+Return to original selection	返回原始选区
+Multiple beans match this location.	此位置对应多个 Bean。
+Bean selection depends on runtime conditions.	Bean 的选择取决于运行时条件。
+The active configuration cannot be determined statically.	静态分析无法确定当前生效的配置。
+Multiple configuration sources match.	匹配到多个配置来源。
+The route cannot be determined statically.	静态分析无法确定此路由。
+Multiple handlers match this route.	此路由对应多个处理方法。
+The table cannot be determined statically.	静态分析无法确定此表。
+This table name matches multiple schemas or modules.	多个模式或模块中有同名表。
+Multiple mappings match this location.	此位置对应多个映射。
+Some sources are hidden.	部分来源已隐藏。
+Some framework relationships are unavailable.	部分框架关系不可用。
+Bean definition	Bean 定义
+Injection point	注入点
+REST endpoint	REST 端点
+Property usage	属性引用
+Mapper statement	Mapper 语句
+Mapped table	映射表
+Structural Search	结构化搜索
+Structural Replace	结构化替换
+No language	未识别语言
+Open a trusted source file with a syntax grammar to search its language.	请先打开受信任且支持语法解析的源文件。
+Project or syntax changed. Refresh the search.	项目或语法已更改，请刷新搜索。
+Use a complete code pattern with a fixed name and captures such as $value$.	请输入完整代码模式，保留固定名称，用 $value$ 等占位符捕获代码。
+The replacement has invalid syntax, unknown captures or overlapping matches. No files were changed.	替换语法有误、引用未知捕获或匹配范围重叠，未更改任何文件。
+Code pattern · call($value$)	代码模式 · call($value$)
+Invalid structural replacement	结构化替换无效
+Trace Symbol Origins	追踪符号来源
+Value Sources	值来源
+Value Uses	值去向
+Local binding	局部绑定
+Assignment	赋值
+Expression	表达式
+Return value	返回值
+Call result	调用结果
+Call boundary	调用边界
+Call site	调用位置
+Possible implementation	可能的实现
+Possible implementations	可能的实现
+Filter by implementation, call site or expression	按实现、调用位置或表达式筛选
+Field boundary	字段边界
+Loop boundary	循环边界
+Unresolved value	无法解析的值
+Open a trusted local source file to trace a value.	请打开受信任的本地源文件以追踪值。
+Place the cursor on a local variable or parameter.	请将光标置于局部变量或参数上。
+The value crosses an unresolved boundary.	此值跨越了无法解析的边界。
+No further local values	没有更多局部值
+Filter value flow	筛选数据流
+Value locations changed. Trace the value again.	代码位置已变化，请重新追踪该值。
+Filter by file, method or expression	按文件、方法或表达式筛选
+Some mapping links could not be resolved.	部分映射关系无法解析。
+Symbol locations changed. Trace the symbol again.	符号位置已变化，请重新追踪。
+Symbol tracing requires a visible file in a trusted, unshared worktree.	请选择受信任且未共享工作树中的可见文件。
+Remote symbol versions are unavailable. Use Go to Definition.	无法验证远端符号版本，请使用“转到定义”。
+Symbol trace limit reached.	符号追踪已达上限。
+Unverified symbol locations were omitted.	已略过无法验证的符号位置。
+Symbol tracing timed out.	符号追踪超时。
+A symbol provider is unavailable. Use Go to Definition.	符号提供者不可用，请使用“转到定义”。
+Filter symbol origins…	筛选符号来源…
+No symbol origins found	未找到符号来源
+Type definition	类型定义
+Implementation	实现
+Contributed location	扩展提供的位置
+Place the cursor on a symbol to trace its origins.	将光标移至要追踪的符号上。
+Dynamic calls may be missing.	可能遗漏动态调用。
+Some locations are outside this project or unavailable.	部分位置在项目外或不可用。
+A recursive call ends this path.	此路径在递归调用处停止。
+Part of the call hierarchy exceeds the analysis limit.	部分调用链超出分析范围。
+Some sources have no confirmed module or source set.	部分源码的模块或源集无法确定。
+Generated code was excluded.	已排除生成代码。
+Some relationships could not be verified.	部分关系无法验证。
+Call target	调用目标
+Direct caller	直接调用
+Indirect caller	间接调用
+Callee	被调用方法
+Source set	源集
+Test code calls this method. Confirm the test before running.	调用来自测试源码，运行前需确认测试方法。
+Value analysis timed out	值流分析超时
+Language server request limit reached	已达到语言服务请求上限
+Document limit reached	已达到分析文件数上限
+Source size limit reached	已达到源码大小上限
+Analysis depth or complexity limit reached	已达到分析深度或复杂度上限
+Inheritance cycle detected	检测到循环继承
+More than one declaration matches	有多个匹配的声明
+Declaration outside the available scope	声明超出可访问范围
+Conflicting type arguments	类型实参冲突
+Type compatibility could not be verified	无法确认类型兼容性
+Language service unavailable	语言服务不可用
+Not all implementations could be resolved	部分实现无法解析
+Call target could not be resolved	无法解析调用目标
+Value crosses an unresolved boundary	值流经过无法解析的边界
+Could not save the shortcut. Check the keymap and reopen the binding.	无法保存快捷键。请检查键位配置，再重新打开该绑定。
+Could not remove the shortcut. Check the keymap and reopen the binding.	无法删除快捷键。请检查键位配置，再重新打开该绑定。
+This action cannot be assigned a shortcut.	无法为此操作分配快捷键。
+Multiple shortcuts match. Select a binding to edit.	有多个匹配的快捷键。请选择要编辑的绑定。
+This shortcut has changed. Choose it again.	此快捷键已更改，请重新选择。
+This shortcut conflicts with {action} and {count} more bindings.	此快捷键与“{action}”及其他 {count} 个绑定冲突。
+This shortcut conflicts with {action}.	此快捷键与“{action}”冲突。
+One other binding uses this shortcut.	另有 1 个绑定使用此快捷键。
+{count} other bindings use this shortcut.	另有 {count} 个绑定使用此快捷键。
+View bindings	查看绑定
+Selects all text in the editor.	选中编辑器中的全部文本。
+Could not move the project. The original window was kept.	无法移到新窗口，项目仍保留在原窗口。
+Resize tool window groups	调整工具窗口分组大小
+Move to Lower Group	移到下方分组
+Move to Upper Group	移到上方分组
+Move to Right Group	移到右侧分组
+Move to Left Group	移到左侧分组
+Swap Tool Window Groups	交换分组位置
+Merge Tool Window Groups	合并分组
+Local symbol index	本地符号索引
+{ready}/{total} roots indexed	已完成 {ready}/{total} 个根目录的符号索引
+Scanning	扫描中
+Root {id}	根目录 {id}
+{count} skipped	已跳过 {count} 个文件
+This symbol is no longer available. Remove it and select it again.	该符号已失效，请移除后重新选择。
+Search scope	搜索范围
+All Places	所有位置
+Project Roots	项目根目录
+This search scope is no longer available.	此搜索范围已失效，请重新选择。
+Project view	项目视图
+Switch View	切换视图
+Open Package Manifest	打开包清单
+Show in Project	在项目视图中显示
+Ambiguous ownership	归属冲突
+Some sources are unavailable	部分源目录不可用
+Sources attached	已附加源码
+No modules found	未找到模块
+No packages found	未找到包
+Call hierarchy is no longer current	调用层级已过期
+Call hierarchy request cancelled	调用层级请求已取消
+Call hierarchy request failed	调用层级请求失败
+Call hierarchy unavailable	调用层级不可用
+Change Call Scope	切换调用范围
+Choose a call hierarchy root…	选择调用层级的起始符号…
+Declaration only	仅有声明
+Group Call Sites	合并调用点
+Incoming Calls	传入调用
+No call sites in this scope	此范围内没有调用点
+Outgoing Calls	传出调用
+Pin Call Sites	固定调用点
+Recursive call	递归调用
+Search calls from `{}`...	搜索 `{}` 发起的调用…
+Search calls to `{}`...	搜索对 `{}` 的调用…
+Show Call Sites	逐个显示调用点
+Show Callees	显示被调用方
+Show Callers	显示调用者
+Some calls could not be verified	部分调用无法验证
+{} calls	{} 次调用
+Close a results tab before opening more results.	请先关闭一个结果标签页，再打开更多结果。
+These results exceed the Find window limit. Narrow the search.	结果超出查找窗口上限，请缩小搜索范围。
+{count} unverified locations omitted	已略过 {count} 个无法验证的位置
+Filter references…	筛选引用…
+Filter definitions…	筛选定义…
+Filter declarations…	筛选声明…
+Filter implementations…	筛选实现…
+Filter type definitions…	筛选类型定义…
+No references found	未找到引用
+No definitions found	未找到定义
+No declarations found	未找到声明
+No implementations found	未找到实现
+No type definitions found	未找到类型定义
+No diagnostic reports available	暂无诊断报告
+No errors or warnings reported	已收到的报告中没有错误或警告
+No errors reported. Warnings hidden.	未报告错误，警告已隐藏
+Checking for problems…	正在检查问题…
+Refreshing diagnostics…	正在刷新诊断…
+Diagnostics refresh stopped	已停止刷新诊断
+Some diagnostics could not be displayed	部分诊断无法显示
+This fix is too large to preview safely	此修复改动过大，无法安全预览
+No visible source range	当前没有可见的源代码
+Java dependency graph unavailable	Java 依赖关系尚不可用
+Git status is updating	Git 状态正在更新
+Git unavailable in some roots · unsaved changes only there	部分项目根无 Git 信息，仅检查其中未保存的改动
+Some folders have not been scanned	部分文件夹尚未扫描
+Incomplete dependency graph · expanded scope	依赖信息不完整，已扩大检查范围
+Visible Range	可见区域
+Changed Lines	改动行
+Affected Java Files	受影响的 Java 文件
+Selected File or Folder	选中的文件或文件夹
+Inspection complete	检查完成
+Partial analysis	部分完成
+Latest Inspection	最近一次检查
+Open a Java source file	请打开 Java 源文件
+Inspection stopped	已停止检查
+Inspection coverage is incomplete	检查未覆盖全部目标
+No issues in this inspection scope	本次检查范围内未发现问题
+Git status changed · rerun the inspection	Git 状态已变化，请重新检查
+New Project	新建项目
+New Project…	新建项目…
+Project location	项目位置
+Project folder	项目目录
+Creating…	正在创建…
+Opening…	正在打开…
+Enter a valid folder name.	请输入有效的文件夹名称。
+Choose an existing local folder.	请选择已有的本地文件夹。
+A file or folder with this name already exists.	同名文件或文件夹已存在。
+Cannot create the project folder here. Check permissions or choose another location.	无法在此创建项目目录。请检查权限或选择其他位置。
+Could not select a folder. Try again.	无法选择文件夹，请重试。
+The folder was created but could not be opened.	目录已创建，但无法打开。
+Search projects	搜索项目
+Loading recent projects…	正在加载最近的项目…
+Could not load recent projects.	无法加载最近的项目。
+Could not open the project.	无法打开项目。
+No matching projects	没有匹配的项目
+Project folder not found	找不到项目目录
+Cannot access project folder	无法访问项目目录
+Refresh recent projects	刷新最近的项目
+Create a new project or open an existing one.	新建项目或打开已有项目。
+Open a project	打开项目
+Appearance and behavior	外观与行为
+Project settings	项目设置
+Select Theme	选择主题
+Color theme	配色主题
+Open Recent	打开最近的项目
+The folder could not be verified. Select it again using File > Open.	无法确认目录归属，请通过“文件 > 打开”重新选择。
+Change Signature	更改签名
+Choose Run Configuration	选择并运行配置
+Choose an execution to stop	选择要停止的运行目标
+Edited in open files	已打开文件中的修改
+Existing methods may be replaced. Review the diff before applying.	可能会替换已有方法，请在应用前检查差异。
+Extract Method	提取方法
+Filter usages…	筛选用法…
+Find Usages in File	在文件中查找用法
+Generate	生成
+Inline Refactoring	内联重构
+Introduce Constant	引入常量
+Introduce Field	引入字段
+Introduce Variable	引入变量
+JDT LS did not offer this operation for the current selection.	JDT LS 未对当前选区提供此操作。
+No recent edits	没有最近修改
+No recent locations	没有最近位置
+Quick Definition	快速查看定义
+Recent Files	最近文件
+Recent Locations	最近位置
+Semantic navigation is unavailable for this file.	此文件暂不支持语义导航。
+Show Usages	显示用法
+This file is no longer available	此文件已不可用
+Choose only one delegate for each method signature.	每个方法签名只能选择一个委托对象。
+No matching language completions at this position.	当前位置没有匹配的语义补全项。
+Structure	结构
+Spring Boot	Spring Boot
+Hide Active Tool Window	隐藏当前工具窗口
+Maximize Tool Window	最大化工具窗口
+Settings…	设置…
+File Structure	文件结构
+Toggle Bookmark	切换书签
+Generate…	生成…
+Show Context Actions	显示上下文操作
+Code Completion	代码补全
+Basic Completion	基础补全
+Type-Matching Completion	智能类型补全
+Complete Current Statement	完成当前语句
+Parameter Info	参数信息
+Quick Documentation	快速文档
+Reformat Code	重新格式化代码
+Optimize Imports	优化导入
+Toggle Block Comment	切换块注释
+Refactor This…	重构此处…
+Undo Java Refactoring…	撤销 Java 重构…
+Run Context Configuration	运行当前上下文
+Debug Context Configuration	调试当前上下文
+Edit Configurations…	编辑配置…
+Evaluate Expression	计算表达式
+View Breakpoints	查看断点
+Commit…	提交…
+Local Changes	本地更改
+Find Action	查找操作
+Navigate	导航
+Code	代码
+Refactor	重构
+Generate Constructors...	生成构造方法…
+Generate hashCode() and equals()...	生成 hashCode() 和 equals()…
+Generate toString()...	生成 toString()…
+Override/Implement Methods...	重写或实现方法…
+Generate Delegate Methods...	生成委托方法…
+Generate Getters and Setters...	生成 getter 和 setter…
+The original window is unavailable. Open Settings from a project to edit keybindings.	原窗口已关闭。请从项目窗口打开设置，编辑快捷键。
+No refactorings are available for this selection.	当前选区没有可用的重构操作。
+Run Anything…	运行任意命令…
+Fix the invalid settings file and try again.	请修复设置文件中的格式错误后重试。
+The file changed. Review the conflicting settings before retrying.	设置文件已更改，请核对冲突项后重试。
+Could not save settings. Check write access and try again.	无法保存设置，请检查写入权限后重试。
+The settings update was interrupted. Try again.	设置更新中断，请重试。
+The project is no longer available.	项目已不可用。
+Could not save settings	无法保存设置
+Apply settings before closing?	关闭前应用设置吗？
+Discarding removes all unapplied changes in this window.	放弃后，此窗口中尚未应用的更改将丢失。
+Discard unapplied changes in this scope	放弃当前范围内未应用的更改
+Apply changes and close	应用更改并关闭
+Enter a positive whole number.	请输入正整数。
+Enter a value or remove the empty row.	请输入内容或移除空行。
+Each plugin can appear only once.	同一个插件只能添加一次。
+Enter a server name after !.	请在 ! 后输入服务器名称。
+Empty argument	空参数
+Use ... to include inherited entries.	使用 ... 包含继承的条目。
+Use ! to disable a server and ... to include the rest.	在名称前加 ! 停用该服务器，使用 ... 包含其他服务器。
+These patterns extend the inherited list.	这些模式会追加到继承列表。
+Boolean	布尔值
+Null	空值
+Object	对象
+File patterns	文件匹配模式
+Add pattern	添加模式
+Replace value	替换值
+Keep current value	保留当前值
+Enter a name	请输入名称
+Enter a value	请输入值
+Use four ASCII letters or digits	请输入四个 ASCII 字母或数字
+Enter a whole number from 0 to 4294967295	请输入 0 到 4294967295 范围内的整数
+Use exactly two characters	请输入两个字符
+Enter a valid variable name	请输入有效的变量名称
+Enter a valid file pattern	请输入有效的文件匹配模式
+Enter a valid file pattern.	请输入有效的文件匹配模式。
+Each pattern must be unique	匹配模式不可重复
+This value contains nested options	此值包含嵌套选项
+Settings changed. Reopen this list.	设置已更改，请重新打开此列表。
+Language server	语言服务器
+Named server	指定服务器
+Server name	服务器名称
+Code action	代码操作
+Code action ID	代码操作 ID
+External command	外部命令
+Add formatter	添加格式化工具
+Add argument	添加参数
+Conda manager	Conda 管理器
+Turning this off removes the configured environment options.	关闭后将移除已配置的环境选项。
+Enter a command.	请输入命令。
+Enter a language server name.	请输入语言服务器名称。
+Enter a code action ID.	请输入代码操作 ID。
+Use a line height of at least 1 with up to two decimal places.	行高至少为 1，最多保留两位小数。
+Remove the null character.	请移除空字符。
+Limit open tabs	限制打开的标签数
+Maximum number of tabs	标签数上限
+Enter one visible character.	请输入一个可见字符。
+Preview settings	预览版设置
+Edit Preview Settings	编辑预览版设置
+Choose Profile	选择配置
+Settings Profile	设置配置
+Profile	配置
+Choose a saved settings profile for this session.	为当前会话选择已保存的偏好设置。
+Edit the preferences used only by preview builds.	编辑仅在预览版中使用的偏好设置。
+Enter a worktree-relative XML or JSON report path.	请输入工作树内的 XML 或 JSON 报告相对路径。
+Disable Discovery	停用自动发现
+Report discovery disabled	已停用报告自动发现
+Parameters	参数
+Add parameter	添加参数
+Use a lowercase file extension without a dot	请输入不含点号的小写文件扩展名
+Use a rule key such as python:S139	请输入形如 python:S139 的规则键
+Enter a number within the allowed range.	请输入有效范围内的数字。
+Use the matching Prettier setting for this option.	请在对应的 Prettier 设置项中修改此选项。
+Enable or disable this rule, or add a parameter.	请启用或禁用这条规则，或添加参数。
+Choose a Gradle installation outside the workspace with an executable launcher and a Gradle core JAR.	请选择工作区外的 Gradle 安装目录。目录中须有可执行的启动脚本和 Gradle 核心 JAR。
+Java project changed. Review it before reloading.	Java 项目已变化。请核对后再重新加载。
+No imported Java build files were found for this project.	此项目中未找到已导入的 Java 构建文件。
+Save changes to the build files before reloading.	请先保存构建文件的更改，再重新加载。
+JDT did not confirm a new Java model. Check the build tools and dependencies.	JDT 未确认新的 Java 项目模型。请检查构建工具和依赖。
+Find usages of a compiled declaration from a source reference.	请从源码引用处查找此编译声明的用法。
+JDT LS requires a full JDK 25. Select one in Project Structure → Build tools → JDT LS.	JDT LS 需要完整的 JDK 25。请在「项目结构 → 构建工具 → JDT LS」中选择。
+This JDK is hidden.	此 JDK 已隐藏。
+Compiled declaration	编译声明
+Java services require a trusted local project that is not shared.	Java 服务仅适用于受信任、未共享的本地项目。
+The project or its Java settings changed. Check the selected project and retry.	项目或 Java 设置已变化。请核对所选项目后重试。
+Open a Java source file in this project and try again.	请打开此项目中的 Java 源文件后重试。
+No matching Java language service is enabled for this project.	此项目尚未启用对应的 Java 语言服务。
+This Java service is already restarting.	此 Java 服务正在重启。
+This Java service is shared by multiple projects. Restart it from the language services menu.	多个项目共用此 Java 服务。请从语言服务菜单重启。
+Java service startup failed. Check the selected JDK in Project Structure.	Java 服务启动失败。请在项目结构中检查所选 JDK。
+Timed out waiting for the Java language service.	等待 Java 语言服务超时。
+Maven is already running	Maven 正在运行
+Maven import failed. Check the Maven settings and try again.	Maven 导入失败。请检查 Maven 设置后重试。
+Maven import cancelled	已取消 Maven 导入
+Maven project changed. Select the project again.	Maven 项目已变化。请重新选择项目。
+Select Gradle home	选择 Gradle 安装目录
+Could not select a Gradle installation.	无法选择 Gradle 安装目录。
+Incomplete Maven Wrapper. Restore the script and properties together.	Maven Wrapper 不完整。请一并恢复启动脚本和属性文件。
+Last import	上次导入
+Maven importer JVM	Maven 导入器 JVM
+No Maven or Gradle builds found.	未找到 Maven 或 Gradle 构建。
+Choose a build root	选择构建根目录
+Checking build tools	正在检查构建工具
+Gradle installation	Gradle 安装目录
+Choose Gradle installation…	选择 Gradle 安装目录…
+Use automatic detection	使用自动检测
+Apply changes before reloading.	请先应用更改，再重新加载。
+Checking Gradle installation…	正在检查 Gradle 安装目录…
+Restarting language service…	正在重启语言服务…
+Reloading project model…	正在重新加载项目模型…
+The selected project changed. Reopen Project Structure and try again.	所选项目已变化。请重新打开项目结构后重试。
+This Gradle installation changed in another window. Discard changes and try again.	另一窗口已修改此 Gradle 安装目录。请放弃当前更改后重试。
+JDT LS could not start.	JDT LS 启动失败。
+Spring Tools could not start.	Spring Tools 启动失败。
+Check JDK	检查 JDK
+Project settings saved.	项目设置已保存。
+Project model reloaded.	项目模型已重新加载。
+Check the Gradle installation, Wrapper and JVM, then retry.	请检查 Gradle 安装目录、Wrapper 和 JVM 后重试。
+Reload Gradle project?	重新加载 Gradle 项目？
+Reload Maven project?	重新加载 Maven 项目？
+Reloading can run build scripts, download dependencies and modify project files.	重新加载可能运行构建脚本、下载依赖并修改项目文件。
+Gradle import failed. Check the build and reload it from the Gradle window.	Gradle 导入失败。请检查构建配置，然后在 Gradle 窗口中重新加载。
+Reload Java project?	重新加载 Java 项目？
+A full JDK 25 is required to start JDT LS.	启动 JDT LS 需要完整的 JDK 25。
+Java import failed. Check the build tools and dependencies.	Java 导入失败。请检查构建工具和依赖。
+JDT uses a different installation for this Java version	此 Java 版本在 JDT 中使用另一套安装
+Starting JDT LS…	正在启动 JDT LS…
+Multiple Java services are active in this project.	此项目中有多个 Java 服务正在运行。
+Java model ready	Java 项目模型已就绪
+Importing Java modules…	正在导入 Java 模块…
+Java import failed. Showing the last successful model.	Java 导入失败。当前显示上次成功导入的模型。
+No Java modules were imported. Check the build tools and dependencies.	未导入任何 Java 模块。请检查构建工具和依赖。
+Java model not loaded	尚未加载 Java 项目模型
+Load Java project	加载 Java 项目
+Reload Java project	重新加载 Java 项目
+Language service failed to start.	语言服务启动失败。
+Running with	当前运行环境
+Apply and restart	应用并重启
+Restart service	重启服务
+Start service	启动服务
+Language services	语言服务
+Build JVMs	构建 JVM
+Maven project unavailable. Reopen it from Project Structure.	Maven 项目不可用。请从项目结构中重新打开。
+Trust this project to preview its Maven environment.	信任此项目后即可预览 Maven 环境。
+Check the POM and save any pending changes before reloading.	请检查 POM 并保存未提交的编辑，再重新加载。
+Review project trust before loading the Java model or running build tools.	加载 Java 项目模型或运行构建工具前，请核对项目信任设置。
+Java Application	Java 应用程序
+Java Application…	Java 应用程序…
+Choose a Java project file first.	请先选择 Java 项目文件。
+Select a main class in this module.	选择此模块中的主类
+VM options	虚拟机选项
+Choose a working directory inside the selected Java project.	请在所选 Java 项目内指定工作目录。
+Enter a valid environment variable name.	请输入有效的环境变量名。
+Variable name	变量名
+Choose a module.	选择模块
+A configuration already uses this name.	已有同名配置，请更换名称。
+Save or reset your changes before switching configurations.	切换配置前，请先保存或重置当前更改。
+Copy of {}	{} 的副本
+Configuration saved. Select it after the project refreshes.	配置已保存，项目刷新后可重新选择。
+New Configuration	新建配置
+Duplicate Configuration	复制配置
+Use project settings	跟随项目设置
+Run JDK	运行 JDK
+Stop on entry when debugging	调试时在入口处暂停
+Add variable	添加变量
+Remove variable	移除变量
+Build and run	构建与运行
+Build module before launch	启动前构建模块
+Run/Debug Configurations	运行与调试配置
+Discard changes to this configuration?	要放弃对此配置的更改吗？
+Continue Editing	继续编辑
+Keep Java arguments on a single line.	请在一行内输入 Java 参数。
+Close the double quote in the argument list.	参数中的双引号未闭合。
+Save the Java source file before launching the application.	请先保存 Java 源文件，再启动应用。
+Save Configuration…	保存配置…
+Preparing Java application…	正在准备启动 Java 应用…
+Cancel Java launch	取消启动 Java 应用
+Main class not found in the selected module.	在所选模块中找不到主类。
+Java entry point scan incomplete. Check the source package and module.	Java 入口扫描未完成，请检查源码包和模块。
+Some Java main classes have not been checked. Open the source file and refresh.	部分 Java 主类尚未核实，请打开源文件后刷新。
+Java Run is available for verified main classes. Install Java debug and test tools for debugging and test discovery.	可直接运行已确认的主类。调试和发现测试需要安装 Java 调试与测试工具。
+The Java application changed. Check its module, save your changes and run again.	Java 应用已更改，请检查模块并保存更改后重新运行。
+This Java main class occurs in several modules. Select the module to run.	多个模块包含同名 Java 主类，请指定要运行的模块。
+JDT LS could not build the selected Java module.	JDT LS 无法构建所选 Java 模块。
+Java build failed or was cancelled. Check project diagnostics.	Java 构建失败或已取消，请查看项目诊断。
+Select a project, module or run JDK	请为项目、模块或运行配置选择 JDK
+No compatible JDK for this release. Check Project Structure.	未找到此版本的兼容 JDK，请检查项目结构。
+Several JDKs match. Choose a run JDK in Project Structure.	多个 JDK 符合要求，请在项目结构中指定运行 JDK。
+Select a trusted local project with writable run configurations.	请选择运行配置可写的受信任本地项目。
+The project or debug configuration changed. Reload the configurations.	项目或调试配置已更改，请重新加载配置。
+Finish editing or saving your run configurations before making this change.	请先完成运行配置的编辑或保存。
+Fix invalid or duplicate fields in the run configurations file before saving.	请先修复运行配置文件中无效或重复的字段。
+Check the Java application name and launch settings.	请检查 Java 应用名称和启动设置。
+Use JVM properties or memory options, without agents or classpath overrides	请使用 JVM 属性或内存选项，不支持添加代理或覆盖类路径。
+Invalid Java environment override	无法应用此 Java 环境变量，请检查名称和保留变量。
+Invalid Java arguments	Java 参数无效
+Java classpath or JDK changed. Refresh before running	Java 类路径或 JDK 已更改，请刷新后再运行。
+Choose a production Java source file	请选择非测试目录中的 Java 源文件。
+Choose a module inside the Java project	请选择 Java 项目内的模块。
+Choose JDK 8 or newer	请选择 JDK 8 或更高版本。
+JDT project is not in the current import	当前导入中找不到此 JDT 项目。
+Ambiguous JDT project name	多个 JDT 项目使用同一名称。
+Compiled main class does not match the selected Java application	编译产物中的主类与所选 Java 应用不匹配。
+Missing, linked or ambiguous Java main class. Rebuild the selected module	主类缺失、使用了链接或存在多个匹配项，请重新构建所选模块。
+Java runtime or source path crosses a worktree boundary	Java 运行时路径或源码路径超出了工作树范围。
+The selected Java module's production output is missing from the runtime paths	运行路径中缺少所选 Java 模块的生产编译产物。
+No unique production source root and output for the Java main class	无法确定此 Java 主类的生产源码根和输出目录。
+Choose a Java application configuration	请选择 Java 应用程序配置。
+Edit Configuration…	编辑配置…
+Could not start the Java debugger. Check the debug tools and restart JDT LS.	无法启动 Java 调试器，请检查调试组件并重启 JDT LS。
+Could not discover Java main classes. Refresh the project import.	无法查找 Java 主类，请重新导入项目。
+Could not resolve the Java classpath. Refresh the project import.	无法解析 Java 类路径，请重新导入项目。
+Could not discover Java tests. Check the test tools and restart JDT LS.	无法发现 Java 测试，请检查测试组件并重启 JDT LS。
+The Spring Boot launch changed. Check the service and try again.	Spring Boot 启动目标已更改，请核对服务后重试。
+Choose a trusted Spring Tools JAR outside the workspace.	请选择工作区外可信的 Spring Tools JAR。
+Spring Tools failed. Check the JAR or review the JDK in Project Structure.	Spring Tools 运行失败。请检查 JAR，或在项目结构中检查 JDK。
+Java applications can run while Spring Tools is unavailable.	Spring Tools 不可用，仍可运行 Java 应用。
+Choose a Spring Boot main class or clear the profiles and server port.	请选择 Spring Boot 主类，或清空激活的 Profile 和服务端口。
+Refreshing Spring services. Your draft is retained.	正在刷新 Spring 服务，草稿已保留。
+Spring Tools JAR (user)	Spring Tools JAR（用户）
+Choose trusted JAR…	选择可信 JAR…
+Clear binding	清除绑定
+Checking Spring Tools JAR…	正在检查 Spring Tools JAR…
+The Spring Tools JAR changed in another window. Discard changes and try again.	另一窗口已更改 Spring Tools JAR。请放弃更改后重试。
+Spring Tools settings changed. Review the current JAR and select again.	Spring Tools 设置已更改。请核对当前 JAR 后重新选择。
+Smart Step Into	智能单步进入
+This debugger does not support Smart Step Into	当前调试器不支持智能单步进入
+Smart Step Into needs a paused stack frame	请先选中暂停线程的顶层栈帧
+No calls to step into here	当前位置没有可进入的调用
+Could not step into the selected call	无法进入所选调用
+Stop selected run	停止所选实例
+Restart selected run	重新运行所选实例
+Stopped by user	已手动停止
+Access revoked	已撤销访问权限
+Termination signal	终止信号
+Task group	任务组
+Select a run	选择运行实例
+No output	没有输出
+Clear console	清空控制台
+Starting debugger…	正在启动调试器…
+Program is running	程序正在运行
+Waiting for frames…	正在获取栈帧…
+No stack frames	没有可用的栈帧
+Show Execution Point	显示执行点
+This session uses the debug console	此会话使用调试控制台
+Paused at breakpoint	已在断点处暂停
+Paused on exception	已因异常暂停
+Paused on entry	已在入口处暂停
+No current execution point	当前没有可定位的执行点
+Console history limit reached	控制台已达到历史记录上限
+Show {count} more frames	显示另外 {count} 个栈帧
+No project frames	没有项目内的栈帧
+Session History	会话历史
+New Configuration…	新建配置…
+Data breakpoint not verified	调试器尚未确认数据断点
+Could not update data breakpoints. Previous settings restored.	数据断点更新失败，已恢复之前的设置。
+Go to Related Symbol	转到相关符号
+Search related symbols…	搜索相关符号…
+Finding related symbols…	正在查找相关符号…
+No related symbols at the cursor	光标处没有相关符号
+No related symbols in the available indexes	已就绪的索引中没有相关符号
+Related symbols require a trusted, imported Java project.	转到相关符号需要已受信任且导入完成的 Java 项目。
+Save changes to find related symbols.	请先保存更改，再查找相关符号。
+Request mapping	请求映射
+Interface method	接口方法
+Configuration key	配置键
+Database table	数据表
+Database column	数据列
+Spring Tools is not configured.	尚未配置 Spring Tools。
+Choose a parent declaration…	选择父级声明…
+Could not find parent declarations	无法查找父级声明
+Could not load method hierarchy	无法加载方法层级
+Could not open the Java declaration	无法打开 Java 声明
+Fetching method hierarchy…	正在加载方法层级…
+Finding parent declarations…	正在查找父级声明…
+Go to Super Method or Class	转到父方法或父类
+Java declaration is unavailable	Java 声明不可用
+Java hierarchy is out of date	Java 层级已过期
+Java navigation requires a trusted local project and JDT LS	Java 导航需要已受信任的本地项目和 JDT LS
+Method Hierarchy	方法层级
+No overridable method at the cursor	光标处没有可重写的方法
+No parent declaration found	未找到父级声明
+No related methods found	未找到相关方法
+Opening Java declaration…	正在打开 Java 声明…
+Parent Methods	父方法
+Parent method	父方法
+Search method hierarchy…	搜索方法层级…

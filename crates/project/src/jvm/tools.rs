@@ -314,16 +314,24 @@ pub(super) async fn recording(
     Ok(report)
 }
 
-pub(crate) async fn read_persistence(
+pub(crate) fn persistence_jdk(
     settings: &settings::JdkSettingsContent,
     roots: &[PathBuf],
+) -> Result<JdkInstallation> {
+    let jdk = select(settings, roots, Reader::Persistence)?;
+    // A cached report still depends on a usable tool inside the selected JDK.
+    program(&jdk, "java")?;
+    Ok(jdk)
+}
+
+pub(crate) async fn read_persistence(
+    jdk: &JdkInstallation,
     mut request: Vec<u8>,
     libraries: Vec<Vec<u8>>,
     cancel: &Cancel,
     executor: &gpui::BackgroundExecutor,
 ) -> Result<Vec<u8>> {
     check(cancel)?;
-    let jdk = select(settings, roots, Reader::Persistence)?;
     let directory = isolated()?;
     let source = directory.path().join("OrmReader.java");
     std::fs::write(&source, include_bytes!("../java_orm/OrmReader.java"))?;
@@ -339,7 +347,7 @@ pub(crate) async fn read_persistence(
         request.extend_from_slice(text);
     }
     Invocation {
-        jdk: &jdk,
+        jdk,
         tool: "java",
         directory: directory.path(),
         args: vec!["--source".into(), "25".into(), source.into_os_string()],

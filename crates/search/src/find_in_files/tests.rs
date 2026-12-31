@@ -1,6 +1,9 @@
 use super::{replace::Operation, *};
 use gpui::{TestAppContext, VisualTestContext};
-use project::FakeFs;
+use project::{
+    FakeFs,
+    trusted_worktrees::{self, PathTrust, TrustedWorktrees},
+};
 use serde_json::json;
 use settings::SettingsStore;
 use util::path;
@@ -174,8 +177,21 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
                 dialog.results.hits.len()
             );
         });
-        let files = buffers(&dialog, &cx);
-        let original = contents(&files, &cx);
+        // Results already own the immutable pre-edit snapshots. Keeping a
+        // second String per source would inflate both replace and undo RSS.
+        let verify = |cx: &VisualTestContext, changed: bool| {
+            dialog.read_with(cx, |dialog, cx| {
+                for file in &dialog.results.files {
+                    let original = file.snapshot.text();
+                    let expected = if changed {
+                        original.replace(query, replacement)
+                    } else {
+                        original
+                    };
+                    assert!(file.buffer.read(cx).text() == expected);
+                }
+            });
+        };
         if replace_all {
             run(&dialog, Operation::All, &mut cx);
             assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
@@ -187,10 +203,8 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
             dialog.read_with(&cx, |dialog, _| {
                 assert!(dialog.error.is_none(), "{:?}", dialog.error)
             });
-            for (buffer, source) in files.iter().zip(&original) {
-                let expected = source.replace(query, replacement);
-                assert!(buffer.read_with(&cx, |buffer, _| buffer.text() == expected));
-            }
+            verify(&cx, true);
+            eprintln!("STAGE checked_edit");
             let editor = workspace
                 .read_with(&cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
                 .expect("undoable editor");
@@ -200,7 +214,8 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
             });
             settle(&mut cx);
             eprintln!("undo {:?}", start.elapsed());
-            assert!(contents(&files, &cx) == original);
+            verify(&cx, false);
+            eprintln!("STAGE checked_undo");
         } else {
             workspace.update_in(&mut cx, |workspace, window, cx| {
                 workspace.hide_modal(window, cx)
@@ -208,6 +223,7 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
         }
         let expected = paths
             .iter()
+            .filter(|path| path.extension() == Some("rs"))
             .filter_map(|path| {
                 let source =
                     std::fs::read_to_string(root.join(path.as_unix_str())).expect("read source");
@@ -219,7 +235,8 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
             assert!(!expected.is_empty());
             assert_eq!(dialog.results.files.len(), expected.len());
             assert_eq!(dialog.results.hits.len(), expected.values().sum::<usize>());
-            for (file, source) in dialog.results.files.iter().zip(&original) {
+            for file in &dialog.results.files {
+                let source = file.snapshot.text();
                 assert_eq!(
                     expected.get(&file.key.path),
                     Some(&source.matches(query).count())
@@ -227,7 +244,7 @@ async fn benchmark_luma_find_replace(cx: &mut TestAppContext) {
                 assert!(
                     std::fs::read_to_string(root.join(file.key.path.as_unix_str()))
                         .expect("read source")
-                        == *source
+                        == source
                 );
             }
         });
@@ -281,6 +298,35 @@ async fn cancelling_confirmed_replace_discards_pending_work(cx: &mut TestAppCont
     assert_eq!(contents(&files, &cx), ["one", "one"]);
 }
 
+fn assert_search_problem(dialog: &Entity<FindDialog>, cx: &mut VisualTestContext) {
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let expected = dialog.read(cx).error.as_deref();
+        let tree: serde_json::Value = serde_json::from_str(
+            &window
+                .debug_a11y_tree_json()
+                .expect("search accessibility tree"),
+        )
+        .expect("accessibility JSON");
+        let alerts = tree["nodes"]
+            .as_object()
+            .expect("search nodes")
+            .values()
+            .map(|node| &node["aria"])
+            .filter(|aria| aria["role"] == "Alert")
+            .map(|aria| aria["label"].as_str().expect("named search problem"))
+            .collect::<Vec<_>>();
+        assert_eq!(alerts, expected.into_iter().collect::<Vec<_>>());
+    });
+    // GPUI only retains selector bounds in debug builds.
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        cx.debug_bounds("find-empty-problem").is_some(),
+        dialog.read_with(cx, |dialog, _| dialog.error.is_some())
+    );
+}
+
 #[gpui::test]
 async fn file_scopes_masks_cancellation_and_invalid_patterns(cx: &mut TestAppContext) {
     let (mut cx, _workspace, dialog) = setup(
@@ -313,6 +359,7 @@ async fn file_scopes_masks_cancellation_and_invalid_patterns(cx: &mut TestAppCon
             .update(cx, |editor, cx| editor.set_text("[", window, cx));
     });
     settle(&mut cx);
+    assert_search_problem(&dialog, &mut cx);
     dialog.update_in(&mut cx, |dialog, window, cx| {
         assert!(dialog.phase == Phase::Invalid);
         assert!(dialog.results.files.is_empty());
@@ -337,6 +384,7 @@ async fn file_scopes_masks_cancellation_and_invalid_patterns(cx: &mut TestAppCon
             .update(cx, |editor, cx| editor.set_text("notfound", window, cx));
     });
     settle(&mut cx);
+    assert_search_problem(&dialog, &mut cx);
     dialog.read_with(&cx, |dialog, _| {
         assert!(dialog.phase == Phase::Ready);
         assert!(dialog.results.hits.is_empty());
@@ -358,7 +406,7 @@ async fn excluded_occurrences_captures_and_multifile_undo(cx: &mut TestAppContex
     });
     replace(&dialog, "part$1", &mut cx);
     let files = buffers(&dialog, &cx);
-    dialog.update(&mut cx, |dialog, cx| {
+    dialog.update_in(&mut cx, |dialog, window, cx| {
         assert_eq!(dialog.results.rows.len(), 3);
         assert_eq!(
             dialog
@@ -367,7 +415,7 @@ async fn excluded_occurrences_captures_and_multifile_undo(cx: &mut TestAppContex
                 .map(|(_, new)| new.as_ref()),
             Some("part1")
         );
-        dialog.toggle_excluded(1, cx);
+        dialog.toggle_excluded(1, window, cx);
     });
     run(&dialog, Operation::All, &mut cx);
     assert_eq!(contents(&files, &cx), ["甲 item1 item2", "item3"]);
@@ -426,7 +474,9 @@ async fn replace_selected_preserves_exclusions_and_case(cx: &mut TestAppContext)
     dialog.update(&mut cx, |dialog, _| dialog.preserve_case = true);
     replace(&dialog, "longer", &mut cx);
     let files = buffers(&dialog, &cx);
-    dialog.update(&mut cx, |dialog, cx| dialog.toggle_excluded(1, cx));
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        dialog.toggle_excluded(1, window, cx)
+    });
     run(&dialog, Operation::Selected, &mut cx);
     assert_eq!(contents(&files, &cx), ["LONGER Old old"]);
     dialog.read_with(&cx, |dialog, _| {
@@ -627,10 +677,10 @@ async fn large_batched_search_replaces_only_remaining_hits(cx: &mut TestAppConte
     let files = buffers(&dialog, &cx);
     assert_eq!(files.len(), 128);
     replace(&dialog, "two", &mut cx);
-    dialog.update(&mut cx, |dialog, cx| {
+    dialog.update_in(&mut cx, |dialog, window, cx| {
         assert_eq!(dialog.results.hits.len(), 8192);
         for index in (0..8192).step_by(2) {
-            dialog.toggle_excluded(index, cx);
+            dialog.toggle_excluded(index, window, cx);
         }
     });
     run(&dialog, Operation::All, &mut cx);
@@ -812,4 +862,831 @@ async fn editor_unfolds_only_changed_buffers_after_replacement(cx: &mut TestAppC
         assert!(editor.is_buffer_folded(second_id, cx));
         assert!(editor.display_text(cx).contains("unsafe pub fn one"));
     });
+}
+
+const STRUCTURAL_COMMIT: &str = "0123456789012345678901234567890123456789";
+
+async fn switch_structural_branch(fs: &FakeFs, branch: &str) {
+    fs.insert_file(
+        path!("/sample/.git/HEAD"),
+        format!("ref: refs/heads/{branch}\n").into_bytes(),
+    )
+    .await;
+    fs.set_branch_name(path!("/sample/.git").as_ref(), Some(branch));
+}
+
+async fn structural_dialog(
+    cx: &mut TestAppContext,
+) -> (VisualTestContext, Entity<Workspace>, Entity<FindDialog>) {
+    init(cx);
+    cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/sample"),
+        json!({
+            ".git": {"refs": {"heads": {
+                "main": format!("{STRUCTURAL_COMMIT}\n"),
+                "experiment": format!("{STRUCTURAL_COMMIT}\n"),
+            }}},
+            "a.rs": "fn a() { send(  order ); /* send(order) */ }",
+            "b.rs": "fn b() { send(other); let text = \"send(other)\"; }",
+            "c.txt": "send(opaque)",
+        }),
+    )
+    .await;
+    fs.with_git_state(path!("/sample/.git").as_ref(), false, |state| {
+        for reference in ["HEAD", "refs/heads/main", "refs/heads/experiment"] {
+            state
+                .refs
+                .insert(reference.to_owned(), STRUCTURAL_COMMIT.to_owned());
+        }
+    })
+    .expect("shared commit");
+    switch_structural_branch(&fs, "main").await;
+    let project = Project::test_with_worktree_trust(fs, [path!("/sample").as_ref()], cx).await;
+    cx.update(|cx| {
+        let project = project.read(cx);
+        project.languages().add(language::rust_lang());
+        let store = project.worktree_store();
+        let roots = project
+            .visible_worktrees(cx)
+            .map(|tree| PathTrust::Worktree(tree.read(cx).id()))
+            .collect();
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust")
+            .update(cx, |trust, cx| trust.trust(&store, roots, cx));
+    });
+    let current = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/sample/a.rs"), cx)
+        })
+        .await
+        .expect("source");
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = window
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .expect("workspace");
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_project_item::<Editor>(
+            None,
+            current.clone(),
+            true,
+            true,
+            true,
+            false,
+            window,
+            cx,
+        )
+    });
+    settle(&mut cx);
+    cx.dispatch_action(StructuralReplace);
+    let dialog = workspace
+        .read_with(&cx, |workspace, cx| {
+            workspace.active_modal::<FindDialog>(cx)
+        })
+        .expect("structural replace action");
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        assert!(dialog.context == SearchContext::Structural && dialog.replace);
+        assert_eq!(dialog.current.as_ref(), Some(&current));
+        dialog.query.update(cx, |editor, cx| {
+            editor.set_text("send($item:identifier$)", window, cx)
+        });
+        dialog.replacement.update(cx, |editor, cx| {
+            editor.set_text("publish($item$)", window, cx)
+        });
+    });
+    settle(&mut cx);
+    dialog.read_with(&cx, |dialog, _| {
+        assert!(dialog.phase == Phase::Ready, "{:?}", dialog.error);
+        assert_eq!(dialog.results.files.len(), 2);
+        assert_eq!(dialog.results.hits.len(), 2);
+    });
+    (cx, workspace, dialog)
+}
+
+#[gpui::test]
+async fn structural_replace_rejects_a_checkout_before_the_repository_scan(cx: &mut TestAppContext) {
+    assert_pending_checkout_rejected(false, cx).await;
+}
+
+#[gpui::test]
+async fn structural_replace_rejects_a_round_trip_before_the_repository_scan(
+    cx: &mut TestAppContext,
+) {
+    assert_pending_checkout_rejected(true, cx).await;
+}
+
+async fn assert_pending_checkout_rejected(return_to_main: bool, cx: &mut TestAppContext) {
+    let (mut cx, workspace, dialog) = structural_dialog(cx).await;
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    let project = workspace.read_with(&cx, |workspace, _| workspace.project().clone());
+    let fs = project.read_with(&cx, |project, _| project.fs().as_fake());
+    run(&dialog, Operation::All, &mut cx);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
+    fs.pause_events();
+    switch_structural_branch(&fs, "experiment").await;
+    if return_to_main {
+        switch_structural_branch(&fs, "main").await;
+    }
+    cx.dispatch_action(menu::Confirm);
+    settle(&mut cx);
+    project.read_with(&cx, |project, cx| {
+        let repository = project
+            .repositories(cx)
+            .values()
+            .next()
+            .expect("repository");
+        assert_eq!(
+            repository
+                .read(cx)
+                .branch
+                .as_ref()
+                .expect("cached branch")
+                .name(),
+            "main"
+        );
+    });
+    assert_eq!(contents(&files, &cx), original);
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(dialog.phase == Phase::Invalid);
+        assert_eq!(
+            dialog.error.as_deref(),
+            Some(ui::t(
+                "The Git branch or commit changed. Request another preview."
+            ))
+        );
+        assert!(!dialog.can_run(Operation::All, cx));
+    });
+    for file in &files {
+        assert!(file.update(&mut cx, |buffer, cx| buffer.undo(cx)).is_none());
+    }
+    fs.unpause_events_and_flush();
+}
+
+#[gpui::test]
+async fn structural_replace_rejects_a_branch_round_trip_during_confirmation(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, workspace, dialog) = structural_dialog(cx).await;
+    let project = workspace.read_with(&cx, |workspace, _| workspace.project().clone());
+    let fs = project.read_with(&cx, |project, _| project.fs().as_fake());
+    let assert_branch = |branch: &str, cx: &VisualTestContext| {
+        project.read_with(cx, |project, cx| {
+            let repository = project
+                .repositories(cx)
+                .values()
+                .next()
+                .expect("repository");
+            let repository = repository.read(cx);
+            assert_eq!(repository.branch.as_ref().expect("branch").name(), branch);
+            assert_eq!(
+                repository.head_commit.as_ref().expect("HEAD").sha.as_ref(),
+                STRUCTURAL_COMMIT
+            );
+        });
+    };
+    assert_branch("main", &cx);
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    assert_eq!(original.len(), 2);
+    cx.dispatch_action(ReplaceAll);
+    settle(&mut cx);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
+    switch_structural_branch(&fs, "experiment").await;
+    settle(&mut cx);
+    assert_branch("experiment", &cx);
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        assert!(!dialog.confirming);
+        assert!(dialog.query.focus_handle(cx).is_focused(window));
+        assert_eq!(dialog.results.hits.len(), 2);
+        assert!(!dialog.can_run(Operation::Selected, cx));
+    });
+    switch_structural_branch(&fs, "main").await;
+    settle(&mut cx);
+    assert_branch("main", &cx);
+    cx.dispatch_action(menu::Confirm);
+    settle(&mut cx);
+    assert_eq!(contents(&files, &cx), original);
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(!dialog.confirming);
+        assert!(dialog.error.is_some());
+        assert!(!dialog.can_run(Operation::All, cx));
+    });
+    dialog.update_in(&mut cx, |dialog, window, cx| dialog.schedule(window, cx));
+    settle(&mut cx);
+    assert!(dialog.read_with(&cx, |dialog, cx| dialog.can_run(Operation::All, cx)));
+}
+
+#[gpui::test]
+async fn structural_replace_never_adopts_new_versions_while_searching(cx: &mut TestAppContext) {
+    let (mut cx, _workspace, dialog) = structural_dialog(cx).await;
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    let last = files.last().expect("last file");
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        dialog.schedule(window, cx);
+        last.update(cx, |buffer, cx| {
+            buffer.set_text("fn b() { send(another); }", cx);
+            assert!(buffer.undo(cx).is_some());
+        });
+    });
+    settle(&mut cx);
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(dialog.phase == Phase::Invalid, "{:?}", dialog.error);
+        assert!(!dialog.can_run(Operation::All, cx));
+    });
+    assert_eq!(contents(&files, &cx), original);
+    dialog.update_in(&mut cx, |dialog, window, cx| dialog.schedule(window, cx));
+    settle(&mut cx);
+    assert!(dialog.read_with(&cx, |dialog, cx| dialog.can_run(Operation::All, cx)));
+}
+
+#[gpui::test]
+async fn structural_search_shows_access_changes_instead_of_a_pattern_error(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, _workspace, dialog) = structural_dialog(cx).await;
+    dialog.update_in(&mut cx, |dialog, _, cx| {
+        let store = dialog.project.read(cx).worktree_store();
+        let root = dialog
+            .project
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .expect("root")
+            .read(cx)
+            .id();
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust")
+            .update(cx, |trust, cx| {
+                trust.restrict(
+                    store.downgrade(),
+                    [PathTrust::Worktree(root)].into_iter().collect(),
+                    cx,
+                );
+            });
+    });
+    settle(&mut cx);
+    dialog.update_in(&mut cx, |dialog, window, cx| dialog.schedule(window, cx));
+    settle(&mut cx);
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(dialog.phase == Phase::Invalid && dialog.results.hits.is_empty());
+        assert_eq!(
+            dialog.error.as_deref(),
+            Some(ui::t(
+                "Open a trusted source file with a syntax grammar to search its language."
+            ))
+        );
+        assert!(!dialog.can_run(Operation::All, cx));
+    });
+    assert_search_problem(&dialog, &mut cx);
+}
+
+#[gpui::test]
+async fn structural_replace_rejects_lost_trust_even_if_restored_before_confirmation(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, _workspace, dialog) = structural_dialog(cx).await;
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    run(&dialog, Operation::All, &mut cx);
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        assert!(dialog.confirming);
+        let project = dialog.project.read(cx);
+        let store = project.worktree_store();
+        let root = project
+            .visible_worktrees(cx)
+            .next()
+            .expect("tree")
+            .read(cx)
+            .id();
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust")
+            .update(cx, |trust, cx| {
+                trust.restrict(
+                    store.downgrade(),
+                    [PathTrust::Worktree(root)].into_iter().collect(),
+                    cx,
+                );
+                trust.trust(
+                    &store,
+                    [PathTrust::Worktree(root)].into_iter().collect(),
+                    cx,
+                );
+            });
+        // These events are delivered after this update. The action must fail independently.
+        dialog.confirm_all(window, cx);
+        assert!(dialog.applying.is_none());
+    });
+    settle(&mut cx);
+    assert_eq!(contents(&files, &cx), original);
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(!dialog.confirming);
+        assert!(dialog.error.is_some());
+        assert!(!dialog.can_run(Operation::All, cx));
+    });
+}
+
+#[gpui::test]
+async fn structural_replace_rejects_same_path_recreated_during_confirmation(
+    cx: &mut TestAppContext,
+) {
+    use fs::Fs as _;
+    let (mut cx, _workspace, dialog) = structural_dialog(cx).await;
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    let fs = dialog.read_with(&cx, |dialog, cx| dialog.project.read(cx).fs().as_fake());
+    run(&dialog, Operation::All, &mut cx);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
+    // Disk operations can complete before the worktree watcher runs.
+    fs.pause_events();
+    fs.rename(
+        path!("/sample/b.rs").as_ref(),
+        path!("/sample/moved.rs").as_ref(),
+        Default::default(),
+    )
+    .await
+    .expect("rename last file");
+    fs.insert_file(
+        path!("/sample/b.rs"),
+        original.last().expect("b.rs").as_bytes().to_vec(),
+    )
+    .await;
+    settle(&mut cx);
+    cx.dispatch_action(menu::Confirm);
+    settle(&mut cx);
+    fs.unpause_events_and_flush();
+    assert_eq!(contents(&files, &cx), original);
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(!dialog.confirming);
+        assert!(dialog.error.is_some());
+        assert!(!dialog.can_run(Operation::All, cx));
+    });
+    assert!(
+        files
+            .first()
+            .expect("first target")
+            .update(&mut cx, |buffer, cx| buffer.undo(cx))
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn structural_replace_rejects_closing_the_last_target_editor(cx: &mut TestAppContext) {
+    let (mut cx, workspace, dialog) = structural_dialog(cx).await;
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    let last = files.last().expect("last target");
+    let editor = workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_project_item::<Editor>(
+            None,
+            last.clone(),
+            false,
+            false,
+            true,
+            false,
+            window,
+            cx,
+        )
+    });
+    dialog.update_in(&mut cx, |dialog, window, cx| dialog.schedule(window, cx));
+    settle(&mut cx);
+    run(&dialog, Operation::All, &mut cx);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
+    let pane = workspace.read_with(&cx, |workspace, _| workspace.active_pane().clone());
+    pane.update_in(&mut cx, |pane, window, cx| {
+        pane.remove_item(editor.entity_id(), false, false, window, cx);
+    });
+    settle(&mut cx);
+    dialog.update_in(&mut cx, |dialog, window, cx| dialog.confirm_all(window, cx));
+    settle(&mut cx);
+    assert_eq!(contents(&files, &cx), original);
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(dialog.phase == Phase::Invalid);
+        assert!(dialog.error.is_some());
+        assert!(!dialog.can_run(Operation::All, cx));
+    });
+}
+
+#[gpui::test]
+async fn structural_replace_rejects_an_edit_and_undo_after_confirm(cx: &mut TestAppContext) {
+    let (mut cx, _workspace, dialog) = structural_dialog(cx).await;
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    run(&dialog, Operation::All, &mut cx);
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        dialog.confirm_all(window, cx);
+        assert!(dialog.applying.is_some());
+        files.last().expect("last target").update(cx, |buffer, cx| {
+            buffer.set_text("fn b() { send(changed); }", cx);
+            assert!(buffer.undo(cx).is_some());
+        });
+    });
+    settle(&mut cx);
+    assert_eq!(contents(&files, &cx), original);
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(dialog.applying.is_none());
+        assert!(dialog.error.is_some());
+        assert!(!dialog.can_run(Operation::All, cx));
+    });
+    assert!(
+        files
+            .first()
+            .expect("first target")
+            .update(&mut cx, |buffer, cx| buffer.undo(cx))
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn structural_replace_excluding_a_file_requires_fresh_confirmation(cx: &mut TestAppContext) {
+    let (mut cx, workspace, dialog) = structural_dialog(cx).await;
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    cx.dispatch_action(menu::SelectNext);
+    cx.dispatch_action(ReplaceAll);
+    settle(&mut cx);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
+    cx.dispatch_action(ToggleExcluded);
+    settle(&mut cx);
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(!dialog.confirming);
+        assert_eq!(dialog.results.excluded, 1);
+        assert!(!dialog.can_run(Operation::Selected, cx));
+    });
+    assert_eq!(contents(&files, &cx), original);
+    cx.dispatch_action(ReplaceAll);
+    settle(&mut cx);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
+    cx.dispatch_action(menu::Confirm);
+    settle(&mut cx);
+    let changed = contents(&files, &cx);
+    assert!(changed.first().expect("a.rs").contains("publish(order)"));
+    assert_eq!(changed.last(), original.last());
+    let editor = workspace
+        .read_with(&cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .expect("transaction");
+    editor.update_in(&mut cx, |editor, window, cx| {
+        editor.undo(&editor::actions::Undo, window, cx)
+    });
+    settle(&mut cx);
+    assert_eq!(contents(&files, &cx), original);
+}
+
+#[gpui::test]
+async fn structural_replace_selected_keeps_the_excluded_target(cx: &mut TestAppContext) {
+    let (mut cx, _workspace, dialog) = structural_dialog(cx).await;
+    // A result-only file has no editor keeping its buffer alive during refresh.
+    let original = contents(&buffers(&dialog, &cx), &cx);
+    let current = dialog.read_with(&cx, |dialog, _| dialog.current.clone().expect("source"));
+    cx.dispatch_action(menu::SelectNext);
+    cx.dispatch_action(ToggleExcluded);
+    cx.dispatch_action(menu::SelectPrevious);
+    cx.dispatch_action(ReplaceNext);
+    settle(&mut cx);
+    assert!(current.read_with(&cx, |buffer, _| buffer.text().contains("publish(order)")));
+    assert_eq!(
+        contents(&buffers(&dialog, &cx), &cx).last(),
+        original.last()
+    );
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(dialog.phase == Phase::Ready, "{:?}", dialog.error);
+        assert_eq!(dialog.results.hits.len(), 1);
+        assert_eq!(dialog.results.excluded, 1);
+        assert!(!dialog.can_run(Operation::Selected, cx));
+        assert!(!dialog.can_run(Operation::All, cx));
+    });
+}
+
+#[gpui::test]
+async fn structural_replace_verifies_two_files_and_undo_restores_both(cx: &mut TestAppContext) {
+    let (mut cx, workspace, dialog) = structural_dialog(cx).await;
+    let files = buffers(&dialog, &cx);
+    let first = files.first().expect("open source");
+    first.update(&mut cx, |buffer, cx| {
+        buffer.set_text(format!("{} // unsaved", buffer.text()), cx);
+    });
+    dialog.update_in(&mut cx, |dialog, window, cx| dialog.schedule(window, cx));
+    settle(&mut cx);
+    assert_eq!(buffers(&dialog, &cx), files);
+    let original = contents(&files, &cx);
+    run(&dialog, Operation::All, &mut cx);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
+    assert_eq!(contents(&files, &cx), original);
+    run(&dialog, Operation::All, &mut cx);
+    let changed = contents(&files, &cx);
+    assert!(
+        changed
+            .iter()
+            .any(|source| source.contains("publish(order); /* send(order) */"))
+    );
+    assert!(
+        changed
+            .iter()
+            .any(|source| source.contains("publish(other); let text = \"send(other)\";"))
+    );
+    let editor = workspace
+        .read_with(&cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .expect("transaction");
+    editor.update_in(&mut cx, |editor, window, cx| {
+        assert!(editor.buffer().read(cx).as_singleton().is_none());
+        editor.undo(&editor::actions::Undo, window, cx)
+    });
+    settle(&mut cx);
+    assert_eq!(contents(&files, &cx), original);
+    assert!(first.read_with(&cx, |buffer, _| buffer.is_dirty()));
+    assert!(
+        !files
+            .last()
+            .expect("other source")
+            .read_with(&cx, |buffer, _| buffer.is_dirty())
+    );
+}
+
+#[gpui::test]
+async fn structural_replace_rejects_a_changed_last_file_and_malformed_output(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, _workspace, dialog) = structural_dialog(cx).await;
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    for replacement in ["publish($missing$)", "publish(("] {
+        replace(&dialog, replacement, &mut cx);
+        run(&dialog, Operation::All, &mut cx);
+        run(&dialog, Operation::All, &mut cx);
+        assert!(dialog.read_with(&cx, |dialog, _| dialog.error.is_some()));
+        assert_eq!(contents(&files, &cx), original);
+    }
+    replace(&dialog, "publish($item$)", &mut cx);
+    run(&dialog, Operation::All, &mut cx);
+    files
+        .last()
+        .expect("second file")
+        .update(&mut cx, |buffer, cx| {
+            buffer.set_text("fn unrelated() {}", cx)
+        });
+    let altered = contents(&files, &cx);
+    run(&dialog, Operation::All, &mut cx);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.error.is_some()));
+    assert_eq!(contents(&files, &cx), altered);
+}
+
+#[gpui::test]
+async fn text_replace_rechecks_all_file_policies_on_confirm(cx: &mut TestAppContext) {
+    let (mut cx, _workspace, dialog) = setup(
+        cx,
+        json!({
+            "a.rs": "fn before() {}", "b.rs": "fn before() {}"
+        }),
+        "before",
+    )
+    .await;
+    replace(&dialog, "after", &mut cx);
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    run(&dialog, Operation::All, &mut cx);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
+    cx.update(|_, cx| {
+        gpui::BorrowAppContext::update_global::<SettingsStore, _>(cx, |store, cx| {
+            store
+                .set_user_settings(r#"{"read_only_files":["**/b.rs"]}"#, cx)
+                .result()
+                .expect("read-only policy");
+        })
+    });
+    settle(&mut cx);
+    run(&dialog, Operation::All, &mut cx);
+    assert_eq!(contents(&files, &cx), original);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.error.is_some()));
+}
+
+#[gpui::test]
+async fn structural_replace_rechecks_read_only_settings_after_confirmation(
+    cx: &mut TestAppContext,
+) {
+    let (mut cx, _workspace, dialog) = structural_dialog(cx).await;
+    let files = buffers(&dialog, &cx);
+    let original = contents(&files, &cx);
+    run(&dialog, Operation::All, &mut cx);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.confirming));
+    cx.update(|_, cx| {
+        gpui::BorrowAppContext::update_global::<SettingsStore, _>(cx, |store, cx| {
+            store
+                .set_user_settings(r#"{"read_only_files":["**/b.rs"]}"#, cx)
+                .result()
+                .expect("read-only policy");
+        })
+    });
+    settle(&mut cx);
+    assert!(!dialog.read_with(&cx, |dialog, _| dialog.confirming));
+    dialog.update_in(&mut cx, |dialog, window, cx| dialog.schedule(window, cx));
+    settle(&mut cx);
+    run(&dialog, Operation::All, &mut cx);
+    run(&dialog, Operation::All, &mut cx);
+    assert_eq!(contents(&files, &cx), original);
+    assert!(dialog.read_with(&cx, |dialog, _| dialog.error.is_some()));
+}
+
+#[gpui::test]
+async fn replace_all_undo_in_each_file_preserves_unsaved_edits(cx: &mut TestAppContext) {
+    let on_disk = "fn original() {}";
+    let unsaved = "fn target() { /* 未保存 */ target(); }";
+    let second = "fn second() { target(); }";
+    let (mut cx, workspace, dialog) = setup(cx, json!({"a.rs": on_disk, "b.rs": second}), "").await;
+    let project = workspace.read_with(&cx, |workspace, _| workspace.project().clone());
+    let first = project
+        .update(&mut cx, |project, cx| {
+            project.open_local_buffer(path!("/sample/a.rs"), cx)
+        })
+        .await
+        .expect("first buffer");
+    first.update(&mut cx, |buffer, cx| {
+        buffer.set_text(unsaved, cx);
+    });
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        dialog
+            .query
+            .update(cx, |editor, cx| editor.set_text("target", window, cx));
+    });
+    settle(&mut cx);
+    let files = buffers(&dialog, &cx);
+    assert_eq!(files.first(), Some(&first));
+    assert_eq!(contents(&files, &cx), [unsaved, second]);
+    replace(&dialog, "renamed_target", &mut cx);
+    run(&dialog, Operation::All, &mut cx);
+    run(&dialog, Operation::All, &mut cx);
+    let renamed_second = second.replace("target", "renamed_target");
+    assert_eq!(
+        contents(&files, &cx),
+        [
+            unsaved.replace("target", "renamed_target"),
+            renamed_second.clone()
+        ]
+    );
+
+    let undo_file = |file: &Entity<Buffer>, cx: &mut VisualTestContext| {
+        let editor = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_project_item::<Editor>(
+                None,
+                file.clone(),
+                true,
+                true,
+                true,
+                false,
+                window,
+                cx,
+            )
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.buffer().read(cx).as_singleton().as_ref(), Some(file));
+            editor.undo(&editor::actions::Undo, window, cx);
+        });
+        settle(cx);
+    };
+    undo_file(&first, &mut cx);
+    assert_eq!(contents(&files, &cx), [unsaved, renamed_second.as_str()]);
+    assert!(first.read_with(&cx, |buffer, _| buffer.is_dirty()));
+    let other = files.last().expect("second file");
+    undo_file(other, &mut cx);
+    assert_eq!(contents(&files, &cx), [unsaved, second]);
+    assert!(!other.read_with(&cx, |buffer, _| buffer.is_dirty()));
+    undo_file(&first, &mut cx);
+    assert_eq!(contents(&files, &cx), [on_disk, second]);
+    assert!(!first.read_with(&cx, |buffer, _| buffer.is_dirty()));
+}
+
+const RUST_MATCH: &str = "fn marker() {\n    // 注释 marker\n}\n";
+
+async fn rust_results_without_language_server(
+    cx: &mut TestAppContext,
+) -> (VisualTestContext, Entity<Workspace>, Entity<FindDialog>) {
+    let mut sources = serde_json::Map::new();
+    sources.insert(".git".into(), json!({}));
+    // Ignored entries also bypass the editor's LSP registration path.
+    sources.insert(".gitignore".into(), json!("sample-063.rs\n"));
+    for index in 0..64 {
+        sources.insert(format!("sample-{index:03}.rs"), json!(RUST_MATCH));
+    }
+    let (mut cx, workspace, dialog) = setup(cx, serde_json::Value::Object(sources), "").await;
+    cx.update(|_, cx| {
+        gpui::BorrowAppContext::update_global::<SettingsStore, _>(cx, |store, cx| {
+            store
+                .set_user_settings(r#"{"enable_language_server":false}"#, cx)
+                .result()
+                .expect("disable language servers");
+        })
+    });
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        dialog.options.insert(SearchOptions::INCLUDE_IGNORED);
+        dialog
+            .query
+            .update(cx, |editor, cx| editor.set_text("marker", window, cx));
+    });
+    settle(&mut cx);
+    dialog.read_with(&cx, |dialog, cx| {
+        assert!(dialog.phase == Phase::Ready, "{:?}", dialog.error);
+        assert_eq!(dialog.results.files.len(), 64);
+        assert_eq!(dialog.results.hits.len(), 128);
+        for file in dialog.results.files.iter().skip(1) {
+            let buffer = file.buffer.read(cx);
+            assert!(buffer.is_syntax_deferred(), "{}", file.path);
+            assert_eq!(
+                buffer.snapshot().syntax_layers().count(),
+                0,
+                "{}",
+                file.path
+            );
+        }
+    });
+    (cx, workspace, dialog)
+}
+
+fn assert_rust_function(file: &Entity<Buffer>, name: &str, cx: &VisualTestContext) -> usize {
+    file.read_with(cx, |buffer, _| {
+        assert!(!buffer.is_syntax_deferred());
+        let snapshot = buffer.snapshot();
+        assert_eq!(snapshot.syntax_layers().count(), 1);
+        let text = snapshot.text();
+        let path = snapshot.file().expect("Rust file").path().as_unix_str();
+        let declaration =
+            language::declaration_at(&snapshot, &text, path.as_ref(), 3..3 + name.len())
+                .expect("function in current syntax tree");
+        assert_eq!(declaration.name, name);
+        snapshot.syntax_update_count()
+    })
+}
+
+#[gpui::test]
+async fn comment_search_restores_deferred_rust_buffers_before_jump(cx: &mut TestAppContext) {
+    let (mut cx, workspace, dialog) = rust_results_without_language_server(cx).await;
+    let files = buffers(&dialog, &cx);
+    let preview = files.first().expect("preview");
+    let last = files.last().expect("offscreen file");
+    let preview_count = assert_rust_function(preview, "marker", &cx);
+    let last_count = last.read_with(&cx, |buffer, _| buffer.snapshot().syntax_update_count());
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        dialog.context = SearchContext::Comments;
+        dialog.schedule(window, cx);
+    });
+    settle(&mut cx);
+    assert_eq!(buffers(&dialog, &cx), files);
+    let start = RUST_MATCH.rfind("marker").expect("comment match");
+    let expected = start..start + "marker".len();
+    dialog.update_in(&mut cx, |dialog, window, cx| {
+        assert_eq!(dialog.results.hits.len(), files.len());
+        assert!(dialog.results.hits.iter().all(|hit| hit.range == expected));
+        dialog.navigate(true, window, cx);
+        dialog.jump(false, window, cx);
+    });
+    settle(&mut cx);
+    let opened = workspace
+        .read_with(&cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .expect("jump destination");
+    opened.update(&mut cx, |editor, cx| {
+        assert_eq!(editor.buffer().read(cx).as_singleton().as_ref(), Some(last));
+        let snapshot = editor.display_snapshot(cx);
+        let selection = editor
+            .selections
+            .newest::<editor::MultiBufferOffset>(&snapshot);
+        assert_eq!(selection.start.0..selection.end.0, expected);
+    });
+    assert_eq!(assert_rust_function(preview, "marker", &cx), preview_count);
+    assert_eq!(assert_rust_function(last, "marker", &cx), last_count + 1);
+}
+
+#[gpui::test]
+async fn scrolling_after_replace_parses_visible_rust_without_lsp(cx: &mut TestAppContext) {
+    let (mut cx, workspace, dialog) = rust_results_without_language_server(cx).await;
+    let files = buffers(&dialog, &cx);
+    let last = files.last().expect("offscreen file");
+    let count = last.read_with(&cx, |buffer, _| buffer.snapshot().syntax_update_count());
+    replace(&dialog, "updated_marker", &mut cx);
+    run(&dialog, Operation::All, &mut cx);
+    run(&dialog, Operation::All, &mut cx);
+    let editor = workspace
+        .read_with(&cx, |workspace, cx| workspace.active_item_as::<Editor>(cx))
+        .expect("replacement results");
+    assert_rust_function(files.get(1).expect("first screen"), "updated_marker", &cx);
+    last.read_with(&cx, |buffer, _| {
+        assert_eq!(
+            buffer.text(),
+            RUST_MATCH.replace("marker", "updated_marker")
+        );
+        assert!(buffer.is_syntax_deferred());
+        assert_eq!(buffer.snapshot().syntax_layers().count(), 0);
+        assert_eq!(buffer.snapshot().syntax_update_count(), count);
+    });
+    editor.update_in(&mut cx, |editor, window, cx| {
+        editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+    });
+    settle(&mut cx);
+    assert_eq!(assert_rust_function(last, "updated_marker", &cx), count + 1);
+    editor.update_in(&mut cx, |editor, window, cx| {
+        editor.undo(&editor::actions::Undo, window, cx);
+    });
+    settle(&mut cx);
+    assert!(contents(&files, &cx).iter().all(|text| text == RUST_MATCH));
+    assert_rust_function(last, "marker", &cx);
 }

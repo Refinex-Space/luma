@@ -731,3 +731,112 @@ async fn batch_trash_warns_about_unsaved_changes(cx: &mut gpui::TestAppContext) 
     cx.assert_fs_state_is(&["a.txt", "b.txt"]);
     cx.update_active_editor(|editor, _window, cx| assert!(editor.is_dirty(cx)));
 }
+
+#[gpui::test]
+async fn move_project_rebinds_rename_history_and_keeps_the_selected_directory(
+    cx: &mut gpui::TestAppContext,
+) {
+    let mut context = TestContext::new(cx).await;
+    context.rename("a.txt", "nested/main.txt").await;
+    context.assert_fs_state_is(&["b.txt", "nested/", "nested/main.txt"]);
+    context.update_app(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .project_panel
+                    .get_or_insert_default()
+                    .auto_reveal_entries = Some(false);
+            })
+        });
+    });
+    select_path(&context.panel, "workspace/nested/main.txt", &mut context.cx);
+    let old_panel = context.panel.clone();
+    let selected = old_panel
+        .read_with(&context.cx, |panel, cx| {
+            panel.selected_entry_project_path(cx)
+        })
+        .expect("file selected");
+    let source = context.cx.update(|window, _| {
+        window
+            .window_handle()
+            .downcast::<MultiWorkspace>()
+            .expect("source")
+    });
+    let _observer = context.update_app(|cx| {
+        cx.observe_new(|workspace: &mut workspace::Workspace, window, cx| {
+            if workspace.persistence_suspended() {
+                let window = window.expect("window");
+                let panel = ProjectPanel::new(workspace, window, cx);
+                workspace.add_panel(panel, window, cx);
+            }
+        })
+    });
+    let task = source
+        .update(cx, |multi, window, cx| {
+            let key = multi.workspace().read(cx).project_group_key(cx);
+            multi.open_project_group_in_new_window(&key, window, cx)
+        })
+        .expect("move");
+    task.await.expect("move successful");
+    cx.run_until_parked();
+    let target = cx
+        .windows()
+        .into_iter()
+        .filter_map(|win| win.downcast::<MultiWorkspace>())
+        .find(|handle| *handle != source)
+        .expect("second window");
+    let panel = target
+        .read_with(cx, |multi, cx| {
+            multi
+                .workspace()
+                .read(cx)
+                .panel::<ProjectPanel>(cx)
+                .expect("new panel")
+        })
+        .expect("read project panel");
+    assert_ne!(panel, old_panel);
+    context.cx = VisualTestContext::from_window(target.into(), cx);
+    context.panel = panel;
+    context.panel.read_with(&context.cx, |panel, cx| {
+        assert_eq!(panel.selected_entry_project_path(cx), Some(selected));
+        assert!(panel.undo_manager.can_undo());
+    });
+    assert!(!old_panel.read_with(&context.cx, |panel, _| panel.undo_manager.can_undo()));
+    context.undo().await;
+    context.assert_fs_state_is(&["a.txt", "b.txt"]);
+    context.redo().await;
+    context.assert_fs_state_is(&["b.txt", "nested/", "nested/main.txt"]);
+}
+
+#[gpui::test]
+async fn move_project_waits_for_trash_confirmation_and_undo_record(cx: &mut gpui::TestAppContext) {
+    use workspace::Panel as _;
+    let mut test = TestContext::new(cx).await;
+    test.rename("b.txt", "saved.txt").await;
+    for answer in ["Cancel", "Trash"] {
+        select_path(&test.panel, "workspace/a.txt", &mut test.cx);
+        test.panel.update_in(&mut test.cx, |panel, window, cx| {
+            panel.trash(&Trash { skip_prompt: false }, window, cx)
+        });
+        test.cx.run_until_parked();
+        assert!(test.cx.has_pending_prompt());
+        test.panel.read_with(&test.cx, |panel, cx| {
+            assert!(
+                panel.window_panes(cx).is_err(),
+                "handoff while trash is pending"
+            )
+        });
+        test.answer(answer);
+        test.panel.read_with(&test.cx, |panel, cx| {
+            assert!(
+                panel.window_panes(cx).is_ok(),
+                "operation did not release handoff"
+            )
+        });
+    }
+    test.assert_fs_state_is(&["saved.txt"]);
+    test.undo().await;
+    test.assert_fs_state_is(&["a.txt", "saved.txt"]);
+    test.undo().await;
+    test.assert_fs_state_is(&["a.txt", "b.txt"]);
+}

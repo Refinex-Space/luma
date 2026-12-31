@@ -1,45 +1,32 @@
-function detectOS() {
-  var userAgent = navigator.userAgent;
-
-  var platform = navigator.platform;
-  var macosPlatforms = ["Macintosh", "MacIntel", "MacPPC", "Mac68K"];
-  var windowsPlatforms = ["Win32", "Win64", "Windows", "WinCE"];
-  var iosPlatforms = ["iPhone", "iPad", "iPod"];
-
-  if (macosPlatforms.indexOf(platform) !== -1) {
-    return "Mac";
-  } else if (iosPlatforms.indexOf(platform) !== -1) {
-    return "iOS";
-  } else if (windowsPlatforms.indexOf(platform) !== -1) {
-    return "Windows";
-  } else if (/Android/.test(userAgent)) {
-    return "Android";
-  } else if (/Linux/.test(platform)) {
-    return "Linux";
+function keybindingPlatform() {
+  const platform = navigator.userAgentData?.platform || navigator.platform;
+  // Android and iPadOS browsers can report a desktop platform.
+  if (
+    navigator.userAgentData?.mobile ||
+    /Android|iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  ) {
+    return;
   }
-
-  return "Unknown";
+  if (/^Mac/i.test(platform)) return "macos";
+  if (/^Win/i.test(platform)) return "windows";
+  if (/^Linux/i.test(platform)) return "linux";
 }
 
-var os = detectOS();
-console.log("Operating System:", os);
-
-// Defer keybinding processing to avoid blocking initial render
 function updateKeybindings() {
-  const os = detectOS();
-  const isMac = os === "Mac" || os === "iOS";
+  const platform = keybindingPlatform();
+  if (!platform) return;
 
-  function processKeybinding(element) {
-    const [macKeybinding, linuxKeybinding = macKeybinding] =
-      element.textContent.split("|");
-
-    element.textContent = isMac ? macKeybinding : linuxKeybinding;
-    element.classList.add("keybinding");
+  for (const element of document.querySelectorAll(
+    `kbd.keybinding[data-${platform}]`,
+  )) {
+    const binding = element.dataset[platform];
+    if (binding) {
+      element.textContent = binding;
+    } else {
+      element.replaceWith("No default binding");
+    }
   }
-
-  // Process all kbd elements at once (more efficient than walking entire DOM)
-  const kbdElements = document.querySelectorAll("kbd");
-  kbdElements.forEach(processKeybinding);
 }
 
 // Use requestIdleCallback if available, otherwise requestAnimationFrame

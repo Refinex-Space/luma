@@ -1,11 +1,17 @@
+pub(crate) mod binary;
+pub(crate) mod entry;
 pub(crate) mod generated;
 mod graph;
 mod jdt;
+pub(crate) mod source;
 mod store;
 mod uri;
 pub use uri::parse_java_uri;
 mod usages;
-pub use usages::{JavaSymbol, JavaUsage, JavaUsageKind, JavaUsages};
+pub use usages::{
+    JavaHierarchyQuery, JavaSymbol, JavaUsage, JavaUsageKind, JavaUsageScope, JavaUsageSnippet,
+    JavaUsages,
+};
 
 #[cfg(test)]
 mod tests;
@@ -21,7 +27,20 @@ pub use graph::JavaDependencyGraph;
 pub(crate) use jdt::{default_sdk, source_attachment};
 use serde::Deserialize;
 pub(crate) use store::JavaProjects;
-pub use store::{JavaImportStatus, JavaProjectState};
+pub use store::{
+    JavaImportStatus, JavaModelReload, JavaProjectState, JavaSemanticState, JavaSemanticVersion,
+};
+
+pub(crate) fn identifier(value: &str) -> bool {
+    value.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+pub(crate) fn qualified(value: &str) -> bool {
+    value.len() <= 512 && value.split('.').all(identifier)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JavaProjectKind {
@@ -60,6 +79,14 @@ pub(crate) fn is_project_directory(relative: &Path) -> bool {
 pub enum JavaRootKind {
     Source,
     Resource,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JavaSourceImpact {
+    Affected,
+    Independent,
+    /// An incomplete graph or ambiguous ownership cannot rule out a dependent.
     Unknown,
 }
 
@@ -171,7 +198,7 @@ pub(crate) fn set_trigger_file(options: &mut Option<serde_json::Value>, path: &P
 }
 
 impl JavaProjectSnapshot {
-    fn index(
+    pub(crate) fn index(
         revision: u64,
         root: Arc<Path>,
         default_sdk: Option<PathBuf>,
@@ -278,6 +305,61 @@ impl JavaProjectSnapshot {
             .map(|(path, origin)| (path.as_path(), *origin))
     }
 
+    /// A partial graph cannot justify excluding another source in the tree.
+    pub fn affected_java_sources<'a>(
+        &self,
+        changed: &BTreeSet<PathBuf>,
+        open: impl Iterator<Item = &'a PathBuf>,
+    ) -> BTreeSet<PathBuf> {
+        let impact = self.java_source_impact(changed);
+        open.filter(|path| impact(path) != JavaSourceImpact::Independent)
+            .cloned()
+            .collect()
+    }
+
+    /// Compute the reverse closure once so discovery can stream the worktree
+    /// without materializing all its absolute paths before applying a file limit.
+    pub fn java_source_impact<'a>(
+        &'a self,
+        changed: &'a BTreeSet<PathBuf>,
+    ) -> impl Fn(&Path) -> JavaSourceImpact + 'a {
+        let mut production = BTreeSet::new();
+        let mut tests = BTreeSet::new();
+        let mut unknown = !self.unresolved.is_empty();
+        for source in changed {
+            match self.source_ownership(source) {
+                Some((module, Some(root))) if root.generated.is_none() => {
+                    if root.test {
+                        tests.insert(module.directory.clone());
+                    } else {
+                        production.insert(module.directory.clone());
+                    }
+                }
+                _ => unknown = true,
+            }
+        }
+        let consumers = self.graph.affected(&production);
+        let test_consumers = self.graph.affected(&tests);
+        move |path| {
+            if !path.starts_with(self.root.as_ref()) || changed.contains(path) {
+                return JavaSourceImpact::Independent;
+            }
+            match self.source_ownership(path) {
+                Some((_, Some(root))) if root.generated.is_some() => JavaSourceImpact::Independent,
+                Some((module, Some(root))) if !unknown => {
+                    if consumers.contains(&module.directory)
+                        || (root.test && test_consumers.contains(&module.directory))
+                    {
+                        JavaSourceImpact::Affected
+                    } else {
+                        JavaSourceImpact::Independent
+                    }
+                }
+                _ => JavaSourceImpact::Unknown,
+            }
+        }
+    }
+
     pub fn graph(&self) -> &JavaDependencyGraph {
         &self.graph
     }
@@ -298,6 +380,105 @@ impl JavaProjectSnapshot {
                     .or_else(|| self.paths.get(ancestor))
             })
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Duplicate declarations of a source root can disagree on the source set.
+    /// Retain a known module without inferring a test scope from its directory name.
+    pub fn source_ownership(&self, path: &Path) -> Option<(&JavaModule, Option<&JavaSourceRoot>)> {
+        let owners = self.owners(path);
+        let owner = owners.first()?;
+        if owners.iter().any(|other| other.module != owner.module) {
+            return None;
+        }
+        let module = self.module(&owner.module)?;
+        if owners.iter().any(|other| {
+            !matches!(
+                other.kind,
+                JavaPathKind::Root(JavaRootKind::Source) | JavaPathKind::Content
+            )
+        }) {
+            return Some((module, None));
+        }
+        let matching = module
+            .roots
+            .iter()
+            .filter(|root| path.starts_with(&root.path));
+        let root = matching
+            .clone()
+            .max_by_key(|root| root.path.components().count());
+        let root = root.filter(|root| {
+            root.kind == JavaRootKind::Source
+                && root.kind_origin != JavaOrigin::Unknown
+                && matching
+                    .filter(|other| other.path == root.path)
+                    .all(|other| {
+                        other.kind == root.kind
+                            && other.kind_origin != JavaOrigin::Unknown
+                            && other.test == root.test
+                            && other.source_set == root.source_set
+                            && other.generated == root.generated
+                    })
+        });
+        Some((module, root))
+    }
+
+    /// Check a single invocation in caller-to-callee order, even for backward traces.
+    pub(crate) fn permits_value_flow(&self, caller: &Path, callee: &Path) -> bool {
+        let source = |path: &Path| {
+            let (module, root) = self.source_ownership(path)?;
+            let root = root?;
+            if path.extension()? != "java"
+                || path == root.path
+                || module.kind == JavaProjectKind::Container
+                || !module.directory.starts_with(&self.root)
+                || !root.path.starts_with(&module.directory)
+                || root.generated.is_some()
+                || !matches!(
+                    (root.source_set.as_deref(), root.test),
+                    (None, _) | (Some("main"), false) | (Some("test"), true)
+                )
+            {
+                return None;
+            }
+            Some((module, root.test))
+        };
+        let (Some((caller, caller_test)), Some((callee, callee_test))) =
+            (source(caller), source(callee))
+        else {
+            return false;
+        };
+        if callee_test && !caller_test {
+            return false;
+        }
+        if caller.directory == callee.directory {
+            return true;
+        }
+
+        // The graph resolves unique JDT names but collapses duplicate classpath entries
+        // and drops their scopes. Require the original reference as well.
+        if !self
+            .graph()
+            .dependencies(&caller.directory)
+            .is_some_and(|dependencies| dependencies.contains(&callee.directory))
+        {
+            return false;
+        }
+        let mut references = caller
+            .dependencies
+            .iter()
+            .filter(|reference| Some(&reference.project) == callee.name.as_ref());
+        let (Some(reference), None) = (references.next(), references.next()) else {
+            return false;
+        };
+        if (reference.test && !caller_test) || (reference.without_test_code && callee_test) {
+            return false;
+        }
+        // Eclipse CPE_PROJECT entries can carry no Maven or Gradle scope at all.
+        match reference.scope.as_deref() {
+            None | Some("compile" | "provided" | "main") => true,
+            Some("test" | "testCompile") => caller_test,
+            _ => false,
+        }
     }
 
     fn cache_attachment(
@@ -396,7 +577,7 @@ impl JavaProjectSnapshot {
     }
 }
 
-fn package_part(part: &str) -> bool {
+pub(crate) fn package_part(part: &str) -> bool {
     let mut chars = part.chars();
     chars
         .next()

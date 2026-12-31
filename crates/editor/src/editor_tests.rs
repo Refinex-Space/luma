@@ -1158,6 +1158,391 @@ fn test_clone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn window_transfer_editor_preserves_dirty_model_and_view(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    let saved = "one\ntwo\nthree\nfour\nfive";
+    fs.insert_tree(path!("/root"), json!({ "file.txt": saved }))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let worktree_id = project.read_with(cx, |project, cx| {
+        project
+            .worktrees(cx)
+            .next()
+            .expect("test root")
+            .read(cx)
+            .id()
+    });
+    let source = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let original = source
+        .update(cx, |multi, window, cx| {
+            multi.workspace().update(cx, |workspace, cx| {
+                workspace.open_path((worktree_id, rel_path("file.txt")), None, true, window, cx)
+            })
+        })
+        .expect("source window")
+        .await
+        .expect("test file")
+        .downcast::<Editor>()
+        .expect("source editor");
+    let transfer = source
+        .update(cx, |_, window, cx| {
+            original.update(cx, |editor, cx| {
+                editor.set_should_serialize(false, cx);
+                select_ranges(editor, "«oneˇ»\ntwo\nthree\nfour\nfive", window, cx);
+                editor.insert("draft", window, cx);
+                editor.finalize_last_transaction(cx);
+                select_ranges(editor, "«ˇdraft»\ntwo\nthree\nfour\n«fiveˇ»", window, cx);
+                editor.fold_creases(
+                    vec![Crease::simple(
+                        Point::new(1, 0)..Point::new(2, 0),
+                        FoldPlaceholder::test(),
+                    )],
+                    true,
+                    window,
+                    cx,
+                );
+                editor.set_scroll_position(gpui::point(0., 1.5), window, cx);
+                assert!(editor.is_dirty(cx));
+                editor.window_transfer(cx.weak_entity(), cx)
+            })
+        })
+        .expect("source window")
+        .expect("a live editor can move to a new window");
+    let origin = source
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .expect("source workspace");
+    let destination = cx.add_window(|window, cx| {
+        let state = origin.read(cx).app_state().clone();
+        let workspace = cx.new(|cx| Workspace::new(None, project, state, window, cx));
+        MultiWorkspace::new(workspace, window, cx)
+    });
+    let moved = destination
+        .update(cx, |multi, window, cx| {
+            assert!(transfer.rebuild(&origin, window, cx).is_err());
+            let workspace = multi.workspace();
+            let item = transfer.rebuild(workspace, window, cx).expect("new view");
+            let moved = item.downcast::<Editor>().expect("target editor");
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_item_to_active_pane(item, None, true, window, cx)
+            });
+            moved
+        })
+        .expect("attach target editor");
+    destination
+        .update(cx, |multi, window, cx| {
+            let workspace = multi.workspace();
+            assert_ne!(original, moved);
+            assert_ne!(original.focus_handle(cx), moved.focus_handle(cx));
+            assert!(transfer.matches(&original, cx));
+            assert!(transfer.matches(&moved, cx));
+            let database_id = Some(workspace::WorkspaceId::from_i64(17));
+            original.window_binding_changed(database_id, cx);
+            original.window_binding_changed(None, cx);
+            moved.window_binding_changed(database_id, cx);
+            assert_eq!(
+                original
+                    .read(cx)
+                    .workspace
+                    .as_ref()
+                    .and_then(|entry| entry.1),
+                None
+            );
+            assert_eq!(
+                moved.read(cx).workspace.as_ref().and_then(|entry| entry.1),
+                database_id
+            );
+            moved.window_binding_changed(None, cx);
+            moved.update(cx, |editor, cx| {
+                let source = original.read(cx);
+                assert_eq!(editor.workspace().as_ref(), Some(workspace));
+                assert_eq!(editor.buffer(), source.buffer());
+                assert!(editor.is_dirty(cx));
+                assert!(!editor.should_serialize_buffer());
+                assert_eq!(
+                    editor.selections.disjoint_anchors(),
+                    source.selections.disjoint_anchors()
+                );
+                assert_eq!(editor.scroll_position(cx), gpui::point(0., 1.5));
+                let snapshot = editor.display_snapshot(cx);
+                assert_eq!(
+                    snapshot
+                        .folds_in_range(MultiBufferOffset(0)..snapshot.buffer_snapshot().len())
+                        .count(),
+                    1
+                );
+                assert_text_with_selections(editor, "«ˇdraft»\ntwo\nthree\nfour\n«fiveˇ»", cx);
+                editor.undo(&Undo, window, cx);
+                assert_text_with_selections(editor, "«oneˇ»\ntwo\nthree\nfour\nfive", cx);
+                editor.redo(&Redo, window, cx);
+                assert_text_with_selections(editor, "draftˇ\ntwo\nthree\nfour\nfive", cx);
+            });
+            assert!(!transfer.matches(&original, cx));
+        })
+        .expect("destination window");
+    assert_eq!(
+        fs.load(path!("/root/file.txt").as_ref())
+            .await
+            .expect("saved file"),
+        saved
+    );
+}
+
+#[gpui::test]
+async fn window_transfer_editor_rejects_stale_or_foreign_views(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs.clone(), [], cx).await;
+    let other = Project::test(fs, [], cx).await;
+    let buffer = cx.new(|cx| language::Buffer::local("one two", cx));
+    let source = cx.add_window(|window, cx| {
+        Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+    });
+    let original = source.root(cx).expect("embedded editor");
+    let transfer = source
+        .update(cx, |editor, window, cx| {
+            select_ranges(editor, "«oneˇ» «twoˇ»", window, cx);
+            editor.window_transfer(cx.weak_entity(), cx)
+        })
+        .expect("source window")
+        .expect("embedded editor transfer");
+    let destination = cx.add_window(|window, cx| MultiWorkspace::test_new(other, window, cx));
+    let workspace = destination
+        .update(cx, |multi, window, cx| {
+            assert!(transfer.rebuild(multi.workspace(), window, cx).is_err());
+            let workspace = multi.test_add_workspace(project, window, cx);
+            let moved = transfer
+                .rebuild(&workspace, window, cx)
+                .expect("same project");
+            assert!(transfer.matches(moved.as_ref(), cx));
+            workspace
+        })
+        .expect("destination window");
+    source
+        .update(cx, |editor, window, cx| {
+            let newest = *editor.selections.newest_anchor();
+            let mut selections = editor.selections.disjoint_anchors().to_vec();
+            let oldest = selections.first_mut().expect("first selection");
+            oldest.reversed = !oldest.reversed;
+            editor.change_selections(SelectionEffects::no_scroll(), window, cx, |collection| {
+                collection.select_anchors(selections);
+            });
+            assert_eq!(editor.selections.newest_anchor(), &newest);
+        })
+        .expect("source window");
+    destination
+        .update(cx, |_, window, cx| {
+            assert!(!transfer.matches(&original, cx));
+            assert!(transfer.rebuild(&workspace, window, cx).is_err());
+            let transfer = original.window_transfer(cx).expect("new selection");
+            let moved = transfer.rebuild(&workspace, window, cx).expect("new view");
+            buffer.update(cx, |buffer, cx| buffer.edit([(7..7, "!")], None, cx));
+            assert!(!transfer.matches(&original, cx));
+            assert!(!transfer.matches(moved.as_ref(), cx));
+            assert!(transfer.rebuild(&workspace, window, cx).is_err());
+            let transfer = original.window_transfer(cx).expect("updated text");
+            let same_text = transfer
+                .rebuild(&workspace, window, cx)
+                .expect("updated view")
+                .downcast::<Editor>()
+                .expect("editor");
+            assert!(transfer.matches(&same_text, cx));
+            same_text.update(cx, |editor, cx| {
+                editor.buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+            });
+            assert!(!transfer.matches(&same_text, cx));
+            original.update(cx, |editor, _| editor.set_read_only(true));
+            assert!(!transfer.matches(&original, cx));
+            let transfer = original.window_transfer(cx).expect("read-only view");
+            let moved = transfer
+                .rebuild(&workspace, window, cx)
+                .expect("read-only view");
+            assert!(
+                moved
+                    .downcast::<Editor>()
+                    .expect("editor")
+                    .read(cx)
+                    .read_only(cx)
+            );
+            workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+            assert!(transfer.rebuild(&workspace, window, cx).is_err());
+            assert_eq!(original.read(cx).text(cx), "one two!");
+        })
+        .expect("destination window");
+}
+
+#[gpui::test]
+async fn window_transfer_editor_blocks_path_fallback_during_composition_and_masking(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let window = cx.add_window(|window, cx| {
+        let buffer = cx.new(|cx| language::Buffer::local("base", cx));
+        Editor::for_buffer(buffer, Some(project), window, cx)
+    });
+    let source = window.root(cx).expect("editor");
+    let masked = window
+        .update(cx, |editor, _, cx| {
+            editor.set_masked(true, cx);
+            editor.window_transfer(cx.weak_entity(), cx)
+        })
+        .expect("window")
+        .expect("masked editors cannot fall back to disk");
+    cx.update(|cx| assert!(!masked.matches(&source, cx)));
+    let composing = window
+        .update(cx, |editor, window, cx| {
+            editor.set_masked(false, cx);
+            editor.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert!(editor.marked_text_range(window, cx).is_some());
+            editor.window_transfer(cx.weak_entity(), cx)
+        })
+        .expect("window")
+        .expect("IME input cannot fall back to disk");
+    cx.update(|cx| assert!(!composing.matches(&source, cx)));
+    window
+        .update(cx, |editor, window, cx| {
+            editor.unmark_text(window, cx);
+        })
+        .expect("window");
+    cx.update(|cx| {
+        assert!(
+            source
+                .window_transfer(cx)
+                .expect("unmarked text")
+                .matches(&source, cx)
+        )
+    });
+}
+
+#[gpui::test]
+async fn window_transfer_editor_moves_linked_worktree_drafts(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/stay"), json!({})).await;
+    fs.insert_tree(path!("/main"), json!({".git": {}, "same.txt": "base"}))
+        .await;
+    fs.insert_tree(path!("/feature"), json!({"same.txt": "base"}))
+        .await;
+    fs.add_linked_worktree_for_repo(
+        Path::new(path!("/main/.git")),
+        false,
+        ::git::repository::Worktree {
+            path: PathBuf::from(path!("/feature")),
+            ref_name: Some("refs/heads/feature".into()),
+            sha: "fixture".into(),
+            is_main: false,
+            is_bare: false,
+        },
+    )
+    .await;
+    let stay = Project::test(fs.clone(), [Path::new(path!("/stay"))], cx).await;
+    let main = Project::test(fs.clone(), [Path::new(path!("/main"))], cx).await;
+    let feature = Project::test(fs.clone(), [Path::new(path!("/feature"))], cx).await;
+    for project in [&main, &feature] {
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+    }
+    let key = main.read_with(cx, |project, cx| project.project_group_key(cx));
+    assert_eq!(
+        key,
+        feature.read_with(cx, |project, cx| project.project_group_key(cx))
+    );
+    let (source, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(stay.clone(), window, cx));
+    let mut drafts = Vec::new();
+    for (project, text, selected) in [
+        (main, "main draft", "«ˇmain» draft"),
+        (feature, "feature draft", "feature «draftˇ»"),
+    ] {
+        let workspace = source.update_in(cx, |multi, window, cx| {
+            multi.test_add_workspace(project.clone(), window, cx)
+        });
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project
+                .worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id()
+        });
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path((worktree_id, rel_path("same.txt")), None, true, window, cx)
+            })
+            .await
+            .expect("file")
+            .downcast::<Editor>()
+            .expect("editor");
+        let model = editor.update_in(cx, |editor, window, cx| {
+            select_ranges(editor, "«baseˇ»", window, cx);
+            editor.insert(text, window, cx);
+            editor.finalize_last_transaction(cx);
+            select_ranges(editor, selected, window, cx);
+            assert!(editor.is_dirty(cx));
+            editor.buffer().clone()
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .active_pane()
+                .update(cx, |pane, _| pane.set_pinned_count(1));
+        });
+        drafts.push((project, model, editor.entity_id(), selected));
+    }
+    source.update(cx, |multi, cx| multi.open_sidebar(cx));
+    cx.run_until_parked();
+    let source_window = cx.update(|window, _| window.window_handle());
+    let transfer = source.update_in(cx, |multi, window, cx| {
+        assert_eq!(multi.workspaces_for_project_group(&key, cx).count(), 2);
+        multi.open_project_group_in_new_window(&key, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    transfer.await.expect("group transfer");
+    cx.run_until_parked();
+    source.read_with(cx, |multi, cx| {
+        assert_eq!(multi.workspaces().count(), 1);
+        assert_eq!(multi.workspace().read(cx).project(), &stay);
+    });
+    let destination = cx
+        .windows()
+        .into_iter()
+        .find(|handle| *handle != source_window)
+        .and_then(|window| window.downcast::<MultiWorkspace>())
+        .expect("destination");
+    for file in [path!("/main/same.txt"), path!("/feature/same.txt")] {
+        assert_eq!(fs.load(Path::new(file)).await.expect("saved file"), "base");
+    }
+    destination
+        .update(cx, |multi, window, cx| {
+            assert_eq!(multi.workspaces_for_project_group(&key, cx).count(), 2);
+            for (project, model, old_view, selected) in drafts {
+                let workspace = multi
+                    .workspaces()
+                    .find(|workspace| workspace.read(cx).project() == &project)
+                    .expect("original project");
+                assert_eq!(workspace.read(cx).active_pane().read(cx).pinned_count(), 1);
+                let editor = workspace
+                    .read(cx)
+                    .active_item_as::<Editor>(cx)
+                    .expect("moved editor");
+                assert_ne!(editor.entity_id(), old_view);
+                editor.update(cx, |editor, cx| {
+                    assert_eq!(editor.workspace().as_ref(), Some(workspace));
+                    assert_eq!(editor.buffer(), &model);
+                    assert!(editor.is_dirty(cx));
+                    assert_text_with_selections(editor, selected, cx);
+                    editor.undo(&Undo, window, cx);
+                    assert_text_with_selections(editor, "«baseˇ»", cx);
+                });
+            }
+        })
+        .expect("inspect destination");
+}
+
+#[gpui::test]
 fn test_toggle_breadcrumb_does_not_change_settings(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     update_test_editor_settings(cx, &|settings| {
@@ -1197,6 +1582,162 @@ fn test_toggle_breadcrumb_does_not_change_settings(cx: &mut TestAppContext) {
             editor.breadcrumb_location(cx),
             ToolbarItemLocation::PrimaryLeft
         );
+    });
+}
+
+#[gpui::test]
+async fn new_file_stays_in_the_requested_empty_split_after_focus_moves(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let (original, first, second) = workspace.update_in(cx, |workspace, window, cx| {
+        let buffer = cx.new(|cx| language::Buffer::local("opened first", cx));
+        let original = cx.new(|cx| Editor::for_buffer(buffer, None, window, cx));
+        workspace.add_item_to_active_pane(Box::new(original.clone()), None, true, window, cx);
+        let first = workspace.active_pane().clone();
+        let second = workspace.split_pane(first.clone(), SplitDirection::Right, window, cx);
+        (original, first, second)
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(workspace::ActivatePaneRight);
+    cx.run_until_parked();
+    let creating = workspace.update_in(cx, |workspace, window, cx| {
+        assert_eq!(workspace.active_pane(), &second);
+        let creating = Editor::new_in_workspace(workspace, window, cx);
+        original.focus_handle(cx).focus(window, cx);
+        creating
+    });
+    let created = creating.await.expect("a local untitled editor");
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        assert_eq!(first.read(cx).items_len(), 1);
+        assert_eq!(second.read(cx).items_len(), 1);
+        assert_eq!(
+            second.read(cx).active_item().map(|item| item.item_id()),
+            Some(created.entity_id())
+        );
+        assert_eq!(workspace.active_pane(), &first);
+        assert!(original.focus_handle(cx).is_focused(window));
+    });
+}
+
+#[gpui::test]
+async fn new_file_stays_in_the_background_when_the_user_selects_another_tab(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    cx.update_global(|store: &mut SettingsStore, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.workspace.max_tabs = std::num::NonZero::new(1);
+        });
+    });
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let (creating, selected) = workspace.update_in(cx, |workspace, window, cx| {
+        let creating = Editor::new_in_workspace(workspace, window, cx);
+        let buffer = cx.new(|cx| language::Buffer::local("opened later", cx));
+        let selected = cx.new(|cx| Editor::for_buffer(buffer, None, window, cx));
+        workspace.add_item_to_active_pane(Box::new(selected.clone()), None, true, window, cx);
+        (creating, selected)
+    });
+    let created = creating.await.expect("a local untitled editor");
+    cx.run_until_parked();
+    workspace.update_in(cx, |workspace, window, cx| {
+        let pane = workspace.active_pane().read(cx);
+        assert_eq!(pane.items_len(), 2);
+        assert!(
+            pane.items()
+                .any(|item| item.item_id() == created.entity_id())
+        );
+        assert_eq!(
+            workspace.active_item_as::<Editor>(cx),
+            Some(selected.clone())
+        );
+        assert!(selected.focus_handle(cx).is_focused(window));
+    });
+    cx.simulate_input("!");
+    assert_eq!(
+        selected.read_with(cx, |editor, cx| editor.text(cx)),
+        "!opened later"
+    );
+    assert!(
+        created
+            .read_with(cx, |editor, cx| editor.text(cx))
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+async fn new_file_stays_in_the_source_workspace_after_switching_projects(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let other = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    cx.run_until_parked();
+    let (creating, current) = multi.update_in(cx, |multi, window, cx| {
+        multi.retain_active_workspace(cx);
+        let creating = workspace.update(cx, |workspace, cx| {
+            Editor::create_in_pane(workspace, Some(SplitDirection::Right), window, cx)
+        });
+        let current = multi.test_add_workspace(other, window, cx);
+        (creating, current)
+    });
+    let created = creating
+        .await
+        .expect("create the split in the retained project");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(multi.read(cx).workspace(), &current);
+        assert_eq!(workspace.read(cx).panes().len(), 2);
+        assert!(
+            workspace
+                .read(cx)
+                .items(cx)
+                .any(|item| item.item_id() == created.entity_id())
+        );
+        assert!(current.read(cx).items(cx).next().is_none());
+        assert!(current.focus_handle(cx).contains_focused(window, cx));
+    });
+}
+
+#[gpui::test]
+async fn new_file_stays_out_of_a_removed_pane_and_its_neighbor(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let (first, second) = workspace.update_in(cx, |workspace, window, cx| {
+        let first = workspace.active_pane().clone();
+        let second = workspace.split_pane(first.clone(), SplitDirection::Right, window, cx);
+        (first, second)
+    });
+    cx.run_until_parked();
+    cx.focus(&second);
+    cx.run_until_parked();
+    let creating = workspace.update_in(cx, |workspace, window, cx| {
+        assert_eq!(workspace.active_pane(), &second);
+        let creating = Editor::create_in_pane(workspace, Some(SplitDirection::Down), window, cx);
+        second.update(cx, |_, cx| {
+            cx.emit(workspace::pane::Event::Remove {
+                focus_on_pane: None,
+            })
+        });
+        creating
+    });
+    let error = creating.await.expect_err("the original split was closed");
+    assert_eq!(error.to_string(), ui::t("The target pane was closed."));
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.panes(), std::slice::from_ref(&first));
+        assert_eq!(first.read(cx).items_len(), 0);
+        assert_eq!(second.read(cx).items_len(), 0);
     });
 }
 
@@ -7332,6 +7873,76 @@ async fn test_multicursor_input_preserves_yaml_indentation(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn test_large_input_preserves_multibyte_text_and_selection_on_undo(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(rust_lang()), cx));
+    for count in [1, 512] {
+        let suffix = "    retained!(\"λ\");\n".repeat(count);
+        let original = format!("fn f() {{\n    call!(\"界ˇ后\");\n{suffix}}}");
+        cx.set_state(&original);
+        cx.update_editor(|editor, window, cx| editor.handle_input("新🦀", window, cx));
+        cx.wait_for_autoindent_applied().await;
+        cx.assert_editor_state(&format!("fn f() {{\n    call!(\"界新🦀ˇ后\");\n{suffix}}}"));
+        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.assert_editor_state(&original);
+
+        let selected = format!("fn f() {{\n    call!(\"界«a\nbˇ»后\");\n{suffix}}}");
+        // A late autoindent is a distinct undo step. Exercise both orders
+        // explicitly instead of relying on the host's ten millisecond parse budget.
+        let synchronous = Some(Duration::from_secs(2));
+        for deferred in [false, true] {
+            cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(synchronous));
+            cx.set_state(&selected);
+            cx.update_buffer(|buffer, _| buffer.parsing_idle()).await;
+            if deferred {
+                cx.update_buffer(|buffer, _| buffer.set_sync_parse_timeout(None));
+            }
+            cx.update_editor(|editor, window, cx| {
+                editor.handle_input("甲\n乙", window, cx);
+                editor.handle_input("字", window, cx);
+                let buffer = editor.buffer.read(cx).as_singleton().expect("singleton");
+                assert_eq!(buffer.read(cx).is_parsing(), deferred);
+                let insertion = if deferred {
+                    "甲\n乙字"
+                } else {
+                    "甲\n        乙字"
+                };
+                assert_eq!(
+                    editor.text(cx),
+                    format!("fn f() {{\n    call!(\"界{insertion}后\");\n{suffix}}}")
+                );
+            });
+            cx.wait_for_autoindent_applied().await;
+            cx.assert_editor_state(&format!(
+                "fn f() {{\n    call!(\"界甲\n        乙字ˇ后\");\n{suffix}}}"
+            ));
+            cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+            if deferred {
+                cx.assert_editor_state(&format!(
+                    "fn f() {{\n    call!(\"界甲\n乙字ˇ后\");\n{suffix}}}"
+                ));
+            } else {
+                cx.assert_editor_state(&format!(
+                    "fn f() {{\n    call!(\"界甲\n        乙ˇ后\");\n{suffix}}}"
+                ));
+            }
+            // The test buffer does not time-group autoindent with text input.
+            cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+            cx.assert_editor_state(&format!(
+                "fn f() {{\n    call!(\"界甲\n乙ˇ后\");\n{suffix}}}"
+            ));
+            cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+            cx.assert_editor_state(&selected);
+            cx.run_until_parked();
+        }
+        cx.update_buffer(|buffer, _| {
+            buffer.set_sync_parse_timeout(Some(Duration::from_millis(10)))
+        });
+    }
+}
+
+#[gpui::test]
 async fn test_multicursor_input_autoindents_multiline_replacements(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -9172,6 +9783,121 @@ async fn test_toggle_case(cx: &mut TestAppContext) {
     cx.assert_editor_state(indoc! {"
         «hello worldˇ»
     "});
+}
+
+#[gpui::test]
+async fn test_toggle_case_shares_direction_and_undo_across_carets(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    for (before, after) in [
+        ("«ˇalready» «MiXedˇ»", "«ˇalready» «mixedˇ»"),
+        ("«ßˇ» «ˇﬀ»", "«SSˇ» «ˇFF»"),
+        ("«İˇ» «lowerˇ»", "«i\u{307}ˇ» «lowerˇ»"),
+        ("sˇtraße «ˇmädchen»", "«STRASSEˇ» «ˇMÄDCHEN»"),
+        ("ˇfoˇo BˇAR", "«fooˇ» «barˇ»"),
+        ("«ǅˇ» «firstˇ»", "«ǆˇ» «firstˇ»"),
+    ] {
+        cx.set_state(before);
+        cx.update_editor(|editor, window, cx| {
+            editor.finalize_last_transaction(cx);
+            editor.toggle_case(&ToggleCase, window, cx);
+        });
+        cx.assert_editor_state(after);
+        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.assert_editor_state(before);
+    }
+}
+
+#[gpui::test]
+fn test_toggle_case_rejects_cross_excerpt_edits_without_partially_writing(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new_multibuffer(cx, ["«abc»", "«def»"]);
+    cx.set_selections_state("«abc\ndefˇ»");
+    cx.dispatch_action(ToggleCase);
+    cx.assert_editor_state("«abc\ndefˇ»");
+    cx.update_multibuffer(|buffer, cx| {
+        let source = buffer
+            .all_buffers_iter()
+            .find(|source| source.read(cx).text() == "abc")
+            .expect("first document");
+        source.update(cx, |source, cx| source.set_capability(ReadOnly, cx));
+    });
+    cx.set_selections_state("«abcˇ»\n«defˇ»");
+    cx.dispatch_action(ToggleCase);
+    cx.assert_editor_state("«abcˇ»\n«defˇ»");
+}
+
+#[gpui::test]
+async fn test_toggle_case_protects_escapes_while_loading_java(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let java = crate::test::editor_lsp_test_context::java_test_language(false);
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(Arc::new(java)), cx));
+    cx.set_state(r#"class A { String s = "«one\ntwoˇ»"; }"#);
+    cx.dispatch_action(ToggleCase);
+    cx.assert_editor_state(r#"class A { String s = "«ONE\nTWOˇ»"; }"#);
+    cx.set_state(r#"class A { String s = "\u0«0af abcˇ»"; }"#);
+    cx.dispatch_action(ToggleCase);
+    cx.assert_editor_state(r#"class A { String s = "\u0«0af ABCˇ»"; }"#);
+}
+
+#[gpui::test]
+async fn test_toggle_case_preserves_java_escapes_only_inside_literals(cx: &mut TestAppContext) {
+    if std::env::var_os("LUMA_JAVA_TEST_GRAMMAR").is_none() {
+        return;
+    }
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let java = crate::test::editor_lsp_test_context::java_test_language(true);
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(Arc::new(java)), cx));
+    for (before, after) in [
+        (
+            r#"class A { String s = "«one\ntwo\u00af\\threeˇ»"; }"#,
+            r#"class A { String s = "«ONE\nTWO\u00af\\THREEˇ»"; }"#,
+        ),
+        (
+            r#"class A { String s = "«\uu00AF aˇ»"; char c = '«\tˇ»'; }"#,
+            r#"class A { String s = "«\uu00AF Aˇ»"; char c = '«\tˇ»'; }"#,
+        ),
+        (
+            r#"class A { String s = "\«nwordˇ»"; } // «\nwordˇ»"#,
+            r#"class A { String s = "\«nWORDˇ»"; } // «\NWORDˇ»"#,
+        ),
+        (
+            r#"class A { String s = "«\u00AF FIRSTˇ»"; }"#,
+            r#"class A { String s = "«\u00AF firstˇ»"; }"#,
+        ),
+        (
+            r#"class A { String s = "\«\nwordˇ»"; }"#,
+            r#"class A { String s = "\«\NWORDˇ»"; }"#,
+        ),
+        (
+            r#"class A { String s = "\uu00«af mix\u00ˇ»af"; }"#,
+            r#"class A { String s = "\uu00«af MIX\u00ˇ»af"; }"#,
+        ),
+        (
+            r#"class A { int «\u0061countˇ»; } // «\u00AF abcˇ»"#,
+            r#"class A { int «\u0061COUNTˇ»; } // «\u00AF ABCˇ»"#,
+        ),
+        (
+            r#"class A { String s = "«a\u005cntextˇ»"; }"#,
+            r#"class A { String s = "«A\u005cnTEXTˇ»"; }"#,
+        ),
+        (
+            r#"class A { String s = "\u005c«ntextˇ»"; }"#,
+            r#"class A { String s = "\u005c«nTEXTˇ»"; }"#,
+        ),
+    ] {
+        cx.set_state(before);
+        cx.run_until_parked();
+        cx.update_editor(|editor, window, cx| {
+            editor.finalize_last_transaction(cx);
+            editor.toggle_case(&ToggleCase, window, cx);
+        });
+        cx.assert_editor_state(after);
+        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.assert_editor_state(before);
+    }
 }
 
 #[gpui::test]
@@ -18935,6 +19661,436 @@ async fn test_auto_replace_emoji_shortcode(cx: &mut TestAppContext) {
     });
 }
 
+fn emit_workspace_edit_snippets(
+    cx: &mut EditorTestContext,
+    buffer_id: BufferId,
+    transaction: Option<TransactionId>,
+    edits: Vec<(Range<text::Anchor>, Snippet)>,
+) {
+    cx.update_editor(|editor, _, cx| {
+        editor.project().expect("project").update(cx, |_, cx| {
+            cx.emit(project::Event::SnippetEdit(buffer_id, transaction, edits));
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_workspace_edit_lsp_snippet_late_failure_and_retry(cx: &mut TestAppContext) {
+    async fn apply(
+        server: &lsp::FakeLanguageServer,
+        changes: Vec<serde_json::Value>,
+    ) -> lsp::ApplyWorkspaceEditResponse {
+        let params = serde_json::from_value(json!({"edit": {"documentChanges": changes}}))
+            .expect("valid workspace edit");
+        server
+            .request::<lsp::request::ApplyWorkspaceEdit>(params, DEFAULT_LSP_REQUEST_TIMEOUT)
+            .await
+            .into_response()
+            .expect("workspace edit response")
+    }
+
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
+                lsp::TextDocumentSyncKind::INCREMENTAL,
+            )),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    let directory = EditorLspTestContext::root_path().join("dir");
+    let original = directory.join("file.rs");
+    let moved = directory.join("after.rs");
+    let last = directory.join("last.rs");
+    let fs = cx.update_workspace(|workspace, _, cx| workspace.project().read(cx).fs().as_fake());
+    fs.insert_file(&last, b"keep".to_vec()).await;
+    cx.set_state("«ˇbase» name");
+    cx.update_editor(|editor, window, cx| {
+        window.activate_window();
+        let buffer = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single file");
+        editor
+            .project()
+            .expect("project")
+            .update(cx, |project, cx| project.save_buffer(buffer, cx))
+    })
+    .await
+    .expect("save initial file");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.is_focused(window));
+        editor.finalize_last_transaction(cx);
+        editor.handle_input("draft", window, cx);
+    });
+    cx.set_selections_state("draft «ˇname»");
+    cx.run_until_parked();
+    let (document, path) = cx.update_editor(|editor, _, cx| {
+        let document = editor
+            .buffer()
+            .read(cx)
+            .as_singleton()
+            .expect("single file");
+        let path = editor.active_project_path(cx).expect("active project path");
+        let project = editor.project().expect("project").read(cx);
+        assert_eq!(
+            project.active_entry(),
+            Some(project.entry_for_path(&path, cx).expect("initial entry").id)
+        );
+        (document, path)
+    });
+    assert_eq!(path.path.as_ref(), rel_path("dir/file.rs"));
+    let baseline = cx.buffer(|buffer, _| {
+        assert!(buffer.is_dirty());
+        (
+            buffer.version(),
+            buffer.peek_undo_stack().expect("draft").transaction_id(),
+        )
+    });
+
+    let mixed = json!({
+        "textDocument": {"uri": cx.buffer_lsp_url, "version": null},
+        "edits": [
+            {
+                "range": cx.lsp_range("draft «name»"),
+                "snippet": {"kind": "snippet", "value": "${1|value,other|} = ${2:1};$0"}
+            },
+            {"range": cx.lsp_range("«draft» name"), "newText": "let"}
+        ]
+    });
+    let rename = json!({
+        "kind": "rename",
+        "oldUri": cx.buffer_lsp_url,
+        "newUri": lsp::Uri::from_file_path(&moved).expect("rename URI")
+    });
+    let delete =
+        json!({"kind": "delete", "uri": lsp::Uri::from_file_path(&last).expect("delete URI")});
+    let published = Arc::new(AtomicBool::new(false));
+    fs.before_load_bytes(&moved, {
+        let fs = fs.clone();
+        let moved = moved.clone();
+        let last = last.clone();
+        let published = published.clone();
+        async move {
+            // Only interfere once the rename has made the planned contents visible.
+            assert_eq!(
+                fs.load(&moved).await.expect("renamed file"),
+                "let value = 1;"
+            );
+            fs.insert_file(&last, b"external".to_vec()).await;
+            published.store(true, atomic::Ordering::Release);
+        }
+        .boxed()
+    });
+    let failed = apply(&cx.lsp, vec![mixed.clone(), rename, delete]).await;
+    cx.run_until_parked();
+    assert!(published.load(atomic::Ordering::Acquire), "{failed:?}");
+    assert!(!failed.applied && failed.failure_reason.is_some());
+    assert_eq!(
+        fs.load(&original).await.expect("restored file"),
+        "base name"
+    );
+    assert_eq!(fs.load(&last).await.expect("external file"), "external");
+    assert!(!fs.is_file(&moved).await);
+    cx.assert_editor_state("draft «ˇname»");
+    cx.buffer(|buffer, _| {
+        assert!(buffer.is_dirty() && !buffer.has_conflict());
+        assert_eq!(
+            (
+                buffer.version(),
+                buffer.peek_undo_stack().expect("draft").transaction_id()
+            ),
+            baseline
+        );
+    });
+    cx.editor(|editor, window, cx| {
+        assert!(editor.is_focused(window));
+        assert!(editor.snippet_stack.is_empty());
+        assert!(!editor.context_menu_visible());
+        let project = editor.project().expect("project").read(cx);
+        assert_eq!(
+            editor.buffer().read(cx).as_singleton().as_ref(),
+            Some(&document)
+        );
+        assert_eq!(
+            document.read(cx).file().expect("original file").path(),
+            &path.path
+        );
+        assert_eq!(project.get_open_buffer(&path, cx).as_ref(), Some(&document));
+        assert_eq!(
+            project
+                .active_entry()
+                .and_then(|entry| project.path_for_entry(entry, cx)),
+            Some(path.clone())
+        );
+    });
+
+    let retry = apply(&cx.lsp, vec![mixed]).await;
+    cx.run_until_parked();
+    assert!(retry.applied, "{retry:?}");
+    cx.assert_editor_state("let «valueˇ» = 1;");
+    cx.buffer(|buffer, _| {
+        let id = buffer
+            .peek_undo_stack()
+            .expect("workspace edit")
+            .transaction_id();
+        assert_ne!(id, baseline.1);
+        assert_eq!(
+            buffer
+                .get_transaction(id)
+                .expect("recorded edit")
+                .edit_ids
+                .len(),
+            1
+        );
+    });
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.is_focused(window));
+        assert!(editor.context_menu_visible());
+        assert!(editor.move_to_next_snippet_tabstop(window, cx));
+    });
+    cx.assert_editor_state("let value = «1ˇ»;");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("draft «ˇname»");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("«ˇbase» name");
+    assert_eq!(
+        fs.load(&original).await.expect("unchanged disk"),
+        "base name"
+    );
+}
+
+#[gpui::test]
+async fn test_workspace_edit_snippet_tabstops_and_undo(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|_, window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.editor(|editor, window, _| {
+        assert!(window.is_window_active() && editor.is_focused(window));
+    });
+    cx.set_state("old «ˇone» / «twoˇ»");
+    let split = cx.update_editor(|editor, window, cx| cx.new(|cx| editor.clone(window, cx)));
+    let snippet = Snippet::parse("f(${1|α,β|}, ${2:arg}, ${1:copy})$0").expect("valid snippet");
+    let (transaction, edits, snapshot) = cx.update_buffer(|buffer, cx| {
+        buffer.finalize_last_transaction();
+        buffer.start_transaction();
+        buffer.edit(
+            [
+                (0..3, "🚀"),
+                (4..7, snippet.text.as_str()),
+                (10..13, snippet.text.as_str()),
+            ],
+            None,
+            cx,
+        );
+        let transaction = buffer.end_transaction(cx).expect("workspace edit");
+        buffer.finalize_last_transaction();
+        let start = "🚀 ".len();
+        let end = start + snippet.text.len();
+        let second = end + " / ".len();
+        let edits = vec![
+            (
+                buffer.anchor_range_inside(second..second + snippet.text.len()),
+                snippet.clone(),
+            ),
+            (buffer.anchor_range_inside(start..end), snippet),
+        ];
+        (transaction, edits, buffer.snapshot())
+    });
+    let split_selections =
+        split.read_with(&cx.cx, |editor, _| editor.selections.disjoint_anchors_arc());
+    emit_workspace_edit_snippets(&mut cx, snapshot.remote_id(), Some(transaction), edits);
+    assert_eq!(cx.buffer_snapshot().version(), snapshot.version());
+    let placeholders = "🚀 f(«αˇ», arg, «copyˇ») / f(«αˇ», arg, «copyˇ»)";
+    cx.assert_editor_state(placeholders);
+    split.update_in(&mut cx.cx, |editor, window, _| {
+        assert!(!editor.is_focused(window));
+        assert!(editor.snippet_stack.is_empty());
+        assert_eq!(editor.selections.disjoint_anchors_arc(), split_selections);
+    });
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.context_menu_visible());
+        assert!(editor.move_to_next_snippet_tabstop(window, cx));
+        assert!(!editor.context_menu_visible());
+    });
+    cx.assert_editor_state("🚀 f(α, «argˇ», copy) / f(α, «argˇ», copy)");
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.move_to_prev_snippet_tabstop(window, cx));
+        assert!(editor.context_menu_visible());
+        assert!(editor.move_to_next_snippet_tabstop(window, cx));
+        assert!(editor.move_to_next_snippet_tabstop(window, cx));
+        assert!(!editor.move_to_next_snippet_tabstop(window, cx));
+    });
+    cx.assert_editor_state("🚀 f(α, arg, copy)ˇ / f(α, arg, copy)ˇ");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("old «ˇone» / «twoˇ»");
+    cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
+    cx.assert_editor_state(placeholders);
+}
+
+#[gpui::test]
+async fn test_workspace_edit_snippet_undo_ends_session_and_preserves_prior_edit(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|_, window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        assert!(window.is_window_active() && editor.is_focused(window));
+        editor.handle_input("x", window, cx);
+    });
+    let snippet = Snippet::parse("${1|foo,bar|} ${2:value}").expect("valid snippet");
+    let (transaction, snapshot) = cx.update_buffer(|buffer, cx| {
+        buffer.finalize_last_transaction();
+        buffer.start_transaction();
+        buffer.edit([(1..1, snippet.text.as_str())], None, cx);
+        let transaction = buffer.end_transaction(cx).expect("workspace edit");
+        buffer.finalize_last_transaction();
+        (transaction, buffer.snapshot())
+    });
+    emit_workspace_edit_snippets(
+        &mut cx,
+        snapshot.remote_id(),
+        Some(transaction),
+        vec![(snapshot.anchor_range_inside(1..snapshot.len()), snippet)],
+    );
+    cx.assert_editor_state("x«fooˇ» value");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("xˇ");
+    cx.update_editor(|editor, window, cx| {
+        assert!(!editor.context_menu_visible());
+        assert!(!editor.move_to_next_snippet_tabstop(window, cx));
+    });
+    let snapshot = cx.buffer_snapshot();
+    emit_workspace_edit_snippets(
+        &mut cx,
+        snapshot.remote_id(),
+        None,
+        vec![(
+            snapshot.anchor_range_inside(0..1),
+            Snippet::parse("${1:x}").expect("valid snippet"),
+        )],
+    );
+    cx.assert_editor_state("«xˇ»");
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("ˇ");
+    cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
+    cx.assert_editor_state("xˇ");
+}
+
+#[gpui::test]
+async fn test_workspace_edit_snippet_ignores_unfocused_or_stale_events(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.update_editor(|_, window, _| window.activate_window());
+    cx.set_state("ˇfoo bar");
+    let snapshot = cx.buffer_snapshot();
+    let buffer_id = snapshot.remote_id();
+    let edits = vec![
+        (
+            snapshot.anchor_range_inside(0..3),
+            Snippet::parse("${1:foo}").expect("valid snippet"),
+        ),
+        (
+            snapshot.anchor_range_inside(4..7),
+            Snippet::parse("${1:bar}").expect("valid snippet"),
+        ),
+    ];
+    cx.cx.deactivate_window();
+    emit_workspace_edit_snippets(&mut cx, buffer_id, None, edits.clone());
+    cx.assert_editor_state("ˇfoo bar");
+    cx.update_editor(|_, window, cx| {
+        assert!(!window.is_window_active());
+        window.activate_window();
+        window.blur(cx);
+    });
+    emit_workspace_edit_snippets(&mut cx, buffer_id, None, edits.clone());
+    cx.assert_editor_state("ˇfoo bar");
+    let other_id = cx.update_editor(|editor, window, cx| {
+        assert!(!editor.is_focused(window));
+        window.focus(&editor.focus_handle(cx), cx);
+        cx.new(|cx| Buffer::local("foo bar", cx))
+            .read(cx)
+            .remote_id()
+    });
+    emit_workspace_edit_snippets(&mut cx, other_id, None, edits.clone());
+    cx.assert_editor_state("ˇfoo bar");
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit([(5..6, "x")], None, cx);
+    });
+    emit_workspace_edit_snippets(&mut cx, buffer_id, None, edits);
+    cx.assert_editor_state("ˇfoo bxr");
+    cx.editor(|editor, window, _| {
+        assert!(editor.is_focused(window));
+        assert!(editor.snippet_stack.is_empty());
+        assert!(!editor.context_menu_visible());
+    });
+}
+
+#[gpui::test]
+async fn test_workspace_edit_snippet_requires_one_focused_excerpt(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    let source = "first\nhidden\nsecond bar";
+    let buffer = cx.new(|cx| Buffer::local(source, cx));
+    let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+    let excerpts = cx.new(|cx| {
+        let mut excerpts = MultiBuffer::new(ReadWrite);
+        excerpts.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer,
+            [
+                Point::zero()..Point::new(0, 5),
+                Point::new(2, 0)..Point::new(2, 10),
+            ],
+            0,
+            cx,
+        );
+        excerpts
+    });
+    let editor = cx.add_window(|window, cx| {
+        let editor = Editor::for_multibuffer(excerpts, Some(project), window, cx);
+        window.focus(&editor.focus_handle(cx), cx);
+        window.activate_window();
+        editor
+    });
+    let mut cx = EditorTestContext::for_editor(editor, cx).await;
+    cx.set_selections_state("first\nˇsecond bar");
+    let buffer_id = snapshot.remote_id();
+    for snippet in ["${1:first}", "${1:first}\nhidden\nsecond bar"] {
+        let snippet = Snippet::parse(snippet).expect("valid snippet");
+        let range = snapshot.anchor_range_inside(0..snippet.text.len());
+        emit_workspace_edit_snippets(&mut cx, buffer_id, None, vec![(range, snippet)]);
+        cx.assert_editor_state("first\nˇsecond bar");
+    }
+
+    let second = "first\nhidden\n".len();
+    let edits = vec![
+        (
+            snapshot.anchor_range_inside(second + 7..source.len()),
+            Snippet::parse("${1|bar,baz|}").expect("valid snippet"),
+        ),
+        (
+            snapshot.anchor_range_inside(second..second + 6),
+            Snippet::parse("${1:second}").expect("valid snippet"),
+        ),
+    ];
+    emit_workspace_edit_snippets(&mut cx, buffer_id, None, edits);
+    cx.assert_editor_state("first\n«secondˇ» bar");
+    cx.update_editor(|editor, window, cx| {
+        assert!(editor.move_to_next_snippet_tabstop(window, cx));
+        assert!(editor.context_menu_visible());
+    });
+    cx.assert_editor_state("first\nsecond «barˇ»");
+}
+
 #[gpui::test]
 async fn test_snippet_placeholder_choices(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
@@ -23286,6 +24442,90 @@ async fn test_signature_help_delay_only_for_auto(cx: &mut TestAppContext) {
         assert!(
             editor.signature_help_state.is_shown(),
             "Auto trigger should show signature help after delay elapsed"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_revoke_while_signature_help_and_hover_wait_for_display(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    update_test_editor_settings(cx, &|settings| {
+        settings.hover_popover_delay = Some(DelayMs(600));
+        settings.auto_signature_help = Some(false);
+        settings.show_signature_help_after_edits = Some(false);
+    });
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            hover_provider: Some(lsp::HoverProviderCapability::Simple(true)),
+            signature_help_provider: Some(lsp::SignatureHelpOptions::default()),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn main() { print(ˇ1); }");
+    let returned = Arc::new(AtomicUsize::new(0));
+    cx.lsp
+        .set_request_handler::<lsp::request::SignatureHelpRequest, _, _>({
+            let returned = returned.clone();
+            move |_, _| {
+                returned.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    Ok(Some(serde_json::from_value(serde_json::json!({
+                        "signatures": [{"label": "print(i32)"}]
+                    }))?))
+                }
+            }
+        });
+    cx.lsp
+        .set_request_handler::<lsp::request::HoverRequest, _, _>({
+            let returned = returned.clone();
+            move |_, _| {
+                returned.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    Ok(Some(lsp::Hover {
+                        contents: lsp::HoverContents::Scalar(lsp::MarkedString::String(
+                            "obsolete docs".into(),
+                        )),
+                        range: None,
+                    }))
+                }
+            }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.show_signature_help_auto(window, cx);
+        let anchor = editor
+            .buffer
+            .read(cx)
+            .snapshot(cx)
+            .anchor_before(MultiBufferOffset(14));
+        crate::hover_popover::hover_at(editor, Some(anchor), None, window, cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(350));
+    cx.run_until_parked();
+    assert_eq!(returned.load(atomic::Ordering::SeqCst), 2);
+    cx.update_editor(|editor, _, cx| {
+        assert!(!editor.signature_help_state.is_shown());
+        assert!(editor.hover_state.info_popovers.is_empty());
+        let buffer = editor.buffer.read(cx).as_singleton().expect("document");
+        editor
+            .project()
+            .expect("project")
+            .update(cx, |project, cx| {
+                project.stop_language_servers_for_buffers(vec![buffer], HashSet::default(), cx);
+            });
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.run_until_parked();
+    cx.editor(|editor, _, _| {
+        assert_eq!(
+            (
+                editor.signature_help_state.is_shown(),
+                editor.hover_state.info_popovers.len()
+            ),
+            (false, 0)
         );
     });
 }
@@ -30481,6 +31721,341 @@ async fn check_completion_additional_edits(
     .unwrap();
     apply_additional_edits.await.unwrap();
     cx.assert_editor_state(state_after_additional_edits);
+}
+
+fn completion_edit_on_first_line(start: u32, end: u32, text: &str) -> lsp::TextEdit {
+    lsp::TextEdit::new(
+        lsp::Range::new(lsp::Position::new(0, start), lsp::Position::new(0, end)),
+        text.to_owned(),
+    )
+}
+
+#[gpui::test]
+async fn test_completion_additional_edits_after_replacement_use_the_request_text(
+    cx: &mut TestAppContext,
+) {
+    check_completion_additional_edits(
+        "fˇ old",
+        "o",
+        lsp::CompletionItem {
+            label: "format".into(),
+            text_edit: Some(lsp::CompletionTextEdit::Edit(
+                completion_edit_on_first_line(0, 2, "format"),
+            )),
+            additional_text_edits: Some(vec![completion_edit_on_first_line(3, 6, "new")]),
+            ..Default::default()
+        },
+        "formatˇ old",
+        "formatˇ new",
+        cx,
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_completion_additional_edits_reject_malformed_batch(cx: &mut TestAppContext) {
+    check_completion_additional_edits(
+        "a 🔎 fˇ",
+        "o",
+        lsp::CompletionItem {
+            label: "format".into(),
+            text_edit: Some(lsp::CompletionTextEdit::Edit(
+                completion_edit_on_first_line(5, 7, "format"),
+            )),
+            additional_text_edits: Some(vec![
+                completion_edit_on_first_line(0, 1, "bad"),
+                completion_edit_on_first_line(3, 4, "corrupt"),
+            ]),
+            ..Default::default()
+        },
+        "a 🔎 formatˇ",
+        "a 🔎 formatˇ",
+        cx,
+    )
+    .await;
+}
+
+#[gpui::test]
+async fn test_completion_additional_edits_reject_conflicting_imports(cx: &mut TestAppContext) {
+    check_completion_additional_edits(
+        "use old; fˇ",
+        "o",
+        lsp::CompletionItem {
+            label: "format".into(),
+            text_edit: Some(lsp::CompletionTextEdit::Edit(
+                completion_edit_on_first_line(9, 11, "format"),
+            )),
+            additional_text_edits: Some(vec![
+                completion_edit_on_first_line(4, 7, "new"),
+                completion_edit_on_first_line(5, 6, "another"),
+            ]),
+            ..Default::default()
+        },
+        "use old; formatˇ",
+        "use old; formatˇ",
+        cx,
+    )
+    .await;
+}
+
+async fn open_completion_with_pending_import(
+    cx: &mut TestAppContext,
+) -> (
+    EditorLspTestContext,
+    oneshot::Sender<()>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec!["after-completion".into()],
+                ..Default::default()
+            }),
+            completion_provider: Some(lsp::CompletionOptions {
+                resolve_provider: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("use old; foˇ");
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(|_, _| async {
+            Ok(Some(lsp::CompletionResponse::Array(vec![
+                lsp::CompletionItem {
+                    label: "format".into(),
+                    command: Some(lsp::Command {
+                        title: "After completion".into(),
+                        command: "after-completion".into(),
+                        arguments: None,
+                    }),
+                    text_edit: Some(lsp::CompletionTextEdit::Edit(
+                        completion_edit_on_first_line(9, 11, "format"),
+                    )),
+                    ..Default::default()
+                },
+            ])))
+        });
+    let commands = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    cx.lsp
+        .set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+            let commands = commands.clone();
+            move |params, _| {
+                assert_eq!(params.command, "after-completion");
+                commands.fetch_add(1, atomic::Ordering::SeqCst);
+                async move { Ok(None) }
+            }
+        });
+    let (release, pending) = oneshot::channel();
+    let request_counter = requests.clone();
+    let pending = futures::FutureExt::shared(pending);
+    cx.lsp
+        .set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(move |mut item, _| {
+            request_counter.fetch_add(1, atomic::Ordering::SeqCst);
+            let pending = pending.clone();
+            async move {
+                pending.await?;
+                item.additional_text_edits = Some(vec![completion_edit_on_first_line(4, 7, "new")]);
+                Ok(item)
+            }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.disable_word_completions();
+        editor
+            .buffer()
+            .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(completion_menu_state(&mut cx), ["*format"]);
+    (cx, release, commands, requests)
+}
+
+#[gpui::test]
+async fn test_completion_shares_in_flight_resolve_with_import_and_command(cx: &mut TestAppContext) {
+    let (mut cx, release, commands, requests) = open_completion_with_pending_import(cx).await;
+    let pending = cx
+        .update_editor(|editor, window, cx| {
+            editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+        })
+        .expect("confirm completion");
+    cx.run_until_parked();
+    release.send(()).expect("release import");
+    pending.await.expect("apply import");
+    cx.run_until_parked();
+    cx.assert_editor_state("use new; formatˇ");
+    assert_eq!(commands.load(atomic::Ordering::SeqCst), 1);
+    assert_eq!(requests.load(atomic::Ordering::SeqCst), 1);
+    cx.dispatch_action(Undo);
+    cx.assert_editor_state("use old; foˇ");
+}
+
+#[gpui::test]
+async fn test_completion_additional_edits_cannot_land_after_undo(cx: &mut TestAppContext) {
+    let (mut cx, release, commands, _) = open_completion_with_pending_import(cx).await;
+    let pending = cx
+        .update_editor(|editor, window, cx| {
+            editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+        })
+        .expect("confirm completion");
+    cx.assert_editor_state("use old; formatˇ");
+    cx.run_until_parked();
+    cx.dispatch_action(Undo);
+    cx.assert_editor_state("use old; foˇ");
+    release.send(()).expect("release import");
+    pending.await.expect("discard an obsolete import");
+    cx.run_until_parked();
+    assert_eq!(commands.load(atomic::Ordering::SeqCst), 0);
+    cx.assert_editor_state("use old; foˇ");
+}
+
+#[gpui::test]
+async fn test_completion_additional_edits_do_not_overwrite_new_input(cx: &mut TestAppContext) {
+    let (mut cx, release, commands, _) = open_completion_with_pending_import(cx).await;
+    let pending = cx
+        .update_editor(|editor, window, cx| {
+            editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+        })
+        .expect("confirm completion");
+    cx.run_until_parked();
+    cx.update_buffer(|buffer, cx| {
+        buffer.edit([(4..7, "mine")], None, cx);
+    });
+    release.send(()).expect("release import");
+    pending.await.expect("discard an obsolete import");
+    cx.run_until_parked();
+    assert_eq!(commands.load(atomic::Ordering::SeqCst), 0);
+    cx.assert_editor_state("use mine; formatˇ");
+}
+
+#[gpui::test]
+async fn test_completion_clears_documentation_on_language_change(cx: &mut TestAppContext) {
+    let (mut cx, release, _, _) = open_completion_with_pending_import(cx).await;
+    cx.update_buffer(|buffer, cx| buffer.set_language(None, cx));
+    cx.run_until_parked();
+    assert!(!cx.editor(|editor, _, _| editor.has_visible_completions_menu()));
+    drop(release);
+    cx.assert_editor_state("use old; foˇ");
+}
+
+#[gpui::test]
+async fn test_completion_preserves_delayed_documentation_for_actual_multi_cursor_input(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                resolve_provider: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    let query_count = Arc::new(AtomicUsize::new(0));
+    cx.set_state("one.foˇ\ntwo.foˇ");
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>({
+            let query_count = query_count.clone();
+            move |_, _| {
+                query_count.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    Ok(Some(lsp::CompletionResponse::Array(vec![
+                        lsp::CompletionItem {
+                            label: "format".into(),
+                            ..Default::default()
+                        },
+                    ])))
+                }
+            }
+        });
+    let (release, pending) = oneshot::channel::<()>();
+    let pending = futures::FutureExt::shared(pending);
+    cx.lsp
+        .set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(move |mut item, _| {
+            let pending = pending.clone();
+            async move {
+                pending.await?;
+                item.documentation = Some(lsp::Documentation::String("Format a value".into()));
+                Ok(item)
+            }
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.disable_word_completions();
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystroke("r");
+    cx.run_until_parked();
+    cx.assert_editor_state("one.forˇ\ntwo.forˇ");
+    assert_eq!(query_count.load(atomic::Ordering::SeqCst), 1);
+    release.send(()).expect("release documentation");
+    cx.run_until_parked();
+    let completions = cx
+        .editor(|editor, _, _| editor.current_completions())
+        .expect("menu");
+    assert!(
+        matches!(completions.first().and_then(|item| item.documentation.as_ref()),
+        Some(project::lsp_store::CompletionDocumentation::SingleLine(text)) if text.as_ref() == "Format a value")
+    );
+    cx.update_editor(|editor, window, cx| {
+        editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+    })
+    .expect("confirm")
+    .await
+    .expect("insert at both cursors");
+    cx.assert_editor_state("one.formatˇ\ntwo.formatˇ");
+}
+
+#[gpui::test]
+async fn test_completion_rejects_menu_from_stopped_provider(cx: &mut TestAppContext) {
+    let (mut cx, release, _, _) = open_completion_with_pending_import(cx).await;
+    cx.update_editor(|editor, window, cx| {
+        let mut context_menu = editor.context_menu.borrow_mut();
+        let Some(CodeContextMenu::Completions(menu)) = context_menu.as_mut() else {
+            panic!("expected a completion menu");
+        };
+        menu.completions
+            .borrow_mut()
+            .first_mut()
+            .expect("single candidate")
+            .documentation = Some(
+            project::lsp_store::CompletionDocumentation::MultiLinePlainText(
+                "previous provider".into(),
+            ),
+        );
+        assert!(
+            context_menu
+                .as_mut()
+                .expect("menu")
+                .render_aside(gpui::size(px(400.), px(200.)), window, cx,)
+                .is_some()
+        );
+    });
+    cx.update_editor(|editor, _, cx| {
+        let buffer = editor.buffer().read(cx).as_singleton().expect("singleton");
+        editor
+            .project()
+            .expect("project")
+            .update(cx, |project, cx| {
+                project.stop_language_servers_for_buffers(vec![buffer], HashSet::default(), cx);
+            });
+    });
+    cx.run_until_parked();
+    drop(release);
+    assert!(!cx.editor(|editor, _, _| editor.has_visible_completions_menu()));
+    let task = cx.update_editor(|editor, window, cx| {
+        editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+    });
+    assert!(task.is_none(), "a stale completion was accepted");
+    cx.assert_editor_state("use old; foˇ");
 }
 
 // rust-analyzer's ref-match completions (`&some_str`) deliver the `&` as a
@@ -38483,6 +40058,7 @@ fn test_gutter_button_tooltip_updates_intent_with_secondary_modifier(cx: &mut Te
     let tooltip = GutterButtonTooltip {
         primary: GutterButtonIntent::SetBreakpoint,
         secondary: GutterButtonIntent::SetBookmark,
+        temporary: true,
         focus_handle,
         on_render: None,
     };
@@ -38491,6 +40067,14 @@ fn test_gutter_button_tooltip_updates_intent_with_secondary_modifier(cx: &mut Te
     assert_eq!(primary_intent, GutterButtonIntent::SetBreakpoint);
     assert!(primary_intent.action().as_any().is::<ToggleBreakpoint>());
 
+    let option = Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    };
+    let once = cx.read(|cx| tooltip.active_intent(option, cx));
+    assert_eq!(once, GutterButtonIntent::SetTemporaryBreakpoint);
+    assert!(once.action().as_any().is::<ToggleTemporaryBreakpoint>());
+    assert_eq!(once.icon(), ui::IconName::DebugTemporaryBreakpoint);
     let secondary_intent = cx.read(|cx| tooltip.active_intent(Modifiers::secondary_key(cx), cx));
     assert_eq!(secondary_intent, GutterButtonIntent::SetBookmark);
     assert!(secondary_intent.action().as_any().is::<ToggleBookmark>());
@@ -38508,6 +40092,7 @@ fn test_gutter_button_tooltip_updates_intent_with_secondary_modifier(cx: &mut Te
     let single_feature_tooltip = GutterButtonTooltip {
         primary: GutterButtonIntent::SetBreakpoint,
         secondary: GutterButtonIntent::SetBreakpoint,
+        temporary: false,
         focus_handle: tooltip.focus_handle,
         on_render: None,
     };
@@ -38525,6 +40110,7 @@ fn test_gutter_button_tooltip_renders_modifier_transitions(cx: &mut TestAppConte
         move |_window, cx| GutterButtonTooltip {
             primary: GutterButtonIntent::SetBreakpoint,
             secondary: GutterButtonIntent::SetBookmark,
+            temporary: true,
             focus_handle: cx.focus_handle(),
             on_render: Some(renders),
         }
@@ -38539,6 +40125,14 @@ fn test_gutter_button_tooltip_renders_modifier_transitions(cx: &mut TestAppConte
     };
 
     assert_render("Set Breakpoint");
+
+    cx.simulate_modifiers_change(Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    });
+    tooltip.update_in(cx, |_, _, cx| cx.notify());
+    cx.run_until_parked();
+    assert_render("Set Temporary Line Breakpoint");
 
     cx.simulate_modifiers_change(cx.read(Modifiers::secondary_key));
     tooltip.update_in(cx, |_, _window, cx| cx.notify());
@@ -38743,6 +40337,100 @@ fn hover_over_gutter_row_zero(cx: &mut EditorTestContext) {
 
     let hover_position = gutter_bounds.center();
     cx.simulate_mouse_move(hover_position, None, Modifiers::none());
+}
+
+#[gpui::test]
+async fn test_temporary_breakpoint_action_preserves_regular_breakpoints_and_text(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = build_gutter_hover_test_editor(true, cx).await;
+    let state = |cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, cx| {
+            assert_eq!(editor.text(cx), "fn main() {}\n");
+            let store = editor.breakpoint_store().expect("project");
+            assert!(store.read(cx).active_position().is_none());
+            store
+                .read(cx)
+                .all_source_breakpoints(cx)
+                .into_values()
+                .flatten()
+                .map(|point| (point.row, point.state))
+                .collect::<Vec<_>>()
+        })
+    };
+    cx.dispatch_action(actions::ToggleTemporaryBreakpoint);
+    assert_eq!(
+        state(&mut cx),
+        [(0, BreakpointState::Temporary { enabled: true })]
+    );
+    cx.dispatch_action(actions::DisableBreakpoint);
+    assert_eq!(
+        state(&mut cx),
+        [(0, BreakpointState::Temporary { enabled: false })]
+    );
+    cx.dispatch_action(actions::ToggleTemporaryBreakpoint);
+    assert!(state(&mut cx).is_empty());
+    cx.dispatch_action(actions::ToggleBreakpoint);
+    cx.dispatch_action(actions::ToggleTemporaryBreakpoint);
+    assert_eq!(state(&mut cx), [(0, BreakpointState::Enabled)]);
+}
+
+#[gpui::test]
+async fn test_temporary_breakpoint_alt_click_and_icon_agree(cx: &mut TestAppContext) {
+    let mut cx = build_gutter_hover_test_editor(true, cx).await;
+    hover_over_gutter_row_zero(&mut cx);
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    let alt = Modifiers {
+        alt: true,
+        ..Modifiers::none()
+    };
+    cx.simulate_modifiers_change(alt);
+    cx.run_until_parked();
+    let button = cx
+        .debug_bounds("ICON-DebugTemporaryBreakpoint")
+        .expect("option hover clock icon")
+        .center();
+    cx.simulate_click(button, alt);
+    cx.run_until_parked();
+    let states = |cx: &mut EditorTestContext| {
+        cx.update_editor(|editor, _, cx| {
+            editor
+                .breakpoint_store()
+                .expect("project")
+                .read(cx)
+                .all_source_breakpoints(cx)
+                .into_values()
+                .flatten()
+                .map(|point| point.state)
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        states(&mut cx),
+        [BreakpointState::Temporary { enabled: true }]
+    );
+    cx.simulate_click(button, alt);
+    cx.run_until_parked();
+    assert!(states(&mut cx).is_empty());
+}
+
+#[gpui::test]
+async fn test_temporary_breakpoint_action_is_unavailable_for_untitled_buffers(
+    cx: &mut TestAppContext,
+) {
+    let mut cx = build_gutter_hover_test_editor(false, cx).await;
+    cx.update_editor(|editor, window, cx| {
+        assert!(!editor.can_toggle_temporary_breakpoint(cx));
+        editor.toggle_temporary_breakpoint(&ToggleTemporaryBreakpoint, window, cx);
+        assert!(
+            editor
+                .breakpoint_store()
+                .expect("project")
+                .read(cx)
+                .is_empty()
+        );
+    });
 }
 
 #[gpui::test]

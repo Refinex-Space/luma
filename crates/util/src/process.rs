@@ -54,11 +54,16 @@ impl Child {
 
     #[cfg(windows)]
     pub fn spawn(
-        command: std::process::Command,
+        mut command: std::process::Command,
         stdin: Stdio,
         stdout: Stdio,
         stderr: Stdio,
     ) -> Result<Self> {
+        use std::os::windows::process::CommandExt as _;
+
+        // Drivers can supply a plain std command. Redirecting its pipes alone
+        // still creates a console when the parent is a Windows GUI application.
+        command.creation_flags(crate::command::CREATE_NO_WINDOW);
         let mut command = smol::process::Command::from(command);
         let process = command
             .stdin(stdin)
@@ -237,6 +242,25 @@ mod windows_job {
 mod windows_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn background_child_has_no_visible_console_and_keeps_its_pipe() -> Result<()> {
+        let mut command = std::process::Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            $ErrorActionPreference = 'Stop'
+            Add-Type -Name ConsoleWindow -Namespace Test -MemberDefinition @'
+                [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+                [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+'@
+            if ([Test.ConsoleWindow]::IsWindowVisible([Test.ConsoleWindow]::GetConsoleWindow())) { exit 1 }
+            Write-Output 'ready'
+        "#]);
+        let child = Child::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())?;
+        let output = smol::block_on(child.output())?;
+        assert!(output.status.success(), "{:?}", output.status);
+        assert_eq!(std::str::from_utf8(&output.stdout)?.trim(), "ready");
+        Ok(())
+    }
 
     #[test]
     fn test_unmanaged_child_reports_unavailable_job_activity() {

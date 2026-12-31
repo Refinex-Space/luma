@@ -124,6 +124,42 @@ pub(crate) struct SerializedPane {
     pub active_item: Option<DebuggerPaneItem>,
 }
 
+impl SerializedLayout {
+    pub(crate) fn is_default_session_layout(&self) -> bool {
+        use DebuggerPaneItem::{BreakpointList, Console, Frames, Terminal, Variables};
+        let SerializedPaneLayout::Group {
+            axis,
+            children,
+            flexes,
+        } = &self.panes
+        else {
+            return false;
+        };
+        if *axis != self.dock_axis.invert() {
+            return false;
+        }
+        let stock = |index: usize, items: &[DebuggerPaneItem]| {
+            matches!(children.get(index), Some(SerializedPaneLayout::Pane(pane))
+                if pane.children == items && pane.active_item.as_ref() == items.first())
+        };
+        if !stock(0, &[Frames, BreakpointList]) || !stock(1, &[Console, Variables]) {
+            return false;
+        }
+        // Only the untouched three-column layout reserved an entire pane
+        // for a terminal the debug adapter might never ask for.
+        match children.len() {
+            3 => {
+                stock(2, &[Terminal])
+                    && flexes
+                        .as_deref()
+                        .is_none_or(|widths| widths == [1., 1., 1.])
+            }
+            2 => flexes.as_deref() == Some(&[0.8, 1.2]),
+            _ => false,
+        }
+    }
+}
+
 const DEBUGGER_PANEL_PREFIX: &str = "debugger_panel_";
 
 pub(crate) async fn serialize_pane_layout(

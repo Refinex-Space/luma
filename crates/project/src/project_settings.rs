@@ -8,9 +8,9 @@ use git::repository::DEFAULT_WORKTREE_DIRECTORY;
 use gpui::{AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task};
 use lsp::{DEFAULT_LSP_REQUEST_TIMEOUT_SECS, LanguageServerName};
 use paths::{
-    EDITORCONFIG_NAME, debug_task_file_name, local_debug_file_relative_path,
-    local_settings_file_relative_path, local_tasks_file_relative_path,
-    local_vscode_launch_file_relative_path, local_vscode_tasks_file_relative_path, task_file_name,
+    EDITORCONFIG_NAME, debug_task_file_name, is_local_settings_directory,
+    local_debug_file_relative_path, local_settings_file_relative_path,
+    local_tasks_file_relative_path, task_file_name,
 };
 use rpc::{
     AnyProtoClient, TypedEnvelope,
@@ -24,10 +24,9 @@ pub use settings::LspSettings;
 use settings::{
     DapSettingsContent, EditorconfigEvent, InvalidSettingsError, LocalSettingsKind,
     LocalSettingsPath, RegisterSetting, SemanticTokenRules, Settings, SettingsLocation,
-    SettingsStore, parse_json_with_comments, watch_config_file,
+    SettingsStore, watch_config_file,
 };
 use std::{cell::OnceCell, collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
-use task::{DebugTaskFile, TaskTemplates, VsCodeDebugTaskFile, VsCodeTaskFile};
 use util::{ResultExt, rel_path::RelPath, serde::default_true};
 use worktree::{PathChange, UpdatedEntriesSet, Worktree, WorktreeId};
 
@@ -913,6 +912,8 @@ pub enum SettingsObserverEvent {
 
 impl EventEmitter<SettingsObserverEvent> for SettingsObserver {}
 
+/// Project settings apply to the parent of `.zed`, while tasks and debug
+/// scenarios keep the directory itself to identify their editable source.
 pub struct SettingsObserver {
     mode: SettingsObserverMode,
     downstream_client: Option<AnyProtoClient>,
@@ -930,11 +931,6 @@ pub struct SettingsObserver {
     _global_debug_config_watcher: Task<()>,
 }
 
-/// SettingsObserver observers changes to .zed/{settings, task}.json files in local worktrees
-/// (or the equivalent protobuf messages from upstream) and updates local settings
-/// and sends notifications downstream.
-/// In ssh mode it also monitors ~/.config/zed/{settings, task}.json and sends the content
-/// upstream.
 // The SDK table contains local executable paths and bindings for unrelated
 // worktrees. It must never configure a remote host's Java processes.
 fn remote_user_settings(source: &settings::UserSettingsContent) -> settings::UserSettingsContent {
@@ -1321,65 +1317,16 @@ impl SettingsObserver {
 
         let mut settings_contents = Vec::new();
         for (path, _, change) in changes.iter() {
-            let (settings_dir, kind) = if path.ends_with(local_settings_file_relative_path()) {
-                let settings_dir = path
-                    .ancestors()
-                    .nth(local_settings_file_relative_path().components().count())
-                    .unwrap()
-                    .into();
-                (settings_dir, LocalSettingsKind::Settings)
+            let (directory, kind) = if path.ends_with(local_settings_file_relative_path()) {
+                (
+                    path.parent().and_then(RelPath::parent),
+                    LocalSettingsKind::Settings,
+                )
             } else if path.ends_with(local_tasks_file_relative_path()) {
-                let settings_dir = path
-                    .ancestors()
-                    .nth(
-                        local_tasks_file_relative_path()
-                            .components()
-                            .count()
-                            .saturating_sub(1),
-                    )
-                    .unwrap()
-                    .into();
-                (settings_dir, LocalSettingsKind::Tasks)
-            } else if path.ends_with(local_vscode_tasks_file_relative_path()) {
-                let settings_dir = path
-                    .ancestors()
-                    .nth(
-                        local_vscode_tasks_file_relative_path()
-                            .components()
-                            .count()
-                            .saturating_sub(1),
-                    )
-                    .unwrap()
-                    .into();
-                (settings_dir, LocalSettingsKind::Tasks)
+                (path.parent(), LocalSettingsKind::Tasks)
             } else if path.ends_with(local_debug_file_relative_path()) {
-                let settings_dir = path
-                    .ancestors()
-                    .nth(
-                        local_debug_file_relative_path()
-                            .components()
-                            .count()
-                            .saturating_sub(1),
-                    )
-                    .unwrap()
-                    .into();
-                (settings_dir, LocalSettingsKind::Debug)
-            } else if path.ends_with(local_vscode_launch_file_relative_path()) {
-                let settings_dir = path
-                    .ancestors()
-                    .nth(
-                        local_vscode_tasks_file_relative_path()
-                            .components()
-                            .count()
-                            .saturating_sub(1),
-                    )
-                    .unwrap()
-                    .into();
-                (settings_dir, LocalSettingsKind::Debug)
-            } else if path.ends_with(RelPath::from_unix_str(EDITORCONFIG_NAME).unwrap()) {
-                let Some(settings_dir) = path.parent().map(Arc::from) else {
-                    continue;
-                };
+                (path.parent(), LocalSettingsKind::Debug)
+            } else if path.file_name() == Some(EDITORCONFIG_NAME) {
                 if matches!(change, PathChange::Loaded) || matches!(change, PathChange::Added) {
                     let worktree_id = worktree.read(cx).id();
                     let worktree_path = worktree.read(cx).abs_path();
@@ -1397,8 +1344,11 @@ impl SettingsObserver {
                             });
                     });
                 }
-                (settings_dir, LocalSettingsKind::Editorconfig)
+                (path.parent(), LocalSettingsKind::Editorconfig)
             } else {
+                continue;
+            };
+            let Some(settings_dir) = directory.map(Arc::<RelPath>::from) else {
                 continue;
             };
 
@@ -1418,44 +1368,7 @@ impl SettingsObserver {
                                     fs.is_file(&abs_path).await,
                                     "{abs_path:?} is not a file"
                                 );
-                                let content = fs.load(&abs_path).await?;
-                                if abs_path.ends_with(local_vscode_tasks_file_relative_path().as_std_path()) {
-                                    let vscode_tasks =
-                                        parse_json_with_comments::<VsCodeTaskFile>(&content)
-                                            .with_context(|| {
-                                                format!("parsing VSCode tasks, file {abs_path:?}")
-                                            })?;
-                                    let zed_tasks = TaskTemplates::try_from(vscode_tasks)
-                                        .with_context(|| {
-                                            format!(
-                                        "converting VSCode tasks into Zed ones, file {abs_path:?}"
-                                    )
-                                        })?;
-                                    serde_json::to_string(&zed_tasks).with_context(|| {
-                                        format!(
-                                            "serializing Zed tasks into JSON, file {abs_path:?}"
-                                        )
-                                    })
-                                } else if abs_path.ends_with(local_vscode_launch_file_relative_path().as_std_path()) {
-                                    let vscode_tasks =
-                                        parse_json_with_comments::<VsCodeDebugTaskFile>(&content)
-                                            .with_context(|| {
-                                                format!("parsing VSCode debug tasks, file {abs_path:?}")
-                                            })?;
-                                    let zed_tasks = DebugTaskFile::try_from(vscode_tasks)
-                                        .with_context(|| {
-                                            format!(
-                                        "converting VSCode debug tasks into Zed ones, file {abs_path:?}"
-                                    )
-                                        })?;
-                                    serde_json::to_string(&zed_tasks).with_context(|| {
-                                        format!(
-                                            "serializing Zed tasks into JSON, file {abs_path:?}"
-                                        )
-                                    })
-                                } else {
-                                    Ok(content)
-                                }
+                                fs.load(&abs_path).await
                             }
                             .await,
                         )
@@ -1510,6 +1423,14 @@ impl SettingsObserver {
             OnceCell::new()
         };
         for (directory_path, kind, file_content) in settings_contents {
+            // A peer can send already-converted data directly, bypassing local
+            // file discovery. Reject it before queuing or forwarding the update.
+            if matches!(kind, LocalSettingsKind::Tasks | LocalSettingsKind::Debug)
+                && !matches!(&directory_path, LocalSettingsPath::InWorktree(directory)
+                    if is_local_settings_directory(directory))
+            {
+                continue;
+            }
             if kind != LocalSettingsKind::Editorconfig
                 && !*can_trust_worktree.get_or_init(|| {
                     if let Some(trusted_worktrees) = TrustedWorktrees::try_get_global(cx) {
@@ -1788,4 +1709,128 @@ impl From<DapSettingsContent> for DapSettings {
 pub enum DapBinary {
     Default,
     Custom(String),
+}
+
+#[cfg(test)]
+#[gpui::test]
+async fn native_configuration_rejects_external_sources_before_trust_and_forwarding(
+    cx: &mut gpui::TestAppContext,
+) {
+    use parking_lot::Mutex;
+    use proto::EnvelopedMessage as _;
+    use std::path::Path;
+    use util::rel_path::rel_path;
+
+    #[derive(Default)]
+    struct ForwardedSettings {
+        paths: Mutex<Vec<String>>,
+        handlers: Mutex<rpc::ProtoMessageHandlerSet>,
+    }
+
+    impl rpc::ProtoClient for ForwardedSettings {
+        fn request(
+            &self,
+            _: proto::Envelope,
+            _: &'static str,
+        ) -> futures::future::BoxFuture<'static, anyhow::Result<proto::Envelope>> {
+            Box::pin(async { anyhow::bail!("unexpected request") })
+        }
+
+        fn send(&self, envelope: proto::Envelope, _: &'static str) -> anyhow::Result<()> {
+            let update = proto::UpdateWorktreeSettings::from_envelope(envelope)
+                .context("expected a settings update")?;
+            self.paths.lock().push(update.path);
+            Ok(())
+        }
+
+        fn send_response(&self, _: proto::Envelope, _: &'static str) -> anyhow::Result<()> {
+            anyhow::bail!("unexpected response")
+        }
+
+        fn message_handler_set(&self) -> &Mutex<rpc::ProtoMessageHandlerSet> {
+            &self.handlers
+        }
+
+        fn is_via_collab(&self) -> bool {
+            false
+        }
+
+        fn has_wsl_interop(&self) -> bool {
+            false
+        }
+    }
+
+    cx.update(|cx| {
+        let settings = SettingsStore::test(cx);
+        cx.set_global(settings);
+        crate::trusted_worktrees::init(Default::default(), cx);
+    });
+    let root = Path::new(util::path!("/test"));
+    let fs = fs::FakeFs::new(cx.executor());
+    fs.insert_tree(
+        root,
+        serde_json::json!({".vscode": {"tasks.json": "invalid", "launch.json": "invalid"}}),
+    )
+    .await;
+    let project = crate::Project::test_with_worktree_trust(fs.clone(), [root], cx).await;
+    cx.run_until_parked();
+    for name in ["tasks.json", "launch.json"] {
+        assert_eq!(fs.load_count_for_path(root.join(".vscode").join(name)), 0);
+    }
+    let (observer, store, tree) = project.read_with(cx, |project, cx| {
+        (
+            project.settings_observer.clone(),
+            project.worktree_store(),
+            project.worktrees(cx).next().expect("local worktree"),
+        )
+    });
+    let tree_id = tree.read_with(cx, |tree, _| tree.id());
+    let forwarded = Arc::new(ForwardedSettings::default());
+    let updates = |directory: &str| {
+        [LocalSettingsKind::Tasks, LocalSettingsKind::Debug].map(|kind| {
+            (
+                LocalSettingsPath::InWorktree(rel_path(directory).into()),
+                kind,
+                Some("[]".to_owned()),
+            )
+        })
+    };
+    observer.update(cx, |observer, cx| {
+        assert!(observer.pending_local_settings.is_empty());
+        observer.downstream_client = Some(AnyProtoClient::new(forwarded.clone()));
+        observer.update_settings(tree.clone(), updates("nested/.vscode"), false, cx);
+        assert!(observer.pending_local_settings.is_empty());
+        observer.update_settings(tree.clone(), updates("nested/.zed"), false, cx);
+        assert!(!observer.pending_local_settings.is_empty());
+    });
+    assert!(forwarded.paths.lock().is_empty());
+    cx.update(|cx| {
+        TrustedWorktrees::try_get_global(cx)
+            .expect("trust store")
+            .update(cx, |trust, cx| {
+                trust.trust(
+                    &store,
+                    [PathTrust::Worktree(tree_id)].into_iter().collect(),
+                    cx,
+                );
+            });
+    });
+    cx.run_until_parked();
+    assert_eq!(*forwarded.paths.lock(), ["nested/.zed", "nested/.zed"]);
+    observer.update(cx, |observer, cx| {
+        assert!(observer.pending_local_settings.is_empty());
+        observer.update_settings(tree.clone(), updates(".vscode"), false, cx);
+        observer.update_settings(tree.clone(), updates("other"), false, cx);
+        observer.update_settings(
+            tree.clone(),
+            updates("nested/.vscode").map(|(path, kind, _)| (path, kind, None)),
+            false,
+            cx,
+        );
+        observer.update_settings(tree, updates(".zed"), false, cx);
+    });
+    assert_eq!(
+        *forwarded.paths.lock(),
+        ["nested/.zed", "nested/.zed", ".zed", ".zed"]
+    );
 }

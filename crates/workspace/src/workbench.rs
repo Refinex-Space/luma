@@ -218,9 +218,62 @@ impl Workspace {
         let visible_agent = find("AgentPanel").filter(|&(index, panel)| {
             docks
                 .get(index)
-                .is_some_and(|dock| dock.is_open() && dock.active_panel_index() == Some(panel))
+                .is_some_and(|dock| dock.group_visible(panel))
         });
         layout.targets(find, visible_agent)
+    }
+
+    pub(super) fn sync_dock_visibility_after_draw(
+        &self,
+        bounds_changed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_agent_mode()
+            || !self
+                .all_docks()
+                .iter()
+                .any(|dock| dock.read(cx).is_grouped())
+        {
+            return;
+        }
+        let zoomed = self
+            .zoomed_item()
+            .and_then(|item| item.upgrade())
+            .map(|item| item.entity_id());
+        if !bounds_changed
+            && !self
+                .all_docks()
+                .iter()
+                .any(|dock| dock.read(cx).needs_group_activation(zoomed))
+        {
+            return;
+        }
+        // A group can still disappear during prepaint due to resizes or
+        // maximization. Consult the completed focus tree before activating it.
+        let owner = self.weak_handle();
+        window.defer(cx, move |window, cx| {
+            let Some(owner) = owner.upgrade() else { return };
+            let workspace = owner.read(cx);
+            if !workspace.owns_window_chrome() || workspace.is_agent_mode() {
+                return;
+            }
+            let zoomed = workspace
+                .zoomed_item()
+                .and_then(|item| item.upgrade())
+                .map(|item| item.entity_id());
+            let docks = workspace.all_docks().map(Clone::clone);
+            for dock in docks {
+                if dock.read(cx).needs_group_activation(zoomed) {
+                    dock.update(cx, |dock, cx| {
+                        dock.sync_presented_groups(zoomed, window, cx)
+                    });
+                }
+            }
+            if bounds_changed {
+                cx.notify(owner.entity_id());
+            }
+        });
     }
 
     pub(super) fn fit_side_docks(
@@ -263,7 +316,10 @@ impl Workspace {
             let visible = keep.is_none_or(|position| state.position() == position);
             if state.is_open() && state.is_visible() != visible {
                 dock.update(cx, |dock, cx| dock.set_hidden_for_width(!visible, cx));
-                cx.notify();
+                // Bounds can arrive during prepaint, after the dock children
+                // were chosen. GPUI does not schedule a frame for a notify
+                // during drawing. Rebuild the focus tree after that frame.
+                cx.defer_in(window, |_, _, cx| cx.notify());
             }
         }
     }
@@ -286,7 +342,13 @@ impl Workspace {
                     .all(|(dock, target)| {
                         let dock = dock.read(cx);
                         dock.is_open() == target.is_some()
-                            && (target.is_none() || dock.active_panel_index() == target)
+                            && target.is_none_or(|index| {
+                                dock.group_open(index)
+                                    && dock
+                                        .panels()
+                                        .enumerate()
+                                        .all(|(other, _)| other == index || !dock.group_open(other))
+                            })
                     })
             })
     }
@@ -345,8 +407,8 @@ impl Workspace {
     }
 }
 
-pub(super) fn stripe_button_size() -> Rems {
-    rems_from_px(28_f32)
+pub(super) fn stripe_button_size(cx: &App) -> Rems {
+    DynamicSpacing::Base24.rems(cx) + rems_from_px(4_f32)
 }
 
 pub(super) struct ToolBars {
@@ -372,7 +434,12 @@ impl ToolBars {
         }
     }
 
-    pub fn sidebar(&self, left: bool, navigation: Vec<AnyElement>) -> impl IntoElement + use<> {
+    pub fn sidebar(
+        &self,
+        left: bool,
+        navigation: Vec<AnyElement>,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let (id, top, bottom) = if left {
             ("left-tool-windows", &self.left_top, &self.left_bottom)
         } else {
@@ -389,7 +456,7 @@ impl ToolBars {
             })
             .tab_group()
             .flex_none()
-            .w(stripe_button_size())
+            .w(stripe_button_size(cx))
             .h_full()
             .py(px(2.))
             .overflow_y_scroll()

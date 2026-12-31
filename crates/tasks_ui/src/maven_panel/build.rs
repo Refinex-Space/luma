@@ -1,4 +1,5 @@
 use super::*;
+use workspace::dock::{PanelActivity, PanelStatus};
 
 pub(super) fn register(
     workspace: &mut Workspace,
@@ -14,9 +15,13 @@ pub(super) fn register(
             cx.notify();
         })
         .detach();
+        let focus = cx.focus_handle();
+        cx.on_focus_in(&focus, window, |this, _, _| this.auto_opened = false)
+            .detach();
         BuildPanel {
             store: store.clone(),
-            focus: cx.focus_handle(),
+            focus,
+            auto_opened: false,
             scroll: UniformListScrollHandle::new(),
             issues_only: false,
             tree_ratio: None,
@@ -28,28 +33,38 @@ pub(super) fn register(
     });
     let mut last = 0;
     cx.observe_in(store, window, move |workspace, store, window, cx| {
-        let Some(id) = latest(store.read(cx))
-            .and_then(|root| root.build.as_ref())
-            .map(|build| build.id)
-        else {
+        let Some(build) = latest(store.read(cx)).and_then(|root| root.build.as_ref()) else {
             return;
         };
+        let id = build.id;
+        let test_run = build.test_run;
         if id <= last {
             return;
         }
         last = id;
-        if let Some(panel) = workspace.panel::<BuildPanel>(cx) {
-            panel.update(cx, |panel, cx| {
-                panel.issues_only = false;
-                panel.scroll.scroll_to_bottom();
-                cx.notify();
-            });
-        }
-        // The legacy bottom layout already displays its own Maven console.
-        if workspace
-            .panel::<MavenPanel>(cx)
-            .is_some_and(|panel| panel.read(cx).position(window, cx) != DockPosition::Bottom)
-        {
+        let Some(panel) = workspace.panel::<BuildPanel>(cx) else {
+            return;
+        };
+        let visible = workspace.is_panel_visible(panel.entity_id(), cx);
+        let reveal = !test_run
+            && !visible
+            && workspace
+                .panel::<MavenPanel>(cx)
+                .is_some_and(|panel| panel.read(cx).position(window, cx) != DockPosition::Bottom);
+        let close = panel.update(cx, |panel, cx| {
+            panel.issues_only = false;
+            panel.scroll.scroll_to_bottom();
+            cx.notify();
+            // The test tree owns its output. Reclaim only the space that
+            // automatic sync opened, never a console the user has focused.
+            let automatic =
+                visible && panel.auto_opened && !panel.focus.contains_focused(window, cx);
+            panel.auto_opened = reveal || (automatic && !test_run);
+            automatic && test_run
+        });
+        if close {
+            workspace.close_panel::<BuildPanel>(window, cx);
+        } else if reveal {
             workspace.open_panel::<BuildPanel>(window, cx);
         }
     })
@@ -66,6 +81,7 @@ fn latest(store: &MavenStore) -> Option<&MavenProject> {
 struct BuildPanel {
     store: Entity<MavenStore>,
     focus: FocusHandle,
+    auto_opened: bool,
     scroll: UniformListScrollHandle,
     issues_only: bool,
     tree_ratio: Option<f32>,
@@ -104,11 +120,44 @@ impl Panel for BuildPanel {
     fn icon(&self, _: &Window, cx: &App) -> Option<IconName> {
         latest(self.store.read(cx)).map(|_| IconName::MavenBuild)
     }
+    fn button_status(&self, cx: &App) -> PanelStatus {
+        let Some(project) = latest(self.store.read(cx)) else {
+            return PanelStatus::default();
+        };
+        let activity = build_activity(&project.status);
+        PanelStatus {
+            activity,
+            ..Default::default()
+        }
+    }
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
         Some(ui::t("Maven build"))
     }
     fn toggle_action(&self) -> Box<dyn Action> {
         Box::new(ToggleBuildPanel)
+    }
+}
+
+fn build_activity(status: &MavenStatus) -> PanelActivity {
+    match status {
+        MavenStatus::Syncing | MavenStatus::Running(_) => PanelActivity::Running,
+        MavenStatus::Ready | MavenStatus::Succeeded => PanelActivity::Completed,
+        MavenStatus::Tested(TestOutcome::Passed) => PanelActivity::Completed,
+        MavenStatus::Tested(TestOutcome::Failed) => PanelActivity::Failed,
+        MavenStatus::Tested(TestOutcome::Cancelled) => PanelActivity::Stopped,
+        MavenStatus::Tested(_) => PanelActivity::Incomplete,
+        MavenStatus::Failed(_) => PanelActivity::Failed,
+        MavenStatus::Cancelled => PanelActivity::Stopped,
+        MavenStatus::Restricted | MavenStatus::Discovered => PanelActivity::Idle,
+    }
+}
+
+pub(super) fn test_status(outcome: TestOutcome) -> (&'static str, IconName, Color) {
+    match outcome {
+        TestOutcome::Passed => (ui::t("Tests passed"), IconName::Check, Color::Success),
+        TestOutcome::Failed => (ui::t("Tests failed"), IconName::XCircle, Color::Error),
+        TestOutcome::Cancelled => (outcome.label(), IconName::Stop, Color::Muted),
+        _ => (outcome.label(), IconName::Warning, Color::Warning),
     }
 }
 
@@ -172,11 +221,13 @@ impl Render for BuildPanel {
                 .items_center()
                 .child(Label::new(ui::t("No Maven output yet")).color(Color::Muted));
         };
-        let running = store.running() == Some(&root.directory);
+        let running = store.running() == Some(&root.directory)
+            && build_activity(&root.status) == PanelActivity::Running;
         let title = build.goals.as_deref().unwrap_or(ui::t("Sync"));
         let (status, icon, color) = match &root.status {
             MavenStatus::Ready => (ui::t("Sync finished"), IconName::Check, Color::Success),
             MavenStatus::Succeeded => (ui::t("Build succeeded"), IconName::Check, Color::Success),
+            MavenStatus::Tested(outcome) => test_status(*outcome),
             MavenStatus::Failed(_) => (
                 if build.goals.is_none() {
                     ui::t("Sync failed")
@@ -187,7 +238,13 @@ impl Render for BuildPanel {
                 Color::Error,
             ),
             MavenStatus::Cancelled => (ui::t("Cancelled"), IconName::Stop, Color::Muted),
-            _ => (ui::t("Running"), IconName::LoadCircle, Color::Accent),
+            MavenStatus::Syncing | MavenStatus::Running(_) => {
+                (ui::t("Running"), IconName::LoadCircle, Color::Accent)
+            }
+            MavenStatus::Discovered => (ui::t("Not imported"), IconName::Info, Color::Muted),
+            MavenStatus::Restricted => {
+                (ui::t("Restricted Mode"), IconName::Warning, Color::Warning)
+            }
         };
         let name = build.module.clone().unwrap_or_else(|| {
             root.directory
@@ -199,13 +256,7 @@ impl Render for BuildPanel {
         let duration = build
             .duration
             .map(|time| format!("{:.2} s", time.as_secs_f32()));
-        let button = |id: &'static str, icon, label: &'static str| {
-            IconButton::new(id, icon)
-                .icon_size(IconSize::Small)
-                .tab_index(0_isize)
-                .aria_label(label)
-                .tooltip(Tooltip::text(label))
-        };
+        let build_id = build.id;
         let issues = root
             .console
             .iter()
@@ -262,15 +313,7 @@ impl Render for BuildPanel {
                     cx.notify();
                 }))
         };
-        let header = h_flex()
-            .w_full()
-            .h_8()
-            .flex_none()
-            .pl_3()
-            .pr_1()
-            .gap_1()
-            .border_b_1()
-            .border_color(colors.border_variant)
+        let header = ui::tool_window_header(ui::t("Maven build"), cx)
             .child(Label::new(ui::t("Build")).weight(gpui::FontWeight::SEMIBOLD))
             .child(
                 h_flex()
@@ -288,21 +331,39 @@ impl Render for BuildPanel {
             .child(div().flex_1())
             .when(running, |header| {
                 header.child(
-                    button("maven-stop", IconName::Stop, ui::t("Stop"))
+                    IconButton::toolbar(("maven-stop", build_id), IconName::Stop, ui::t("Stop"))
                         .icon_color(Color::Error)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.store.update(cx, |store, cx| store.cancel(cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |store, cx| {
+                                if let Some(current) = latest(store)
+                                    && current
+                                        .build
+                                        .as_ref()
+                                        .is_some_and(|build| build.id == build_id)
+                                    && build_activity(&current.status) == PanelActivity::Running
+                                    && store.running() == Some(&current.directory)
+                                {
+                                    store.cancel(cx);
+                                }
+                            });
                         })),
                 )
             })
             .child(
-                button(
-                    "maven-copy-output",
+                IconButton::toolbar(
+                    ("maven-copy-output", build_id),
                     IconName::Copy,
                     ui::t("Copy Maven console"),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(root) = latest(this.store.read(cx)) {
+                .disabled(root.console.is_empty())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(root) = latest(this.store.read(cx))
+                        && root
+                            .build
+                            .as_ref()
+                            .is_some_and(|build| build.id == build_id)
+                        && !root.console.is_empty()
+                    {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                             root.console.iter().cloned().collect::<Vec<_>>().join("\n"),
                         ));
@@ -310,16 +371,23 @@ impl Render for BuildPanel {
                 })),
             )
             .child(
-                button("maven-end", IconName::ArrowDown, ui::t("Scroll to Bottom")).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.scroll.scroll_to_bottom();
-                        cx.notify();
-                    }),
-                ),
+                IconButton::toolbar(
+                    ("maven-end", build_id),
+                    IconName::ArrowDown,
+                    ui::t("Scroll to Bottom"),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.scroll.scroll_to_bottom();
+                    cx.notify();
+                })),
             )
             .child(
-                button("maven-close-build", IconName::Dash, ui::t("Close Panel"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close))),
+                IconButton::toolbar(
+                    "maven-close-build",
+                    IconName::Dash,
+                    ui::t("Hide Tool Window"),
+                )
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close))),
             );
         let log = uniform_list(
             "maven-build-log",
@@ -433,5 +501,37 @@ impl Render for BuildPanel {
                         .child(log),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn build_panel_toolbar_keeps_cancelled_or_unavailable_roots_out_of_running_state() {
+    for (status, expected) in [
+        (MavenStatus::Syncing, PanelActivity::Running),
+        (MavenStatus::Running("test".into()), PanelActivity::Running),
+        (MavenStatus::Ready, PanelActivity::Completed),
+        (MavenStatus::Succeeded, PanelActivity::Completed),
+        (
+            MavenStatus::Tested(TestOutcome::Passed),
+            PanelActivity::Completed,
+        ),
+        (
+            MavenStatus::Tested(TestOutcome::AllSkipped),
+            PanelActivity::Incomplete,
+        ),
+        (
+            MavenStatus::Tested(TestOutcome::Failed),
+            PanelActivity::Failed,
+        ),
+        (
+            MavenStatus::Failed("build stopped".into()),
+            PanelActivity::Failed,
+        ),
+        (MavenStatus::Cancelled, PanelActivity::Stopped),
+        (MavenStatus::Discovered, PanelActivity::Idle),
+        (MavenStatus::Restricted, PanelActivity::Idle),
+    ] {
+        assert_eq!(build_activity(&status), expected);
     }
 }

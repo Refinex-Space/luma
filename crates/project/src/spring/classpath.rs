@@ -65,6 +65,30 @@ struct Classpath {
 }
 
 impl SpringModule {
+    #[cfg(test)]
+    pub(super) fn for_navigation_test(directory: PathBuf, source: PathBuf) -> Self {
+        Self {
+            name: "application".into(),
+            uri: Url::from_directory_path(&directory)
+                .expect("module URI")
+                .into(),
+            directory,
+            boot: true,
+            boot_version: None,
+            framework: true,
+            framework_version: None,
+            issues: Issues::default(),
+            classpath: Arc::new(Classpath {
+                entries: vec![json!({"kind":"source", "path":source, "isOwn":true})],
+                jre: Value::Null,
+                build: Value::Null,
+                options: json!({}),
+                libraries: Vec::new(),
+                extensions: BTreeSet::new(),
+            }),
+        }
+    }
+
     pub(super) fn framework_extensions(&self) -> &BTreeSet<(&'static str, Option<String>)> {
         &self.classpath.extensions
     }

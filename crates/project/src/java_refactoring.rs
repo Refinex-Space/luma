@@ -1,20 +1,26 @@
 mod actions;
-mod disk;
+mod impact;
 mod plan;
+mod review;
 mod transaction;
 
 use crate::{
     Project, ProjectPath, Worktree, WorktreeId,
-    java_project::{JavaOrigin, JavaPathKind, JavaProjectSnapshot, JavaRootKind, JavaSymbol},
+    java_project::{
+        JavaPathKind, JavaProjectSnapshot, JavaRootKind, JavaSemanticState, JavaSymbol,
+    },
     lsp_command::{GetCodeActions, LspCommand as _},
     project_settings::ProjectSettings,
+    refactoring::disk,
 };
-pub use actions::{Candidate, Form, handles};
+pub use actions::{Candidate, Form, SignatureDraft, SignatureField, SignatureParameter, handles};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity};
 use language::Buffer;
 use lsp::{LanguageServer, LanguageServerId};
 use plan::{Change, Input, Plan};
+use review::PreviewSource;
+pub use review::{RelatedTest, RelatedTests};
 use serde_json::Value;
 use settings::Settings as _;
 use std::{
@@ -102,8 +108,61 @@ pub(crate) fn validate_direct_action(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JavaOperation {
+    Generate,
+    ExtractMethod,
+    IntroduceVariable,
+    IntroduceField,
+    IntroduceConstant,
+    Inline,
+    ChangeSignature,
+    Move,
+}
+
+impl JavaOperation {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Generate => i18n::t("Generate"),
+            Self::ExtractMethod => i18n::t("Extract Method"),
+            Self::IntroduceVariable => i18n::t("Introduce Variable"),
+            Self::IntroduceField => i18n::t("Introduce Field"),
+            Self::IntroduceConstant => i18n::t("Introduce Constant"),
+            Self::Inline => i18n::t("Inline Refactoring"),
+            Self::ChangeSignature => i18n::t("Change Signature"),
+            Self::Move => i18n::t("Move"),
+        }
+    }
+
+    fn kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Generate => &["source.generate", "source.overrideMethods"],
+            Self::ExtractMethod => &["refactor.extract.function"],
+            Self::IntroduceVariable => &["refactor.extract.variable"],
+            Self::IntroduceField => &["refactor.extract.field"],
+            Self::IntroduceConstant => &["refactor.extract.constant"],
+            Self::Inline => &["refactor.inline"],
+            Self::ChangeSignature => &["refactor.change.signature"],
+            Self::Move => &["refactor.move"],
+        }
+    }
+
+    fn accepts(self, kind: &str) -> bool {
+        self.kinds().iter().any(|prefix| {
+            kind == *prefix
+                || kind.strip_prefix(prefix).is_some_and(|suffix| {
+                    suffix
+                        .strip_prefix('.')
+                        .is_some_and(|child| !child.is_empty())
+                })
+        })
+    }
+}
+
+#[derive(Clone)]
 pub enum Invocation {
     Menu,
+    Operation(JavaOperation),
     Rename(String),
     Action { kind: String, title: String },
 }
@@ -121,12 +180,18 @@ pub struct PreviewFile {
     pub diff: String,
     pub edit_count: usize,
     pub annotations: Vec<String>,
+    pub risks: Vec<String>,
+    pub test_source: Option<bool>,
+    pub first_changed_line: Option<u32>,
 }
 
 pub struct JavaPreview {
     pub title: String,
     pub files: Vec<PreviewFile>,
     pub warnings: Vec<String>,
+    pub affected_modules: Vec<String>,
+    source: Option<PreviewSource>,
+    analysis: impact::Revision,
     pub undo: bool,
     #[cfg(test)]
     fail_after: Option<usize>,
@@ -141,11 +206,32 @@ pub struct JavaPreview {
 #[derive(Default)]
 pub(crate) struct Session {
     generation: u64,
-    pub(crate) busy: bool,
+    publication: Option<Publication>,
     last: Option<Arc<transaction::History>>,
 }
 
+struct Publication {
+    tree: WorktreeId,
+    paths: collections::HashSet<Arc<RelPath>>,
+    source_changed: bool,
+}
+
 impl Session {
+    pub(crate) fn is_busy(&self) -> bool {
+        self.publication.is_some()
+    }
+
+    // The writes in this plan also advance the project's source revision.
+    // Changes outside its reserved set can add callers missing from the preview.
+    pub(crate) fn source_changed(&mut self, tree: WorktreeId, path: &RelPath) {
+        if let Some(publication) = self.publication.as_mut()
+            && publication.tree == tree
+            && !publication.paths.contains(path)
+        {
+            publication.source_changed = true;
+        }
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.generation += 1;
         self.last = None;
@@ -161,6 +247,8 @@ struct Root {
     server_id: LanguageServerId,
     server: Weak<LanguageServer>,
     java: Option<Arc<JavaProjectSnapshot>>,
+    semantic_state: JavaSemanticState,
+    checkout: crate::RefactoringRevision,
 }
 
 impl Root {
@@ -175,15 +263,9 @@ impl Root {
         if owner.kind != JavaPathKind::Root(JavaRootKind::Source) {
             return None;
         }
-        let module = java.module(&owner.module)?;
-        let source = module
-            .roots
-            .iter()
-            .filter(|source| path.starts_with(&source.path))
-            .max_by_key(|source| source.path.components().count())?;
-        (source.kind == JavaRootKind::Source
-            && source.kind_origin != JavaOrigin::Unknown
-            && source.generated.is_none()
+        let (module, source) = java.source_ownership(path)?;
+        let source = source?;
+        (source.generated.is_none()
             && source.path.starts_with(&module.directory)
             && source.path != module.directory)
             .then_some(source.path.as_path())
@@ -198,6 +280,9 @@ impl Root {
                 && self.tree.read(cx).abs_path() == self.path,
             "Java refactoring needs its original trusted local worktree"
         );
+        if let Some(reason) = self.checkout.invalid_reason(project, cx) {
+            anyhow::bail!(reason);
+        }
         let server = project.lsp_store().update(cx, |store, cx| {
             store.trusted_jdt(self.server_id, self.id, cx)
         })?;
@@ -205,10 +290,8 @@ impl Root {
             self.server.ptr_eq(&Arc::downgrade(&server)),
             "JDT LS has restarted"
         );
-        let java = current_import(project, self.id, self.server_id)?;
         ensure!(
-            self.java.as_ref().map(|snapshot| snapshot.revision)
-                == java.as_ref().map(|snapshot| snapshot.revision),
+            self.semantic_state == project.java_semantic_state(self.id, None),
             "Java project changed. Request another preview"
         );
         Ok(server)
@@ -230,7 +313,9 @@ impl Root {
         let tree = self.tree.read(cx);
         ensure!(
             !settings.is_path_excluded(&relative)
-                && !settings.is_path_read_only(&relative)
+                && !relative
+                    .ancestors()
+                    .any(|path| crate::project_view::entry_is_read_only(self.id, path, cx))
                 && !settings.is_path_private(&relative)
                 && !settings.is_path_hidden(&relative)
                 && !tree.snapshot().is_path_ignored(&relative)
@@ -285,31 +370,16 @@ impl Root {
     }
 }
 
-fn current_import(
-    project: &Project,
-    tree: WorktreeId,
-    server: LanguageServerId,
-) -> Result<Option<Arc<JavaProjectSnapshot>>> {
-    let mut states = project.java_projects_for_worktree(tree);
-    let Some((id, state)) = states.next() else {
-        return Ok(None);
-    };
-    ensure!(
-        states.next().is_none() && id == server,
-        "Ambiguous Java project import"
-    );
-    ensure!(
-        state.status() == &crate::java_project::JavaImportStatus::Ready,
-        "Wait for Java project import before refactoring"
-    );
-    Ok(state.snapshot().cloned())
-}
-
 #[derive(Clone)]
 struct Document {
     buffer: Entity<Buffer>,
     version: clock::Global,
     lsp_version: Option<i32>,
+    entry: Option<worktree::ProjectEntryId>,
+    saved_mtime: Option<fs::MTime>,
+    line_ending: text::LineEnding,
+    encoding: &'static encoding_rs::Encoding,
+    has_bom: bool,
 }
 
 impl Document {
@@ -326,10 +396,24 @@ impl Document {
             .read(cx)
             .current_document_version(document, server);
         Self {
+            entry: worktree::File::from_dyn(document.file()).and_then(|file| file.entry_id),
+            saved_mtime: document.saved_mtime(),
+            line_ending: document.line_ending(),
+            encoding: document.encoding(),
+            has_bom: document.has_bom(),
             buffer,
             version,
             lsp_version,
         }
+    }
+
+    fn unchanged(&self, buffer: &Buffer) -> bool {
+        buffer.version() == self.version
+            && buffer.saved_mtime() == self.saved_mtime
+            && buffer.line_ending() == self.line_ending
+            && buffer.encoding() == self.encoding
+            && buffer.has_bom() == self.has_bom
+            && worktree::File::from_dyn(buffer.file()).and_then(|file| file.entry_id) == self.entry
     }
 
     fn check(&self, project: &Project, server: LanguageServerId, cx: &App) -> Result<()> {
@@ -338,7 +422,7 @@ impl Document {
             !buffer.read_only()
                 && !buffer.has_conflict()
                 && !buffer.is_dirty()
-                && buffer.version() == self.version
+                && self.unchanged(buffer)
                 && buffer.file().is_some_and(|file| file.disk_state().exists())
                 && self.lsp_version.is_none_or(|version| project
                     .lsp_store()
@@ -354,6 +438,8 @@ impl Document {
 pub struct JavaRequest {
     root: Root,
     source: Document,
+    target: PreviewSource,
+    analysis: impact::Revision,
     symbol: JavaSymbol,
     snapshot: worktree::Snapshot,
     started: std::time::SystemTime,
@@ -389,13 +475,34 @@ impl Project {
     ) -> Task<Result<Step>> {
         let request = JavaRequest::new(self, buffer, range, server, cx);
         cx.spawn(async move |_, cx| {
-            let request = request?;
+            let mut request = request?;
+            request.target.invocation = invocation.clone();
+            if let Invocation::Operation(operation) = invocation {
+                request.params.context.only = Some(
+                    operation
+                        .kinds()
+                        .iter()
+                        .map(|kind| lsp::CodeActionKind::new(kind))
+                        .collect(),
+                );
+            }
             if let Invocation::Rename(new_name) = invocation {
                 return request.rename(new_name, cx).await;
             }
             let server = request.current(cx)?;
             let mut candidates = actions::list(&server, &request.params, request.timeout).await?;
             request.current(cx)?;
+            if let Invocation::Operation(operation) = invocation {
+                // Some JDT versions return sibling actions even with context.only.
+                // A direct shortcut must never resolve one of those by title.
+                candidates
+                    .retain(|candidate| candidate.enabled() && operation.accepts(&candidate.kind));
+                if operation != JavaOperation::Generate && candidates.len() == 1 {
+                    return request
+                        .resolve(candidates.pop().context("Missing Java operation")?, cx)
+                        .await;
+                }
+            }
             if let Invocation::Action { kind, title } = invocation {
                 candidates.retain(|candidate| candidate.kind == kind && candidate.title == title);
                 ensure!(
@@ -526,7 +633,7 @@ impl JavaRequest {
         cx: &mut Context<Project>,
     ) -> Result<Self> {
         ensure!(
-            !project.java_refactoring.busy,
+            !project.java_refactoring.is_busy(),
             "A Java refactoring is already running"
         );
         let symbol = project.java_symbol(buffer.clone(), range.start, cx)?;
@@ -542,14 +649,33 @@ impl JavaRequest {
         let tree = project
             .worktree_for_id(symbol.worktree_id(), cx)
             .context("Missing Java worktree")?;
+        let semantic_state = project.java_semantic_state(symbol.worktree_id(), None);
+        let java = match semantic_state {
+            JavaSemanticState::Untracked => None,
+            JavaSemanticState::Ready(version) if version.server == symbol.server_id() => Some(
+                project
+                    .java_project(version.tree)
+                    .and_then(|state| state.snapshot())
+                    .context("Missing Java import")?
+                    .clone(),
+            ),
+            JavaSemanticState::Ready(_) | JavaSemanticState::Ambiguous => {
+                anyhow::bail!("Ambiguous Java project import")
+            }
+            _ => anyhow::bail!("Wait for Java project import before refactoring"),
+        };
         let root = Root {
             project: cx.weak_entity(),
             path: tree.read(cx).abs_path(),
             id: symbol.worktree_id(),
+            checkout: project
+                .refactoring_revision(symbol.worktree_id(), cx)
+                .context("Java refactoring needs its original trusted local worktree")?,
             tree: tree.clone(),
             server_id: symbol.server_id(),
             server: Arc::downgrade(&server),
-            java: current_import(project, symbol.worktree_id(), symbol.server_id())?,
+            java,
+            semantic_state,
         };
         root.check(project, cx)?;
         root.relative(project, &path, cx)?;
@@ -561,7 +687,7 @@ impl JavaRequest {
         );
         let document = buffer.read(cx);
         let params = GetCodeActions {
-            range,
+            range: range.clone(),
             kinds: None,
             jdt_tags: project.lsp_store().read(cx).jdt_code_action_tags(document),
         }
@@ -580,7 +706,19 @@ impl JavaRequest {
                 })
             })
             .collect();
+        let target = PreviewSource {
+            location: ProjectPath {
+                worktree_id: root.id,
+                path: root.relative(project, &path, cx)?,
+            },
+            document: source.clone(),
+            range,
+            position: params.range.start,
+            invocation: Invocation::Menu,
+        };
         Ok(Self {
+            target,
+            analysis: impact::Revision::capture(project, root.id),
             root,
             symbol,
             source,
@@ -599,9 +737,13 @@ impl JavaRequest {
     fn current(&self, cx: &mut AsyncApp) -> Result<Arc<LanguageServer>> {
         self.root.project.update(cx, |project, cx| {
             ensure!(
-                !project.java_refactoring.busy
+                !project.java_refactoring.is_busy()
                     && project.java_refactoring.generation == self.generation,
                 "Java refactoring has been superseded"
+            );
+            ensure!(
+                self.analysis == impact::Revision::capture(project, self.root.id),
+                "Java project changed. Request another preview"
             );
             self.source.check(project, self.root.server_id, cx)?;
             self.symbol.current_server(project, cx)?;
@@ -621,6 +763,10 @@ impl JavaRequest {
     async fn resolve(mut self, candidate: Candidate, cx: &mut AsyncApp) -> Result<Step> {
         let server = self.current(cx)?;
         self.title = candidate.title.clone();
+        self.target.invocation = Invocation::Action {
+            kind: candidate.kind.clone(),
+            title: candidate.title.clone(),
+        };
         let resolution = actions::resolve(&server, &self.params, &candidate, self.timeout).await?;
         self.current(cx)?;
         match resolution {
@@ -648,7 +794,11 @@ impl JavaRequest {
                 request.timeout,
             )
             .await?;
-            request.preview(request.title.clone(), edit, cx).await
+            let title = form
+                .signature()
+                .map(SignatureDraft::preview)
+                .unwrap_or_else(|| request.title.clone());
+            request.preview(title, edit, cx).await
         })
     }
 }
@@ -777,6 +927,7 @@ impl JavaRequest {
             cx,
         )
         .await?;
+        preview.source = Some(self.target.clone());
         preview.documents = documents;
         preview
             .documents
@@ -802,7 +953,14 @@ impl JavaPreview {
     ) -> Result<Self> {
         let java = root.java.clone();
         let base = root.path.clone();
-        let (files, changes) = cx
+        let inputs = root
+            .project
+            .read_with(cx, |project, cx| {
+                impact::Inputs::capture(project, root.id, &changes, cx)
+            })?
+            .context("Missing refactoring worktree")?;
+        let analysis = inputs.revision.clone();
+        let (files, changes, affected_modules, warnings) = cx
             .background_spawn(async move {
                 let mut files = Vec::with_capacity(changes.len());
                 for change in &changes {
@@ -842,79 +1000,25 @@ impl JavaPreview {
                         module,
                         edit_count: change.edit_count,
                         annotations: change.annotations.clone(),
+                        risks: Vec::new(),
+                        test_source: java.as_ref().and_then(|model| {
+                            model.source_ownership(path)?.1.map(|root| root.test)
+                        }),
+                        first_changed_line: first_changed_line(&change.before, &change.after),
                     });
                 }
-                anyhow::Ok((files, changes))
+                let (affected_modules, warnings) =
+                    inputs.analyze(&base, java.as_deref(), &changes, &mut files);
+                anyhow::Ok((files, changes, affected_modules, warnings))
             })
             .await?;
-        let (modules, index) = root.project.read_with(cx, |project, _| {
-            let Some(spring) = project.spring_project(root.id) else {
-                return (BTreeSet::new(), None);
-            };
-            let modules = changes
-                .iter()
-                .filter_map(|change| {
-                    let path = change.old_path.as_ref()?;
-                    spring.module(path).map(|module| module.name.clone())
-                })
-                .collect::<BTreeSet<_>>();
-            (modules, spring.index.clone())
-        })?;
-        let mut warnings = Vec::new();
-        if !modules.is_empty() {
-            warnings.push(i18n::t("Check Spring component scanning, constructor injection and configuration binding after this change.").to_string());
-        }
-        if let Some(index) = index {
-            let affected = changes
-                .iter()
-                .filter_map(|change| change.old_path.clone())
-                .collect::<BTreeSet<_>>();
-            let base = root.path.clone();
-            // A Java edit does not prove a dynamic injection will survive. Keep the
-            // Spring Tools evidence separate from the executable JDT edits.
-            warnings.extend(
-                cx.background_spawn(async move {
-                    let mut related = BTreeSet::new();
-                    for module in modules {
-                        for property in index.properties_for_scope(&module, true) {
-                            if affected.contains(&property.location.path) {
-                                related.insert(format!(
-                                    "Spring · {} · {} ({})",
-                                    property.module, property.name, property.ty
-                                ));
-                            }
-                        }
-                    }
-                    for bean in index
-                        .beans
-                        .iter()
-                        .filter(|bean| affected.contains(&bean.location.path))
-                    {
-                        related.insert(format!(
-                            "Spring · {} · {} · {}",
-                            bean.module, bean.name, bean.ty
-                        ));
-                        for (owner, injection) in index.usages(bean) {
-                            if let Ok(relative) = injection.location.path.strip_prefix(&base) {
-                                related.insert(format!(
-                                    "{} → {} · {}:{}",
-                                    owner.name,
-                                    bean.name,
-                                    relative.display(),
-                                    injection.location.range.start.line.saturating_add(1)
-                                ));
-                            }
-                        }
-                    }
-                    related
-                })
-                .await,
-            );
-        }
         Ok(Self {
             title,
             files,
             warnings,
+            affected_modules,
+            source: None,
+            analysis,
             undo,
             root,
             #[cfg(test)]
@@ -933,6 +1037,10 @@ impl JavaPreview {
             "This preview has expired"
         );
         self.root.check(project, cx)?;
+        ensure!(
+            self.analysis == impact::Revision::capture(project, self.root.id),
+            "Java project changed. Request another preview"
+        );
         for (path, document) in &self.documents {
             let relative = self.root.relative(project, path, cx)?;
             ensure!(
@@ -982,6 +1090,18 @@ impl JavaPreview {
         }
         Ok(())
     }
+}
+
+fn first_changed_line(before: &str, after: &str) -> Option<u32> {
+    if before == after {
+        return None;
+    }
+    let common = before
+        .split_inclusive('\n')
+        .zip(after.split_inclusive('\n'))
+        .take_while(|(old, new)| old == new)
+        .count();
+    u32::try_from(common).ok()?.checked_add(1)
 }
 
 #[cfg(test)]

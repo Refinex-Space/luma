@@ -1,4 +1,18 @@
 use super::*;
+use project::java_orm::Table;
+
+/// A workspace's database panel owns the session. Editors can locate a
+/// mapping, but never receive the connection or a query capability.
+pub trait TableNavigation {
+    fn contains(&self, table: &Table, cx: &App) -> bool;
+    fn reveal(&self, table: &Table, window: &mut Window, cx: &mut App) -> bool;
+}
+
+pub type RelatedTables = Entity<Box<dyn TableNavigation>>;
+
+pub struct TableNavigationProvider(pub fn(&Entity<Workspace>, &mut App) -> Option<RelatedTables>);
+
+impl gpui::Global for TableNavigationProvider {}
 
 impl Editor {
     pub fn move_left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
@@ -967,6 +981,22 @@ impl Editor {
         );
     }
 
+    /// A closed editor may have lost the original buffer. Keep its recorded
+    /// position alongside the live anchor, as in `Item::navigate`.
+    pub fn navigation_location(entry: &NavigationEntry) -> Option<(Anchor, Point)> {
+        let data = entry.data.as_ref()?.downcast_ref::<NavigationData>()?;
+        Some((data.cursor_anchor, data.cursor_position))
+    }
+
+    /// Reading recent edits must leave the user's change-list cursor untouched.
+    pub fn recent_edit_anchors(&self) -> impl Iterator<Item = Anchor> + '_ {
+        self.change_list
+            .changes
+            .iter()
+            .rev()
+            .flat_map(|change| change.locations().iter().copied())
+    }
+
     pub fn expand_excerpts(
         &mut self,
         action: &ExpandExcerpts,
@@ -1326,8 +1356,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Vec<Location>>>> {
         let provider = self.semantics_provider.clone()?;
-        let head = self.definition_query_offset(cx);
-        let (buffer, head) = self.buffer.read(cx).text_anchor_for_position(head, cx)?;
+        let (buffer, head) = self.definition_query_position(cx)?;
         let definitions = provider.definitions(&buffer, head, kind, cx)?;
         Some(cx.spawn(async move |editor, cx| {
             let definitions = definitions.await?.unwrap_or_default();
@@ -1564,13 +1593,15 @@ impl Editor {
         if let Some(nav_history) = self.nav_history.as_mut() {
             if let Some(new_position) = new_position {
                 let row_delta = (new_position.row as i64 - data.cursor_position.row as i64).abs();
-                if row_delta == 0 || (row_delta < MIN_NAVIGATION_HISTORY_ROW_DELTA && !always) {
+                if new_position == data.cursor_position
+                    || (row_delta < MIN_NAVIGATION_HISTORY_ROW_DELTA && !always)
+                {
                     return;
                 }
             }
 
-            let cursor_row = data.cursor_position.row;
-            nav_history.push(Some(data), Some(cursor_row), cx);
+            let position = data.cursor_position;
+            nav_history.push_position(data, position, always, cx);
             cx.emit(EditorEvent::PushedToNavHistory {
                 anchor: cursor_anchor,
                 is_deactivate,
@@ -2389,6 +2420,14 @@ impl Editor {
         self.buffer.update(cx, |buffer, cx| {
             buffer.expand_excerpts(excerpt_anchors, lines, direction, cx)
         })
+    }
+
+    pub fn definition_query_position(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<Buffer>, text::Anchor)> {
+        let head = self.definition_query_offset(cx);
+        self.buffer.read(cx).text_anchor_for_position(head, cx)
     }
 
     fn definition_query_offset(&self, cx: &mut Context<Self>) -> MultiBufferOffset {

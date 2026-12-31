@@ -12,7 +12,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use fs::Fs;
 
 use anyhow::{Context as _, Result, bail};
-use collections::{HashMap, HashSet, IndexSet};
+use collections::{HashMap, HashSet, IndexMap, IndexSet};
 use db::{
     kvp::KeyValueStore,
     query,
@@ -1134,6 +1134,26 @@ impl Domain for WorkspaceDb {
             DROP TABLE trusted_worktrees;
             ALTER TABLE trusted_worktrees_2 RENAME TO trusted_worktrees;
         ),
+        sql!(
+            ALTER TABLE workspaces ADD COLUMN split_docks TEXT;
+        ),
+        // Earlier clients read the enabled flag as a closed enum. A separate
+        // relation keeps a one-shot stop from becoming permanent on downgrade.
+        sql!(
+            CREATE TABLE temporary_breakpoints (
+                workspace_id INTEGER NOT NULL,
+                path TEXT NOT NULL,
+                breakpoint_location INTEGER NOT NULL,
+                log_message TEXT,
+                condition TEXT,
+                hit_condition TEXT,
+                state INTEGER DEFAULT(0) NOT NULL,
+                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                ON DELETE CASCADE ON UPDATE CASCADE
+            );
+            CREATE INDEX breakpoints_by_workspace_location ON breakpoints(workspace_id, path, breakpoint_location);
+            CREATE INDEX temporary_breakpoints_by_workspace ON temporary_breakpoints(workspace_id);
+        ),
     ];
 
     // Allow recovering from bad migration that was initially shipped to nightly
@@ -1146,6 +1166,13 @@ impl Domain for WorkspaceDb {
 
 db::static_connection!(WorkspaceDb, []);
 
+#[derive(Clone)]
+pub(crate) struct WindowBinding {
+    pub workspace: WorkspaceId,
+    pub session: Option<String>,
+    pub paths: PathList,
+}
+
 impl WorkspaceDb {
     /// Returns a serialized workspace for the given worktree_roots. If the passed array
     /// is empty, the most recent workspace is returned instead. If no workspace for the
@@ -1155,6 +1182,101 @@ impl WorkspaceDb {
         worktree_roots: &[P],
     ) -> Option<SerializedWorkspace> {
         self.workspace_for_roots_internal(worktree_roots, None)
+    }
+
+    pub(crate) fn verify_transfer_owner(
+        conn: &Connection,
+        id: WorkspaceId,
+        paths: &str,
+        session: Option<&str>,
+        window: Option<u64>,
+    ) -> Result<()> {
+        let conflict: Option<WorkspaceId> = conn.select_row_bound(sql!(
+            SELECT workspace_id FROM workspaces
+            WHERE (workspace_id != ?1 AND paths IS ?2 AND remote_connection_id IS NULL)
+                OR (workspace_id = ?1 AND (
+                    remote_connection_id IS NOT NULL
+                    OR (paths IS NOT NULL AND paths IS NOT ?2)
+                    OR (session_id IS NOT NULL AND session_id IS NOT ?3)
+                    OR (window_id IS NOT NULL AND window_id IS NOT ?4)
+                ))
+            LIMIT 1
+        ))?((id, paths, session, window))?;
+        if conflict.is_some() {
+            bail!("Workspace already belongs to another window");
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn reserve_transfer_window(&self, window: u64) -> Result<WorkspaceId> {
+        self.write(move |conn| {
+            conn.select_row_bound(sql!(
+                INSERT INTO workspaces(window_id) VALUES (?1) RETURNING workspace_id
+            ))?(window)?
+            .context("Failed to reserve a new workspace")
+        })
+        .await
+    }
+
+    query! {
+        pub(crate) async fn release_transfer_reservation(workspace: WorkspaceId, window: u64) -> Result<()> {
+            DELETE FROM workspaces WHERE workspace_id = ?1 AND window_id = ?2
+                AND paths IS NULL AND session_id IS NULL AND remote_connection_id IS NULL
+                AND NOT EXISTS (SELECT pane_id FROM panes WHERE workspace_id = ?1)
+        }
+    }
+
+    pub(crate) async fn move_window_bindings(
+        &self,
+        bindings: Vec<WindowBinding>,
+        from: Option<u64>,
+        to: Option<u64>,
+        restoring: bool,
+    ) -> Result<()> {
+        self.write(move |conn| {
+            conn.with_savepoint("move_local_group", || {
+                let mut rebind = conn.select_row_bound(sql!(
+                    UPDATE workspaces SET window_id = ?1
+                    WHERE workspace_id = ?2 AND session_id IS ?3 AND window_id IS ?4
+                        AND remote_connection_id IS NULL AND paths IS ?5
+                    RETURNING workspace_id
+                ))?;
+                for binding in bindings {
+                    let id: Option<WorkspaceId> = rebind((
+                        to,
+                        binding.workspace,
+                        binding.session,
+                        from,
+                        binding.paths.serialize().paths,
+                    ))?;
+                    // On cancellation a newer binding may already have replaced
+                    // ours. Leave that owner alone while returning the rest.
+                    if !restoring && id != Some(binding.workspace) {
+                        bail!("The workspace session changed while moving");
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    pub(crate) fn workspace_for_transfer(
+        &self,
+        roots: &PathList,
+    ) -> Result<Option<SerializedWorkspace>> {
+        // A failed lookup must not turn a saved project into a new empty one.
+        let row: Option<(WorkspaceId,Option<String>)> = self.select_row_bound(sql!(
+            SELECT workspace_id, session_id FROM workspaces WHERE paths IS ?1 AND remote_connection_id IS NULL
+        ))?(roots.serialize().paths)?;
+        row.map(|(id, session_id)| {
+            let mut saved = self
+                .workspace_for_id(id)
+                .context("Cannot load saved local project")?;
+            saved.session_id = session_id;
+            Ok(saved)
+        })
+        .transpose()
     }
 
     pub fn has_workspace_for_roots<P: AsRef<Path>>(&self, worktree_roots: &[P]) -> bool {
@@ -1230,6 +1352,7 @@ impl WorkspaceDb {
                     bottom_dock_visible,
                     bottom_dock_active_panel,
                     bottom_dock_zoom,
+                    split_docks,
                     window_id,
                     path_style
                 FROM workspaces
@@ -1337,6 +1460,7 @@ impl WorkspaceDb {
                     bottom_dock_visible,
                     bottom_dock_active_panel,
                     bottom_dock_zoom,
+                    split_docks,
                     window_id,
                     remote_connection_id,
                     path_style
@@ -1439,11 +1563,21 @@ impl WorkspaceDb {
     }
 
     fn breakpoints(&self, workspace_id: WorkspaceId) -> BTreeMap<Arc<Path>, Vec<SourceBreakpoint>> {
-        let breakpoints: Result<Vec<(PathBuf, Breakpoint)>> = self
+        let breakpoints: Result<Vec<(PathBuf, Breakpoint, bool)>> = self
             .select_bound(sql! {
-                SELECT path, breakpoint_location, log_message, condition, hit_condition, state
+                SELECT path, breakpoint_location, log_message, condition, hit_condition, state, FALSE AS is_temporary
                 FROM breakpoints
-                WHERE workspace_id = ?
+                WHERE workspace_id = (?1)
+                UNION ALL
+                SELECT path, breakpoint_location, log_message, condition, hit_condition, state, TRUE AS is_temporary
+                FROM temporary_breakpoints AS temporary
+                WHERE temporary.workspace_id = (?1)
+                AND NOT EXISTS (
+                    SELECT regular.breakpoint_location FROM breakpoints AS regular
+                    WHERE regular.workspace_id = temporary.workspace_id
+                    AND regular.path = temporary.path
+                    AND regular.breakpoint_location = temporary.breakpoint_location
+                )
             })
             .and_then(|mut prepared_statement| (prepared_statement)(workspace_id));
 
@@ -1455,7 +1589,12 @@ impl WorkspaceDb {
 
                 let mut map: BTreeMap<Arc<Path>, Vec<SourceBreakpoint>> = Default::default();
 
-                for (path, breakpoint) in bp {
+                for (path, mut breakpoint, temporary) in bp {
+                    if temporary {
+                        breakpoint.state = BreakpointState::Temporary {
+                            enabled: breakpoint.state.is_enabled(),
+                        };
+                    }
                     let path: Arc<Path> = path.into();
                     map.entry(path.clone()).or_default().push(SourceBreakpoint {
                         row: breakpoint.position,
@@ -1557,12 +1696,29 @@ impl WorkspaceDb {
         ret
     }
 
+    #[cfg(test)]
     pub(crate) async fn save_workspace(&self, workspace: SerializedWorkspace) {
+        self.persist_workspace(workspace, Default::default(), false)
+            .await
+            .expect("save workspace");
+    }
+
+    pub(crate) async fn persist_workspace(
+        &self,
+        workspace: SerializedWorkspace,
+        suspended: Arc<std::sync::atomic::AtomicBool>,
+        moving: bool,
+    ) -> Result<()> {
         let paths = workspace.paths.serialize();
         let identity_paths = workspace.identity_paths.map(|paths| paths.serialize());
         let path_style = serialize_path_style(workspace.path_style);
         log::debug!("Saving workspace at location: {:?}", workspace.location);
         self.write(move |conn| {
+            // A queued write can outlive its view. Check inside the serial
+            // writer, after any ownership transfer, before touching any rows.
+            if suspended.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(());
+            }
             conn.with_savepoint("update_worktrees", || {
                 let remote_connection_id = match &workspace.location {
                     SerializedWorkspaceLocation::Local => None,
@@ -1573,6 +1729,12 @@ impl WorkspaceDb {
                         )?.0)
                     }
                 };
+
+                if moving {
+                    // Normal reopening deduplicates old rows. A move must never
+                    // destroy another owner's recoverable state.
+                    Self::verify_transfer_owner(conn, workspace.id, &paths.paths, workspace.session_id.as_deref(), workspace.window_id)?;
+                }
 
                 // Clear out panes and pane_groups
                 conn.exec_bound(sql!(
@@ -1601,14 +1763,25 @@ impl WorkspaceDb {
                     )
                 )?(workspace.id).context("Clearing old breakpoints")?;
 
+                conn.exec_bound(sql!(
+                    DELETE FROM temporary_breakpoints WHERE workspace_id = ?1;
+                ))?(workspace.id).context("Clearing old temporary breakpoints")?;
+
                 for (path, breakpoints) in workspace.breakpoints {
                     for bp in breakpoints {
                         let state = BreakpointStateWrapper::from(bp.state);
-                        match conn.exec_bound(sql!(
-                            INSERT INTO breakpoints (workspace_id, path, breakpoint_location,  log_message, condition, hit_condition, state)
-                            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);))?
-
-                        ((
+                        let insert = if bp.state.is_temporary() {
+                            sql!(
+                                INSERT INTO temporary_breakpoints (workspace_id, path, breakpoint_location, log_message, condition, hit_condition, state)
+                                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
+                            )
+                        } else {
+                            sql!(
+                                INSERT INTO breakpoints (workspace_id, path, breakpoint_location, log_message, condition, hit_condition, state)
+                                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);
+                            )
+                        };
+                        match conn.exec_bound(insert)?((
                             workspace.id,
                             path.as_ref(),
                             bp.row,
@@ -1620,6 +1793,7 @@ impl WorkspaceDb {
                             Ok(_) => {
                                 log::debug!("Stored breakpoint at row: {} in path: {}", bp.row, path.to_string_lossy())
                             }
+                            Err(err) if moving => return Err(err).context("Saving breakpoint for transfer"),
                             Err(err) => {
                                 log::error!("{err}");
                                 continue;
@@ -1645,6 +1819,9 @@ impl WorkspaceDb {
                         let args = (remote_connection_id, workspace_id.unwrap_or(WorkspaceId(0)), worktree_root_path.unwrap_or_default(), relative_worktree_path.unwrap_or_default(),
                         toolchain.language_name.as_ref().to_owned(), toolchain.name.to_string(), toolchain.path.to_string(), toolchain.as_json.to_string());
                         if let Err(err) = conn.exec_bound(query)?(args) {
+                            if moving {
+                                return Err(err).context("Saving toolchain for transfer");
+                            }
                             log::error!("{err}");
                             continue;
                         }
@@ -1654,7 +1831,7 @@ impl WorkspaceDb {
                 // Clear out old workspaces with the same paths.
                 // Skip this for empty workspaces - they are identified by workspace_id, not paths.
                 // Multiple empty workspaces with different content should coexist.
-                if !paths.paths.is_empty() {
+                if !moving && !paths.paths.is_empty() {
                     conn.exec_bound(sql!(
                         DELETE
                         FROM workspaces
@@ -1688,12 +1865,13 @@ impl WorkspaceDb {
                         bottom_dock_visible,
                         bottom_dock_active_panel,
                         bottom_dock_zoom,
+                        split_docks,
                         session_id,
                         window_id,
                         path_style,
                         timestamp
                     )
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, CURRENT_TIMESTAMP)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, CURRENT_TIMESTAMP)
                     ON CONFLICT DO
                     UPDATE SET
                         paths = ?2,
@@ -1710,9 +1888,10 @@ impl WorkspaceDb {
                         bottom_dock_visible = ?13,
                         bottom_dock_active_panel = ?14,
                         bottom_dock_zoom = ?15,
-                        session_id = ?16,
-                        window_id = ?17,
-                        path_style = ?18,
+                        split_docks = ?16,
+                        session_id = ?17,
+                        window_id = ?18,
+                        path_style = ?19,
                         timestamp = CURRENT_TIMESTAMP
                 );
                 let mut prepared_query = conn.exec_bound(query)?;
@@ -1751,9 +1930,7 @@ impl WorkspaceDb {
 
                 Ok(())
             })
-            .log_err();
-        })
-        .await;
+        }).await
     }
 
     pub(crate) async fn get_or_create_remote_connection(
@@ -1937,7 +2114,7 @@ impl WorkspaceDb {
             WHERE
                 paths IS NOT NULL OR
                 remote_connection_id IS NOT NULL
-            ORDER BY timestamp DESC
+            ORDER BY timestamp DESC, workspace_id DESC
         }
     }
 
@@ -2105,56 +2282,87 @@ impl WorkspaceDb {
         any_dir
     }
 
+    fn recent_project_candidates(&self) -> Result<impl Iterator<Item = RecentWorkspace>> {
+        let remote_connections = self.remote_connections()?;
+        Ok(self.recent_workspaces()?.into_iter().filter_map(
+            move |(
+                id,
+                paths,
+                identity_paths_hint,
+                remote_connection_id,
+                _session_id,
+                path_style,
+                timestamp,
+            )| {
+                let location = if let Some(remote_connection_id) = remote_connection_id {
+                    SerializedWorkspaceLocation::Remote(
+                        remote_connections.get(&remote_connection_id)?.clone(),
+                    )
+                } else {
+                    if paths.is_empty() {
+                        return None;
+                    }
+                    SerializedWorkspaceLocation::Local
+                };
+
+                Some(RecentWorkspace {
+                    workspace_id: id,
+                    location,
+                    identity_paths: identity_paths_hint.unwrap_or_else(|| paths.clone()),
+                    paths,
+                    path_style,
+                    timestamp,
+                })
+            },
+        ))
+    }
+
+    pub(crate) async fn welcome_projects(&self, fs: &dyn Fs) -> Result<Vec<WelcomeProject>> {
+        let mut projects: IndexMap<_, WelcomeProject> = IndexMap::default();
+        for mut workspace in self.recent_project_candidates()? {
+            let Some(availability) = ProjectAvailability::for_workspace(&workspace, fs).await
+            else {
+                continue;
+            };
+            if availability == ProjectAvailability::Available {
+                workspace.resolve_local_identity(fs).await;
+            }
+            // Rows arrive newest first. Keep the group's position even if we need
+            // to fall back to an older checkout with a usable set of roots.
+            let key = workspace.history_key();
+            if projects.get(&key).is_none_or(|current| {
+                current.availability != ProjectAvailability::Available
+                    && availability == ProjectAvailability::Available
+            }) {
+                projects.insert(
+                    key,
+                    WelcomeProject {
+                        workspace,
+                        availability,
+                    },
+                );
+            }
+        }
+        Ok(projects.into_values().collect())
+    }
+
     // Returns the raw recent workspace history. Scratch workspaces (no paths) are filtered
     // out because they are restored separately by `last_session_workspace_locations`.
     pub async fn recent_project_workspaces_ungrouped(
         &self,
         fs: &dyn Fs,
     ) -> Result<Vec<RecentWorkspace>> {
-        let remote_connections = self.remote_connections()?;
         let mut result = Vec::new();
-        for (
-            id,
-            paths,
-            identity_paths_hint,
-            remote_connection_id,
-            _session_id,
-            path_style,
-            timestamp,
-        ) in self.recent_workspaces()?
-        {
-            if let Some(remote_connection_id) = remote_connection_id {
-                if let Some(connection_options) = remote_connections.get(&remote_connection_id) {
-                    result.push(RecentWorkspace {
-                        workspace_id: id,
-                        location: SerializedWorkspaceLocation::Remote(connection_options.clone()),
-                        paths: paths.clone(),
-                        identity_paths: identity_paths_hint.unwrap_or(paths),
-                        path_style,
-                        timestamp,
-                    });
-                }
+        for mut workspace in self.recent_project_candidates()? {
+            if matches!(workspace.location, SerializedWorkspaceLocation::Local)
+                && (contains_wsl_path(&workspace.paths)
+                    || !Self::all_paths_exist_with_a_directory(workspace.paths.paths(), fs).await)
+            {
                 continue;
             }
-
-            if paths.paths().is_empty() || contains_wsl_path(&paths) {
-                continue;
-            }
-
-            if Self::all_paths_exist_with_a_directory(paths.paths(), fs).await {
-                let identity_paths =
-                    local_workspace_identity(fs, &paths, identity_paths_hint).await;
-                result.push(RecentWorkspace {
-                    workspace_id: id,
-                    location: SerializedWorkspaceLocation::Local,
-                    paths,
-                    identity_paths,
-                    path_style,
-                    timestamp,
-                });
-            }
+            workspace.resolve_local_identity(fs).await;
+            result.push(workspace);
         }
-
         Ok(result)
     }
 
@@ -2887,6 +3095,85 @@ fn is_worktree_kept_restricted(
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct WelcomeProject {
+    pub workspace: RecentWorkspace,
+    pub availability: ProjectAvailability,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectAvailability {
+    Available,
+    Missing,
+    Inaccessible,
+}
+
+impl ProjectAvailability {
+    fn can_probe_root(path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        match path.components().next() {
+            Some(Component::Prefix(prefix)) => {
+                matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+                    && path.has_root()
+            }
+            Some(Component::RootDir) => true,
+            _ => false,
+        }
+    }
+
+    // A file-only window is not a project. A failed metadata lookup cannot
+    // establish that, so keep the original roots available for retry.
+    async fn for_workspace(workspace: &RecentWorkspace, fs: &dyn Fs) -> Option<Self> {
+        if matches!(workspace.location, SerializedWorkspaceLocation::Remote(_)) {
+            return Some(Self::Available);
+        }
+        // A single metadata lookup on a UNC share can start a network connection.
+        // Check the entire set before probing even the first local root.
+        if workspace
+            .paths
+            .paths()
+            .iter()
+            .any(|path| !Self::can_probe_root(path))
+        {
+            return Some(Self::Inaccessible);
+        }
+        let mut has_directory = false;
+        for path in workspace.paths.paths() {
+            let metadata = match fs.metadata(path).await {
+                Ok(Some(metadata)) => metadata,
+                Ok(None) => return Some(Self::Missing),
+                Err(error) => return Some(Self::from_io_error(&error)),
+            };
+            // RealFs falls back to the link's own metadata when the target
+            // cannot be read. Distinguish that case from a valid link to a file.
+            if metadata.is_symlink
+                && !metadata.is_dir
+                && let Err(error) = fs.canonicalize(path).await
+            {
+                return Some(Self::from_io_error(&error));
+            }
+            has_directory |= metadata.is_dir;
+        }
+        has_directory.then_some(Self::Available)
+    }
+
+    fn from_io_error(error: &anyhow::Error) -> Self {
+        use std::io::{Error, ErrorKind};
+        match error.downcast_ref::<Error>().map(Error::kind) {
+            Some(ErrorKind::NotFound | ErrorKind::NotADirectory) => Self::Missing,
+            _ => Self::Inaccessible,
+        }
+    }
+}
+
+impl WelcomeProject {
+    pub(crate) async fn check(&self, fs: &dyn Fs) -> ProjectAvailability {
+        ProjectAvailability::for_workspace(&self.workspace, fs)
+            .await
+            .unwrap_or(ProjectAvailability::Missing)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct RecentWorkspace {
     pub workspace_id: WorkspaceId,
     pub location: SerializedWorkspaceLocation,
@@ -2897,6 +3184,23 @@ pub struct RecentWorkspace {
 }
 
 impl RecentWorkspace {
+    async fn resolve_local_identity(&mut self, fs: &dyn Fs) {
+        if matches!(self.location, SerializedWorkspaceLocation::Local) {
+            self.identity_paths =
+                local_workspace_identity(fs, &self.paths, Some(self.identity_paths.clone())).await;
+        }
+    }
+
+    fn history_key(&self) -> (Option<RemoteConnectionIdentity<'static>>, PathList) {
+        let remote = match &self.location {
+            SerializedWorkspaceLocation::Local => None,
+            SerializedWorkspaceLocation::Remote(connection) => {
+                Some(RemoteConnectionIdentity::from(connection).into_owned())
+            }
+        };
+        (remote, self.identity_paths.clone())
+    }
+
     pub fn project_group_key(&self) -> ProjectGroupKey {
         let host = match &self.location {
             SerializedWorkspaceLocation::Local => None,
@@ -2970,30 +3274,18 @@ async fn resolve_local_workspace_identity(
 pub fn dedupe_recent_workspaces(
     workspaces: impl IntoIterator<Item = RecentWorkspace>,
 ) -> Vec<RecentWorkspace> {
-    let mut indices_by_key: HashMap<
-        (Option<RemoteConnectionIdentity<'static>>, Vec<PathBuf>),
-        usize,
-    > = HashMap::default();
-    let mut result: Vec<RecentWorkspace> = Vec::new();
+    let mut result: IndexMap<_, RecentWorkspace> = IndexMap::default();
     for workspace in workspaces {
-        let location_identity = match &workspace.location {
-            SerializedWorkspaceLocation::Local => None,
-            SerializedWorkspaceLocation::Remote(connection) => {
-                Some(RemoteConnectionIdentity::from(connection).into_owned())
-            }
-        };
-        let key = (location_identity, workspace.identity_paths.paths().to_vec());
-        if let Some(&existing_index) = indices_by_key.get(&key) {
-            if workspace.timestamp > result[existing_index].timestamp {
-                result[existing_index] = workspace;
-            }
-        } else {
-            indices_by_key.insert(key, result.len());
-            result.push(workspace);
+        let key = workspace.history_key();
+        if result
+            .get(&key)
+            .is_none_or(|current| workspace.timestamp > current.timestamp)
+        {
+            result.insert(key, workspace);
         }
     }
 
-    result
+    result.into_values().collect()
 }
 
 pub fn delete_unloaded_items(
@@ -3335,6 +3627,148 @@ mod tests {
         );
         assert_eq!(loaded_breakpoints[4].state, hit_condition_breakpoint.state);
         assert_eq!(loaded_breakpoints[4].path, Arc::from(path));
+    }
+
+    #[test]
+    fn temporary_breakpoint_migration_preserves_legacy_state_and_readers() -> Result<()> {
+        const NAME: &str = "temporary_breakpoint_migration";
+        let index = WorkspaceDb::MIGRATIONS
+            .iter()
+            .position(|migration| migration.contains("CREATE TABLE temporary_breakpoints"))
+            .context("missing temporary breakpoint migration")?;
+        let previous = WorkspaceDb::MIGRATIONS
+            .get(..index)
+            .context("legacy schema")?;
+        let legacy = Connection::open_memory(Some(NAME));
+        legacy.migrate(WorkspaceDb::NAME, previous, &mut |_, _, _| false)?;
+        let roots = [Path::new("/legacy-debug")];
+        let paths = PathList::new(&roots).serialize();
+        legacy.exec_bound(sql!(
+            INSERT INTO workspaces(workspace_id,paths,paths_order) VALUES(24,?1,?2)
+        ))?((paths.paths, paths.order))?;
+        legacy.exec_bound(sql!(
+            INSERT INTO breakpoints(workspace_id,path,breakpoint_location,condition,state)
+            VALUES(24,?1,3,?2,1);
+        ))?(("/legacy-debug/Main.java", "n > 0"))?;
+        let db = futures::executor::block_on(WorkspaceDb::open_test_db(NAME));
+        let loaded = db.workspace_for_roots(&roots).context("legacy workspace")?;
+        let rows = loaded
+            .breakpoints
+            .get(Path::new("/legacy-debug/Main.java"))
+            .context("existing file")?;
+        let original = rows.first().context("existing breakpoint")?;
+        assert_eq!(original.row, 3);
+        assert_eq!(original.state, BreakpointState::Disabled);
+        assert_eq!(original.condition.as_deref(), Some("n > 0"));
+        legacy.exec_bound(sql!(
+            INSERT INTO temporary_breakpoints(workspace_id,path,breakpoint_location,state)
+            VALUES(24,?1,6,0);
+        ))?("/legacy-debug/Main.java")?;
+        // An older build could place a regular breakpoint on the same line
+        // without knowing that the workspace already has a temporary one.
+        legacy.exec_bound(sql!(
+            INSERT INTO temporary_breakpoints(workspace_id,path,breakpoint_location,state)
+            VALUES(24,?1,3,0);
+        ))?("/legacy-debug/Main.java")?;
+        legacy.migrate(WorkspaceDb::NAME, previous, &mut |_, _, _| false)?;
+        let visible: Vec<i32> = legacy.select(sql!(
+            SELECT breakpoint_location FROM breakpoints WHERE workspace_id=24
+        ))?()?;
+        assert_eq!(visible, vec![3]);
+        let restored = db
+            .workspace_for_roots(&roots)
+            .context("updated workspace")?;
+        let restored_path = restored
+            .breakpoints
+            .get(Path::new("/legacy-debug/Main.java"))
+            .context("restored file")?;
+        assert!(
+            restored_path
+                .iter()
+                .any(|row| row.row == 3 && row.state == BreakpointState::Disabled)
+        );
+        assert!(
+            restored_path
+                .iter()
+                .any(|row| row.row == 6 && row.state.is_temporary())
+        );
+        assert_eq!(
+            restored
+                .breakpoints
+                .get(Path::new("/legacy-debug/Main.java"))
+                .map(Vec::len),
+            Some(2)
+        );
+        Ok(())
+    }
+
+    #[gpui::test]
+    async fn temporary_breakpoints_reopen_separately_and_preserve_regular_rows() {
+        let db = WorkspaceDb::open_test_db("temporary_breakpoints_reopen").await;
+        let id = db.next_id().await.expect("workspace id");
+        let path: Arc<Path> = Path::new("/tmp/Source.java").into();
+        let breakpoint = |row, state| SourceBreakpoint {
+            row,
+            path: path.clone(),
+            state,
+            message: None,
+            condition: Some("round > 0".into()),
+            hit_condition: Some("2".into()),
+        };
+        let regular = breakpoint(10, BreakpointState::Disabled);
+        let once = breakpoint(11, BreakpointState::Temporary { enabled: true });
+        let disabled = breakpoint(19, BreakpointState::Temporary { enabled: false });
+        let mut workspace = SerializedWorkspace {
+            id,
+            paths: PathList::new(&["/tmp"]),
+            identity_paths: None,
+            location: SerializedWorkspaceLocation::Local,
+            center_group: Default::default(),
+            window_bounds: Default::default(),
+            display: Default::default(),
+            docks: Default::default(),
+            centered_layout: false,
+            bookmarks: Default::default(),
+            breakpoints: BTreeMap::from([(
+                path.clone(),
+                vec![regular.clone(), once.clone(), disabled.clone()],
+            )]),
+            session_id: None,
+            window_id: None,
+            user_toolchains: Default::default(),
+            recent_navigation_history: Default::default(),
+            path_style: PathStyle::local(),
+        };
+        db.save_workspace(workspace.clone()).await;
+        let mut restored = db
+            .workspace_for_roots(&["/tmp"])
+            .expect("restore mixed workspace");
+        let rows = restored.breakpoints.get_mut(&path).expect("mixed rows");
+        rows.sort_by_key(|point| point.row);
+        assert_eq!(*rows, vec![regular.clone(), once, disabled]);
+        let visible_to_legacy: Vec<i32> = db
+            .select_bound(sql!(
+                SELECT breakpoint_location FROM breakpoints WHERE workspace_id = ?1
+            ))
+            .expect("legacy query")(id)
+        .expect("legacy rows");
+        assert_eq!(visible_to_legacy, vec![10]);
+        workspace
+            .breakpoints
+            .insert(path.clone(), vec![regular.clone()]);
+        db.save_workspace(workspace.clone()).await;
+        let restored = db
+            .workspace_for_roots(&["/tmp"])
+            .expect("restore after consuming");
+        assert_eq!(restored.breakpoints.get(&path), Some(&vec![regular]));
+        workspace.breakpoints.clear();
+        db.save_workspace(workspace).await;
+        assert!(
+            db.workspace_for_roots(&["/tmp"])
+                .expect("after clear")
+                .breakpoints
+                .is_empty()
+        );
     }
 
     #[gpui::test]
@@ -4023,6 +4457,278 @@ mod tests {
             PathStyle::Unix => PathStyle::Windows,
             PathStyle::Windows => PathStyle::Unix,
         }
+    }
+
+    fn split_dock_fixture() -> DockData {
+        DockData {
+            visible: true,
+            active_panel: Some("Git".into()),
+            zoom: true,
+            split: Some(model::DockSplitData {
+                secondary_panels: vec!["Git".into(), "History".into()],
+                primary: Some("Project".into()),
+                secondary: Some("Git".into()),
+                primary_open: true,
+                secondary_open: true,
+                active_secondary: true,
+                proportion: 0.37,
+            }),
+        }
+    }
+
+    #[test]
+    fn test_split_dock_workspace_round_trip() -> Result<()> {
+        futures::executor::block_on(async {
+            let db = WorkspaceDb::open_test_db("split_dock_workspace_round_trip").await;
+            let roots = [Path::new("/split")];
+            let mut workspace = workspace_with(27, &roots, empty_pane_group(), Some("session"));
+            workspace.docks.left = split_dock_fixture();
+            workspace.path_style = non_local_path_style();
+            db.save_workspace(workspace.clone()).await;
+            let id = workspace.id;
+            let assert_saved = |docks: &DockStructure| -> Result<()> {
+                for restored in [db.workspace_for_id(id), db.workspace_for_roots(&roots)] {
+                    let restored = restored.context("missing saved workspace")?;
+                    assert_eq!(&restored.docks, docks);
+                    assert_eq!(restored.window_id, Some(27));
+                    assert_eq!(restored.path_style, non_local_path_style());
+                }
+                Ok(())
+            };
+            assert_saved(&workspace.docks)?;
+            let mut failed_save = workspace.clone();
+            failed_save.docks = DockStructure::default();
+            failed_save.recent_navigation_history = vec![PathBuf::from("/duplicate"); 2];
+            let error = db
+                .persist_workspace(failed_save, Default::default(), false)
+                .await
+                .expect_err("duplicate navigation path must roll back the entire snapshot");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Inserting recent navigation history")
+            );
+            assert_saved(&workspace.docks)?;
+            workspace.docks.left.split = None;
+            db.save_workspace(workspace.clone()).await;
+            assert_saved(&workspace.docks)?;
+            assert_eq!(
+                db.select_row_bound::<_, (String, Option<String>)>(
+                    sql!(SELECT session_id, split_docks FROM workspaces WHERE workspace_id = ?)
+                )?(id)?,
+                Some(("session".to_owned(), None))
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_split_dock_empty_workspaces_and_suspended_writer() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        futures::executor::block_on(async {
+            let db = WorkspaceDb(
+                ThreadSafeConnection::builder::<WorkspaceDb>("split_dock_empty_workspaces", false)
+                    .build()
+                    .await?,
+            );
+            let mut first = workspace_with(11, &[], empty_pane_group(), None);
+            first.docks.bottom = split_dock_fixture();
+            let mut second = workspace_with(12, &[], empty_pane_group(), None);
+            second.docks.right = split_dock_fixture();
+            second.docks.right.visible = false;
+            second.docks.right.zoom = false;
+            db.save_workspace(first.clone()).await;
+            db.save_workspace(second.clone()).await;
+
+            let (release, hold) = std::sync::mpsc::channel::<()>();
+            let barrier = db.write(move |_| hold.recv());
+            let suspended = Arc::new(AtomicBool::new(false));
+            let stale = workspace_with(11, &[], empty_pane_group(), None);
+            let mut queued = std::pin::pin!(db.persist_workspace(stale, suspended.clone(), false));
+            assert!(futures::poll!(&mut queued).is_pending());
+            suspended.store(true, Ordering::Release);
+            release.send(())?;
+            barrier.await?;
+            queued.await?;
+
+            for workspace in [first, second] {
+                let restored = db
+                    .workspace_for_id(workspace.id)
+                    .context("empty workspace")?;
+                assert_eq!(restored.docks, workspace.docks);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_split_dock_default_json() -> Result<()> {
+        futures::executor::block_on(async {
+            let db = KeyValueStore::open_test_db("split_dock_default_json").await;
+            let legacy = json!({
+                "left": {"visible": true, "active_panel": "Git", "zoom": true},
+                "right": {"visible": false, "active_panel": null, "zoom": false},
+                "bottom": {"visible": false, "active_panel": null, "zoom": false}
+            });
+            db.write_kvp(DEFAULT_DOCK_STATE_KEY.into(), legacy.to_string())
+                .await?;
+            let previous = read_default_dock_state(&db).context("legacy default")?;
+            assert_eq!(serde_json::to_value(&previous)?, legacy);
+            let mut docks = DockStructure {
+                left: split_dock_fixture(),
+                ..Default::default()
+            };
+            write_default_dock_state(&db, docks.clone()).await?;
+            assert_eq!(read_default_dock_state(&db), Some(docks.clone()));
+            let mut value = serde_json::to_value(&docks)?;
+            docks.left.split = None;
+            assert_eq!(docks, previous);
+            value["left"]["split"]["proportion"] = json!(1.0);
+            db.write_kvp(DEFAULT_DOCK_STATE_KEY.into(), value.to_string())
+                .await?;
+            assert_eq!(read_default_dock_state(&db), Some(docks.clone()));
+            value["left"]["split"] = json!("bad extension");
+            db.write_kvp(DEFAULT_DOCK_STATE_KEY.into(), value.to_string())
+                .await?;
+            assert_eq!(read_default_dock_state(&db), Some(docks));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_split_dock_migration_and_legacy_updates() -> Result<()> {
+        const NAME: &str = "split_dock_migration_and_legacy_updates";
+        let legacy = Connection::open_memory(Some(NAME));
+        let index = WorkspaceDb::MIGRATIONS
+            .iter()
+            .position(|migration| {
+                *migration == sql!(ALTER TABLE workspaces ADD COLUMN split_docks TEXT;)
+            })
+            .context("missing split dock migration")?;
+        let previous = &WorkspaceDb::MIGRATIONS[..index];
+        legacy.migrate(WorkspaceDb::NAME, previous, &mut |_, _, _| false)?;
+        let roots = [Path::new("/legacy")];
+        let paths = PathList::new(&roots).serialize();
+        legacy.exec_bound(sql!(
+            INSERT INTO workspaces(workspace_id, paths, paths_order, left_dock_visible, left_dock_active_panel, left_dock_zoom)
+            VALUES (8, ?, ?, 1, ?, 1)
+        ))?((paths.paths, paths.order, "Git"))?;
+        let db = futures::executor::block_on(WorkspaceDb::open_test_db(NAME));
+        let mut workspace = db
+            .workspace_for_roots(&roots)
+            .context("migrated workspace")?;
+        let mut expected = split_dock_fixture();
+        expected.split = None;
+        assert_eq!(workspace.docks.left, expected);
+        workspace.docks.left = split_dock_fixture();
+        workspace.docks.bottom = DockData {
+            visible: true,
+            active_panel: Some("Terminal".into()),
+            zoom: false,
+            split: Some(model::DockSplitData {
+                secondary_panels: vec!["Output".into()],
+                primary: Some("Terminal".into()),
+                secondary: None,
+                primary_open: true,
+                secondary_open: false,
+                active_secondary: false,
+                proportion: 0.65,
+            }),
+        };
+        futures::executor::block_on(db.save_workspace(workspace.clone()));
+        legacy.migrate(WorkspaceDb::NAME, previous, &mut |_, _, _| false)?;
+        assert_eq!(
+            db.workspace_for_id(workspace.id)
+                .context("split row")?
+                .docks,
+            workspace.docks
+        );
+        for (visible, panel, zoom) in [
+            (false, "Git", true),
+            (true, "Project", true),
+            (true, "Git", false),
+        ] {
+            legacy.exec_bound(sql!(
+                UPDATE workspaces SET left_dock_visible = ?, left_dock_active_panel = ?, left_dock_zoom = ?
+                WHERE workspace_id = 8
+            ))?((visible, panel, zoom))?;
+            expected.visible = visible;
+            expected.active_panel = Some(panel.into());
+            expected.zoom = zoom;
+            for restored in [
+                db.workspace_for_id(workspace.id),
+                db.workspace_for_roots(&roots),
+            ] {
+                let restored = restored.context("legacy update")?;
+                assert_eq!(restored.docks.left, expected);
+                assert_eq!(restored.docks.bottom, workspace.docks.bottom);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_split_dock_malformed_and_future_extensions() -> Result<()> {
+        let db = futures::executor::block_on(WorkspaceDb::open_test_db("split_dock_malformed"));
+        let roots = [Path::new("/damaged")];
+        let mut workspace = workspace_with(8, &roots, empty_pane_group(), None);
+        workspace.docks.right = split_dock_fixture();
+        futures::executor::block_on(db.save_workspace(workspace.clone()));
+        workspace.docks.right.split = None;
+        let mut future = json!({"right": split_dock_fixture()});
+        future["right"]["split"]["future"] = json!(true);
+        for bytes in [
+            vec![0xff],
+            b"invalid".to_vec(),
+            serde_json::to_vec(&json!({"right": split_dock_fixture(), "version": 2}))?,
+            serde_json::to_vec(&future)?,
+        ] {
+            futures::executor::block_on(db.write(move |connection| {
+                connection.exec_bound(sql!(
+                    UPDATE workspaces SET split_docks = CAST(? AS TEXT) WHERE workspace_id = 8
+                ))?(bytes)
+            }))?;
+            for restored in [
+                db.workspace_for_id(workspace.id),
+                db.workspace_for_roots(&roots),
+            ] {
+                assert_eq!(restored.context("legacy layout")?.docks, workspace.docks);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_split_dock_rejects_inconsistent_groups() -> Result<()> {
+        let mut expected = split_dock_fixture();
+        let original = serde_json::to_value(&expected)?;
+        expected.split = None;
+        for (field, value) in [
+            ("secondary_panels", json!([])),
+            ("secondary_panels", json!(["Git", "Git"])),
+            ("secondary_panels", json!(["Git", " "])),
+            ("secondary_panels", json!(["History"])),
+            ("primary", json!("History")),
+            ("primary", json!("")),
+            ("primary", json!(null)),
+            ("secondary", json!(null)),
+            ("active_secondary", json!(false)),
+            ("secondary_open", json!(false)),
+            ("proportion", json!(0)),
+            ("proportion", json!(-0.1)),
+            ("proportion", json!(1.1)),
+            ("proportion", json!(null)),
+            ("future_field", json!(3)),
+        ] {
+            let mut data = original.clone();
+            data["split"][field] = value;
+            assert_eq!(
+                serde_json::from_value::<DockData>(data)?,
+                expected,
+                "{field}"
+            );
+        }
+        Ok(())
     }
 
     #[gpui::test]
@@ -5754,6 +6460,7 @@ mod tests {
                 visible: true,
                 active_panel: Some("SavedPanel".to_owned()),
                 zoom: false,
+                split: None,
             },
             ..Default::default()
         };
@@ -7035,6 +7742,339 @@ mod tests {
         );
         assert_eq!(result[0].workspace_id, WorkspaceId(2));
         assert_eq!(result[0].timestamp, t1);
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_distinguish_read_failure_from_empty_history(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        const NAME: &str = "test_welcome_projects_distinguish_read_failure_from_empty_history";
+        let fs = fs::FakeFs::new(cx.executor());
+        let reader = WorkspaceDb(db::open_test_db::<()>(NAME).await);
+        assert!(reader.welcome_projects(fs.as_ref()).await.is_err());
+
+        let _initialized = WorkspaceDb::open_test_db(NAME).await;
+        assert!(
+            reader
+                .welcome_projects(fs.as_ref())
+                .await
+                .expect("retry the same reader after schema initialization")
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_keep_incomplete_roots(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db = WorkspaceDb::open_test_db("test_welcome_projects_keep_incomplete_roots").await;
+        fs.insert_tree("/projects", json!({"app": {}, "notes.txt": "notes"}))
+            .await;
+        let roots = [Path::new("/projects/lib"), Path::new("/projects/app")];
+        db.save_workspace(workspace_with(1, &roots, empty_pane_group(), None))
+            .await;
+        db.save_workspace(workspace_with(
+            2,
+            &[Path::new("/projects/notes.txt")],
+            empty_pane_group(),
+            None,
+        ))
+        .await;
+        db.save_workspace(workspace_with(3, &[], pane_with_items(&[1]), None))
+            .await;
+
+        let saved_rows = db.recent_workspaces().expect("read original history");
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read welcome history");
+        let [project] = projects.as_slice() else {
+            panic!("only the multi-root workspace should be listed");
+        };
+        assert_eq!(project.workspace.workspace_id, WorkspaceId(1));
+        assert_eq!(
+            project
+                .workspace
+                .paths
+                .ordered_paths()
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>(),
+            roots
+        );
+        assert_eq!(project.availability, ProjectAvailability::Missing);
+        assert!(
+            db.recent_project_workspaces(fs.as_ref())
+                .await
+                .expect("read available projects")
+                .is_empty()
+        );
+
+        fs.insert_tree("/projects/lib", json!({})).await;
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Available
+        );
+        fs.remove_dir(Path::new("/projects/app"), Default::default())
+            .await
+            .expect("move second root");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Missing
+        );
+        assert_eq!(db.recent_workspaces().expect("reread history"), saved_rows);
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_break_timestamp_ties_by_newest_id(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db = WorkspaceDb::open_test_db("welcome_timestamp_ties").await;
+        for (id, directory, timestamp) in [
+            (1, "/commerce/orders", "2024-01-01 12:30:00"),
+            (2, "/sandbox/orders", "2024-01-01 12:30:00"),
+            (3, "/archive/orders", "2023-12-31 23:59:59"),
+        ] {
+            fs.insert_tree(directory, json!({})).await;
+            let workspace = workspace_with(id, &[Path::new(directory)], empty_pane_group(), None);
+            let workspace_id = workspace.id;
+            db.save_workspace(workspace).await;
+            db.set_timestamp_for_tests(workspace_id, timestamp.to_owned())
+                .await
+                .expect("set last opened");
+        }
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("load projects");
+        let expected = [WorkspaceId(2), WorkspaceId(1), WorkspaceId(3)];
+        assert_eq!(
+            projects
+                .iter()
+                .map(|row| row.workspace.workspace_id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let recent = db
+            .recent_project_workspaces(fs.as_ref())
+            .await
+            .expect("open recent");
+        assert_eq!(
+            recent
+                .iter()
+                .map(|row| row.workspace_id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_prefer_latest_usable_worktree(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db =
+            WorkspaceDb::open_test_db("test_welcome_projects_prefer_latest_usable_worktree").await;
+        fs.insert_tree(
+            "/repo",
+            json!({".git": {"worktrees": {"topic": {
+                "commondir": "../../", "HEAD": "ref: refs/heads/topic"
+            }}}}),
+        )
+        .await;
+        fs.insert_tree(
+            "/checkout",
+            json!({".git": "gitdir: /repo/.git/worktrees/topic"}),
+        )
+        .await;
+        fs.insert_tree("/other", json!({})).await;
+        for (id, path) in [
+            (1, "/repo"),
+            (2, "/checkout"),
+            (3, "/other"),
+            (4, "/gone"),
+            (5, r"\\files\share\checkout"),
+        ] {
+            let mut workspace = workspace_with(id, &[Path::new(path)], empty_pane_group(), None);
+            if matches!(path, "/gone" | r"\\files\share\checkout") {
+                workspace.identity_paths = Some(PathList::new(&["/repo"]));
+            }
+            let workspace_id = workspace.id;
+            db.save_workspace(workspace).await;
+            db.set_timestamp_for_tests(workspace_id, format!("2024-01-01 00:00:0{id}"))
+                .await
+                .expect("set order");
+        }
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read welcome history");
+        let [checkout, other] = projects.as_slice() else {
+            panic!("the worktrees should occupy a single row");
+        };
+        assert_eq!(checkout.availability, ProjectAvailability::Available);
+        assert_eq!(checkout.workspace.workspace_id, WorkspaceId(2));
+        assert_eq!(checkout.workspace.paths, PathList::new(&["/checkout"]));
+        assert_eq!(checkout.workspace.identity_paths, PathList::new(&["/repo"]));
+        assert_eq!(other.workspace.workspace_id, WorkspaceId(3));
+
+        fs.insert_tree("/gone", json!({})).await;
+        let refreshed = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("refresh welcome history");
+        let restored = refreshed.first().expect("restored checkout");
+        assert_eq!(restored.workspace.workspace_id, WorkspaceId(4));
+        assert_eq!(restored.workspace.paths, PathList::new(&["/gone"]));
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_do_not_probe_remote_hosts(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db = WorkspaceDb::open_test_db("test_welcome_projects_do_not_probe_remote_hosts").await;
+        for (id, host) in [(1, "host-a"), (2, "host-b")] {
+            db.save_workspace(SerializedWorkspace {
+                identity_paths: Some(PathList::new(&["/repo"])),
+                path_style: PathStyle::Unix,
+                ..remote_workspace_with(id, host, &[Path::new("/checkout")])
+            })
+            .await;
+        }
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read remote history");
+        assert_eq!(projects.len(), 2);
+        for project in projects {
+            assert_eq!(project.availability, ProjectAvailability::Available);
+            assert_eq!(
+                project.check(fs.as_ref()).await,
+                ProjectAvailability::Available
+            );
+            assert_eq!(project.workspace.paths, PathList::new(&["/checkout"]));
+            assert_eq!(project.workspace.identity_paths, PathList::new(&["/repo"]));
+            assert_eq!(project.workspace.effective_path_style(), PathStyle::Unix);
+        }
+        assert_eq!(fs.metadata_call_count(), 0);
+    }
+
+    #[gpui::test]
+    async fn test_welcome_projects_never_probe_mixed_unc_roots(cx: &mut gpui::TestAppContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let db =
+            WorkspaceDb::open_test_db("test_welcome_projects_never_probe_mixed_unc_roots").await;
+        let local = if cfg!(windows) { r"C:\app" } else { "/app" };
+        let shares = [
+            r"\\files\share\lib",
+            r"\\?\UNC\files\archive\lib",
+            r"\\wsl.localhost\Distro\lib",
+            #[cfg(windows)]
+            "//files/other/lib",
+        ];
+        for (index, share) in shares.iter().enumerate() {
+            // Deserialization preserves the extended UNC spelling that PathList::new
+            // can simplify on Windows. The local root sorts first.
+            let paths = PathList::deserialize(&SerializedPathList {
+                paths: format!("{local}\n{share}"),
+                order: "0,1".to_owned(),
+            });
+            db.save_workspace(SerializedWorkspace {
+                paths,
+                ..workspace_with(index as u64 + 1, &[], empty_pane_group(), None)
+            })
+            .await;
+        }
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read shared history");
+        assert_eq!(projects.len(), shares.len());
+        for project in projects {
+            assert_eq!(project.workspace.paths.paths().len(), 2);
+            assert_eq!(project.availability, ProjectAvailability::Inaccessible);
+            assert_eq!(
+                project.check(fs.as_ref()).await,
+                ProjectAvailability::Inaccessible
+            );
+        }
+        assert_eq!(fs.metadata_call_count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_welcome_projects_keep_dangling_symlink_roots(cx: &mut gpui::TestAppContext) {
+        let fs = fs::RealFs::new(None, cx.executor());
+        let db =
+            WorkspaceDb::open_test_db("test_welcome_projects_keep_dangling_symlink_roots").await;
+        let temp = tempfile::tempdir().expect("create fixture");
+        let root = temp.path().join("app");
+        let link = temp.path().join("lib");
+        let target = temp.path().join("target");
+        std::fs::create_dir(&root).expect("create first root");
+        std::os::unix::fs::symlink(&target, &link).expect("link missing root");
+        db.save_workspace(workspace_with(1, &[&link, &root], empty_pane_group(), None))
+            .await;
+
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read welcome history");
+        let project = projects.first().expect("keep the incomplete workspace");
+        assert_eq!(project.availability, ProjectAvailability::Missing);
+        std::fs::create_dir(&target).expect("restore symlink target");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Available
+        );
+        std::fs::remove_dir(&target).expect("move symlink target");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Missing
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_welcome_projects_recheck_after_io_failure(cx: &mut gpui::TestAppContext) {
+        let fs = fs::RealFs::new(None, cx.executor());
+        let db = WorkspaceDb::open_test_db("test_welcome_projects_recheck_after_io_failure").await;
+        let temp = tempfile::tempdir().expect("create fixture");
+        let parent = temp.path().join("loop");
+        let root = parent.join("project");
+        // A loop in an ancestor makes stat fail even under privileged test runners.
+        std::os::unix::fs::symlink("loop", &parent).expect("create loop");
+        db.save_workspace(workspace_with(1, &[&root], empty_pane_group(), None))
+            .await;
+        let projects = db
+            .welcome_projects(fs.as_ref())
+            .await
+            .expect("read welcome history");
+        let project = projects.first().expect("inaccessible project");
+        assert_eq!(project.availability, ProjectAvailability::Inaccessible);
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Inaccessible
+        );
+
+        std::fs::remove_file(&parent).expect("remove fixture symlink");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Missing
+        );
+        std::fs::create_dir_all(&root).expect("restore directory");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Available
+        );
+        std::fs::remove_dir(&root).expect("move directory");
+        std::fs::write(&root, "not a directory").expect("replace with file");
+        assert_eq!(
+            project.check(fs.as_ref()).await,
+            ProjectAvailability::Missing
+        );
+        assert!(
+            db.welcome_projects(fs.as_ref())
+                .await
+                .expect("refresh file-only history")
+                .is_empty()
+        );
     }
 
     #[gpui::test]

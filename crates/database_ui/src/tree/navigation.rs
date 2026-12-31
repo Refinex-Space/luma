@@ -122,6 +122,78 @@ impl Navigation {
 }
 
 impl DatabasePanel {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn selected_mapping(&self) -> Option<(&str, Option<&str>)> {
+        let node = self.navigation.cursor.as_ref()?;
+        matches!(node.kind.as_str(), "TABLE" | "BASE TABLE" | "COLUMN")
+            .then_some((node.object.as_str(), node.column.as_deref()))
+    }
+
+    pub(crate) fn mapping_visible(&self, source: &Source, table: &str, cx: &App) -> bool {
+        if self.form.is_some()
+            || self.navigation.quick.is_some()
+            || self.navigation.reveal.is_some()
+            || self
+                .search
+                .as_ref()
+                .is_some_and(|search| search.read(cx).filtering())
+            || self
+                .source_filter
+                .as_ref()
+                .is_some_and(|filter| !filter.read(cx).is_empty(cx))
+        {
+            return false;
+        }
+        self.loaded_nodes().iter().any(|(_, node)| {
+            node.source == *source
+                && node.object == table
+                && matches!(node.kind.as_str(), "TABLE" | "BASE TABLE")
+        })
+    }
+
+    pub(crate) fn select_mapping(
+        &mut self,
+        table: &str,
+        column: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(connection) = self.selected.and_then(|id| self.active_connection(id)) else {
+            return false;
+        };
+        let source = connection.session.source().clone();
+        if !connection.session.target_is_current() || !self.mapping_visible(&source, table, cx) {
+            return false;
+        }
+        // The ordinary reveal path can reconnect or describe a table. A
+        // mapping may unfold only the exact columns already in memory.
+        let key = (source.id, source.database.clone(), table.to_owned());
+        if let Some(column) = column
+            && !self.expanded.contains_key(&key)
+        {
+            let Some(Ok(fields)) = connection.columns.get(table).and_then(|task| task.peek())
+            else {
+                return false;
+            };
+            if !fields.iter().any(|(name, _)| name == column) {
+                return false;
+            }
+            self.expanded.insert(key, Columns::Ready(fields.clone()));
+        }
+        let Some((index, node)) = self.loaded_nodes().into_iter().find(|(_, node)| {
+            node.source == source
+                && node.object == table
+                && node.column.as_deref() == column
+                && matches!(node.kind.as_str(), "TABLE" | "BASE TABLE" | "COLUMN")
+        }) else {
+            return false;
+        };
+        self.choose_node(node, window, cx);
+        self.tree_scroll()
+            .scroll_to_item(index, ScrollStrategy::Center);
+        true
+    }
+
     pub(super) fn row_node(&self, connection: &Connection, row: TreeRow) -> Option<Node> {
         let source = connection.session.source();
         let index = match row {

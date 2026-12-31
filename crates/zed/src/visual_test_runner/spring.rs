@@ -147,7 +147,19 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
         super::annotation_processing::fixtures(&root, &selected_path("LUMA_APT_PROBE")?)?;
     }
     if persistence {
-        super::java_orm::fixtures(&root, &selected_path("LUMA_ORM_PROBE")?)?;
+        let prepared = selected_path("LUMA_ORM_PROBE")?;
+        super::java_orm::fixtures(&root, &prepared)?;
+        if std::env::var_os("LUMA_RELATED_PROBE").is_some() {
+            let catalog = prepared.join("customers.sqlite");
+            ensure!(
+                catalog.canonicalize()? == catalog
+                    && catalog.is_file()
+                    && catalog.metadata()?.len() < 256 * 1024
+                    && catalog.metadata()?.permissions().readonly(),
+                "Expected a read-only catalog fixture"
+            );
+            fs::copy(catalog, home.join("customers.sqlite"))?;
+        }
     }
     if microservices {
         super::microservices::fixtures(&root)?;
@@ -173,6 +185,7 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
                         | "LUMA_JVM_PROBE"
                         | "LUMA_APT_PROBE"
                         | "LUMA_ORM_PROBE"
+                        | "LUMA_RELATED_PROBE"
                         | "LUMA_MICROSERVICES_PROBE"
                         | "JAVA_25_HOME"
                         | "LUMA_BEAN_COMPACT"
@@ -199,6 +212,11 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
             && paths::data_dir().starts_with(&home),
         "Expected isolated Spring settings and data directories"
     );
+    if persistence && std::env::var_os("LUMA_RELATED_PROBE").is_some() {
+        // The visual harness uses an in-memory application database. Mirror
+        // init_paths for the real SQLite metadata requests and their audit.
+        fs::create_dir_all(paths::database_dir())?;
+    }
     fs::create_dir_all(output)?;
     ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
     run_visual_tests(root, false)
@@ -223,7 +241,33 @@ pub(super) fn wait_for<T>(
     }
 }
 
-fn server(project: &Project, tree: WorktreeId, cx: &App) -> Option<Arc<lsp::LanguageServer>> {
+pub(super) fn local_java_project(
+    app_state: &AppState,
+    cx: &mut VisualTestAppContext,
+) -> Entity<Project> {
+    cx.update(|cx| {
+        trusted_worktrees::init(Default::default(), cx);
+        Project::local(
+            app_state.client.clone(),
+            app_state.managed_resources.clone(),
+            app_state.user_store.clone(),
+            app_state.languages.clone(),
+            app_state.fs.clone(),
+            Some(Default::default()),
+            LocalProjectFlags {
+                init_worktree_trust: true,
+                watch_global_configs: false,
+            },
+            cx,
+        )
+    })
+}
+
+pub(super) fn server(
+    project: &Project,
+    tree: WorktreeId,
+    cx: &App,
+) -> Option<Arc<lsp::LanguageServer>> {
     let id = project.spring_project(tree)?.server_id()?;
     project.lsp_store().read(cx).language_server_for_id(id)
 }
@@ -372,9 +416,45 @@ pub(super) fn preview(
         settings["maven"]["local_repository"] =
             serde_json::json!(selected_path("MAVEN_REPO_LOCAL")?);
     }
+    let related_theme =
+        std::env::var_os("LUMA_RELATED_PROBE").map(|_| super::related::theme_name(output));
+    if let Some(name) = related_theme {
+        // Project and worktree initialization can reapply the settings theme
+        // after an explicit change to GlobalTheme, before the first screenshot.
+        settings["theme"] = serde_json::json!(name);
+    }
     cx.update_global::<settings::SettingsStore, _>(|store, cx| {
         store.set_user_settings(&settings.to_string(), cx).result()
     })?;
+    if let Some(name) = related_theme {
+        use theme::ActiveTheme as _;
+        cx.update(|cx| -> Result<()> {
+            let themes = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &themes,
+                include_bytes!("../../../../assets/themes/luma/luma.json"),
+            )?;
+            theme::GlobalTheme::update_theme(cx, themes.get(name)?);
+            app_state.languages.set_theme(cx.theme().clone());
+            cx.clear_key_bindings();
+            for asset in [
+                settings::DEFAULT_KEYMAP_PATH,
+                settings::SPECIFIC_OVERRIDES_KEYMAP_PATH,
+            ] {
+                let mut bindings =
+                    settings::KeymapFile::load_asset_allow_partial_failure(asset, cx)?;
+                for binding in &mut bindings {
+                    binding.set_meta(settings::KeybindSource::Default.meta());
+                }
+                cx.bind_keys(bindings);
+            }
+            Ok(())
+        })?;
+        ensure!(
+            cx.read(|cx| cx.theme().name.as_ref() == name),
+            "Unexpected theme"
+        );
+    }
     app_state.languages.add(Arc::new(Language::new(
         LanguageConfig {
             name: "Java".into(),
@@ -386,22 +466,7 @@ pub(super) fn preview(
         },
         None,
     )));
-    let project = cx.update(|cx| {
-        trusted_worktrees::init(Default::default(), cx);
-        Project::local(
-            app_state.client.clone(),
-            app_state.managed_resources.clone(),
-            app_state.user_store.clone(),
-            app_state.languages.clone(),
-            app_state.fs.clone(),
-            Some(Default::default()),
-            LocalProjectFlags {
-                init_worktree_trust: true,
-                watch_global_configs: false,
-            },
-            cx,
-        )
-    });
+    let project = local_java_project(&app_state, cx);
     let dashboard = std::env::var_os("LUMA_BOOT_DASHBOARD").is_some();
     if dashboard || jvm || processing || microservices {
         cx.update(debugger_ui::init);
@@ -510,7 +575,9 @@ pub(super) fn preview(
         Ok(Some(()))
     })
     .and_then(|()| {
-        if persistence {
+        if std::env::var("LUMA_RELATED_PROBE").as_deref() == Ok("links") {
+            super::related::preview(handle, root, output, cx)
+        } else if persistence {
             super::java_orm::preview(handle, root, output, cx)
         } else if microservices {
             super::microservices::preview(handle, output, cx)
@@ -892,6 +959,26 @@ fn bean_explorer(
         "Expected dev and property candidates"
     );
     capture("09-enabled", cx)?;
+    drive(Drive::Apply("dev".into(), "!probe.enabled".into()), cx)?;
+    ensure!(
+        ready(cx)?
+            .graph
+            .nodes
+            .get(enabled)
+            .is_some_and(|node| node.availability == Availability::Excluded),
+        "Explicit absence must honor matchIfMissing"
+    );
+    capture("09-absent", cx)?;
+    drive(Drive::Apply("dev".into(), String::new()), cx)?;
+    ensure!(
+        ready(cx)?
+            .graph
+            .nodes
+            .get(enabled)
+            .is_some_and(|node| node.availability == Availability::Unknown),
+        "An unprovided property remains unknown"
+    );
+    capture("09-unknown", cx)?;
     drive(
         Drive::Apply("prod".into(), "probe.enabled=false".into()),
         cx,

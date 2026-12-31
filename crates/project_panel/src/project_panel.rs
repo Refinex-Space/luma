@@ -1,4 +1,5 @@
 pub mod project_panel_settings;
+mod structure;
 mod undo;
 mod utils;
 
@@ -60,13 +61,13 @@ use std::{
 use svg_preview::svg_preview_view::SvgPreviewView;
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, ContextMenuEntry, DecoratedIcon, IconButtonShape, IconDecoration,
-    IconDecorationKind, IndentGuideColors, IndentGuideLayout, Indicator, KeyBinding, ListItem,
-    ListItemSpacing, PopoverMenu, ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars,
-    StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    ContextMenu, ContextMenuEntry, DecoratedIcon, IconDecoration, IconDecorationKind,
+    IndentGuideColors, IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing,
+    PopoverMenu, ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate,
+    Tooltip, WithScrollbar, prelude::*,
 };
 use util::{
-    ResultExt, TryFutureExt,
+    ResultExt,
     markdown::MarkdownInlineCode,
     maybe,
     paths::{PathExt, PathStyle, compare_paths},
@@ -166,6 +167,7 @@ impl State {
 }
 
 pub struct ProjectPanel {
+    views: structure::Views,
     project: Entity<Project>,
     fs: Arc<dyn Fs>,
     focus_handle: FocusHandle,
@@ -405,6 +407,10 @@ struct SelectPrevDiagnostic {
 actions!(
     project_panel,
     [
+        /// Selects the next project tree view.
+        NextView,
+        /// Selects the previous project tree view.
+        PreviousView,
         /// Expands the selected entry in the project tree.
         ExpandSelectedEntry,
         /// Collapses the selected entry in the project tree.
@@ -417,6 +423,8 @@ actions!(
         CollapseAllEntries,
         /// Expands all entries in the project tree.
         ExpandAllEntries,
+        /// Chooses a file or directory to create next to the selected entry.
+        NewElement,
         /// Creates a new directory.
         NewDirectory,
         /// Creates a new file.
@@ -597,6 +605,9 @@ pub fn init(cx: &mut App) {
             workspace.open_panel::<ProjectPanel>(window, cx);
             if let Some(panel) = workspace.panel::<ProjectPanel>(cx) {
                 panel.update(cx, |panel, cx| {
+                    if panel.views.active.is_some() {
+                        return;
+                    }
                     if let Some(first_marked) = panel.marked_entries.first() {
                         let first_marked = *first_marked;
                         panel.marked_entries.clear();
@@ -633,7 +644,9 @@ pub fn init(cx: &mut App) {
             if !panel.read(cx).focus_handle(cx).contains_focused(window, cx) {
                 return div;
             }
-            if panel.read(cx).selected_entry_project_path(cx).is_none() {
+            if panel.read(cx).selected_entry_project_path(cx).is_none()
+                && panel.read(cx).views.active.is_none()
+            {
                 return div;
             }
             let workspace = workspace.weak_handle();
@@ -895,6 +908,7 @@ impl ProjectPanel {
 
             let mut project_panel_settings = *ProjectPanelSettings::get_global(cx);
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
+                this.refresh_views(window, cx);
                 let new_settings = *ProjectPanelSettings::get_global(cx);
                 if project_panel_settings != new_settings {
                     let folding_changed =
@@ -921,6 +935,7 @@ impl ProjectPanel {
             let scroll_handle = UniformListScrollHandle::new();
             let weak_project_panel = cx.weak_entity();
             let mut this = Self {
+                views: structure::Views::default(),
                 project: project.clone(),
                 hover_scroll_task: None,
                 fs: workspace.app_state().fs.clone(),
@@ -964,6 +979,7 @@ impl ProjectPanel {
                     &cx,
                 ),
             };
+            this.subscribe_views(window, cx);
             this.update_visible_entries(None, false, false, window, cx);
 
             this
@@ -1176,6 +1192,9 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.views.active.is_some() {
+            return;
+        }
         let project = self.project.read(cx);
 
         let worktree_id = if let Some(id) = project.worktree_id_for_entry(entry_id, cx) {
@@ -1196,7 +1215,13 @@ impl ProjectPanel {
             let is_dir = entry.is_dir();
             let is_foldable = auto_fold_dirs && self.is_foldable(entry, worktree);
             let is_unfoldable = auto_fold_dirs && self.is_unfoldable(entry, worktree);
-            let is_read_only = project.is_read_only(cx);
+            let is_read_only = !project.can_modify_entry(
+                &ProjectPath {
+                    worktree_id,
+                    path: entry.path.clone(),
+                },
+                cx,
+            );
             let is_remote = project.is_remote();
             let is_collab = project.is_via_collab();
             let is_local = project.is_local() || project.is_via_wsl_with_host_interop(cx);
@@ -1280,6 +1305,7 @@ impl ProjectPanel {
             };
 
             let has_pasteable_content = self.has_pasteable_content(cx);
+            let show_local_history = self.can_show_local_history(entry, cx);
             let context_menu = ContextMenu::build(window, cx, |menu, window, cx| {
                 let menu = menu.context(self.focus_handle.clone());
                 let previews = |menu: ContextMenu| {
@@ -1483,6 +1509,13 @@ impl ProjectPanel {
                         IconName::Folder,
                         Box::new(zed_actions::workspace::CopyRelativePath),
                     )
+                    .when(show_local_history, |menu| {
+                        menu.action_with_icon(
+                            ui::t("Local History"),
+                            IconName::HistoryRerun,
+                            Box::new(editor::actions::ShowLocalHistory),
+                        )
+                    })
                     .when(has_git_repo, |menu| {
                         menu.separator()
                             .when(!is_dir && self.has_git_changes(entry_id), |menu| {
@@ -1572,50 +1605,86 @@ impl ProjectPanel {
                     })
             });
 
-            let (position, anchor) = match placement {
-                ContextMenuPlacement::AtMouse(mouse_position) => (mouse_position, None),
-                ContextMenuPlacement::AtEntry => match self.scroll_selection_into_view() {
-                    Some(entry_bounds) => {
-                        let (position, anchor) =
-                            Self::context_menu_placement_for_entry(entry_bounds, window, cx);
-
-                        let shifted_position = position
-                            + if anchor.is_bottom() {
-                                -CONTEXT_MENU_KEYBOARD_OFFSET
-                            } else {
-                                CONTEXT_MENU_KEYBOARD_OFFSET
-                            };
-
-                        (shifted_position, Some(anchor))
-                    }
-                    None => (window.mouse_position(), None),
-                },
-            };
-
-            if placement == ContextMenuPlacement::AtEntry {
-                context_menu.update(cx, |menu, cx| menu.select_first(&SelectFirst, window, cx));
-            }
-            window.focus(&context_menu.focus_handle(cx), cx);
-            let subscription = cx.subscribe_in(
-                &context_menu,
-                window,
-                |this, menu, _: &DismissEvent, window, cx| {
-                    if menu.focus_handle(cx).contains_focused(window, cx) {
-                        window.focus(&this.focus_handle, cx);
-                    }
-                    this.context_menu.take();
-                    cx.notify();
-                },
-            );
-            self.context_menu = Some(DeployedContextMenu {
-                menu: context_menu,
-                position,
-                anchor,
-                _subscription: subscription,
-            });
+            self.show_entry_menu(context_menu, placement, window, cx);
         }
+    }
 
+    fn show_entry_menu(
+        &mut self,
+        context_menu: Entity<ContextMenu>,
+        placement: ContextMenuPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (position, anchor) = match placement {
+            ContextMenuPlacement::AtMouse(mouse_position) => (mouse_position, None),
+            ContextMenuPlacement::AtEntry => match self.scroll_selection_into_view() {
+                Some(entry_bounds) => {
+                    let (position, anchor) =
+                        Self::context_menu_placement_for_entry(entry_bounds, window, cx);
+
+                    let shifted_position = position
+                        + if anchor.is_bottom() {
+                            -CONTEXT_MENU_KEYBOARD_OFFSET
+                        } else {
+                            CONTEXT_MENU_KEYBOARD_OFFSET
+                        };
+
+                    (shifted_position, Some(anchor))
+                }
+                None => (window.mouse_position(), None),
+            },
+        };
+
+        if placement == ContextMenuPlacement::AtEntry {
+            context_menu.update(cx, |menu, cx| menu.select_first(&SelectFirst, window, cx));
+        }
+        window.focus(&context_menu.focus_handle(cx), cx);
+        let subscription = cx.subscribe_in(
+            &context_menu,
+            window,
+            |this, menu, _: &DismissEvent, window, cx| {
+                if menu.focus_handle(cx).contains_focused(window, cx) {
+                    window.focus(&this.focus_handle, cx);
+                }
+                this.context_menu.take();
+                cx.notify();
+            },
+        );
+        self.context_menu = Some(DeployedContextMenu {
+            menu: context_menu,
+            position,
+            anchor,
+            _subscription: subscription,
+        });
         cx.notify();
+    }
+
+    fn new_element(&mut self, _: &NewElement, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.active.is_some()
+            || self.state.edit_state.is_some()
+            || self.context_menu.is_some()
+        {
+            return;
+        }
+        let Some(selection) = self.creation_target(cx) else {
+            return;
+        };
+        self.selection = Some(selection);
+        let Some((_, entry)) = self.selected_sub_entry(cx) else {
+            return;
+        };
+        let target = ProjectPath {
+            worktree_id: selection.worktree_id,
+            path: entry.path.clone(),
+        };
+        if !self.project.read(cx).can_modify_entry(&target, cx) {
+            return;
+        }
+        let menu = ContextMenu::build(window, cx, |menu, _, _| {
+            Self::new_entry_menu(menu.context(self.focus_handle.clone()))
+        });
+        self.show_entry_menu(menu, ContextMenuPlacement::AtEntry, window, cx);
     }
 
     fn open_context_menu(
@@ -1829,10 +1898,6 @@ impl ProjectPanel {
             match expanded_dir_ids.binary_search(&entry_id) {
                 Ok(ix) if entry.is_dir() => {
                     expanded_dir_ids.remove(ix);
-                    self.selection = Some(SelectedEntry {
-                        worktree_id,
-                        entry_id,
-                    });
                     self.update_visible_entries(
                         Some((worktree_id, entry_id)),
                         false,
@@ -1935,6 +2000,10 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.views.active.is_some() {
+            self.structure_expand_all(false, cx);
+            return;
+        }
         let roots = self.all_worktree_roots(cx);
         self.collapse_worktree_roots(roots, window, cx);
     }
@@ -1945,6 +2014,10 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.views.active.is_some() {
+            self.structure_expand_all(true, cx);
+            return;
+        }
         let roots = self.all_worktree_roots(cx);
         self.expand_worktree_roots(roots, window, cx);
     }
@@ -2457,6 +2530,7 @@ impl ProjectPanel {
         let worktree = self.project.read(cx).worktree_for_id(worktree_id, cx)?;
         let entry = worktree.read(cx).entry_for_id(edit_state.entry_id)?.clone();
 
+        let pending = self.undo_manager.pending_change();
         let edit_task;
         let edited_entry_id;
         let new_project_path: ProjectPath;
@@ -2532,6 +2606,7 @@ impl ProjectPanel {
         cx.notify();
 
         Some(cx.spawn_in(window, async move |project_panel, cx| {
+            let _pending = pending;
             let new_entry = edit_task.await;
             project_panel.update(cx, |project_panel, cx| {
                 project_panel.state.edit_state = None;
@@ -2745,30 +2820,30 @@ impl ProjectPanel {
         self.add_entry(true, window, cx)
     }
 
-    fn add_entry(&mut self, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((worktree_id, entry_id)) = self
-            .selection
-            .map(|entry| (entry.worktree_id, entry.entry_id))
-            .or_else(|| {
-                let entry_id = self.state.last_worktree_root_id?;
-                let worktree_id = self
-                    .project
-                    .read(cx)
-                    .worktree_for_entry(entry_id, cx)?
-                    .read(cx)
-                    .id();
-
-                self.selection = Some(SelectedEntry {
-                    worktree_id,
-                    entry_id,
-                });
-
-                Some((worktree_id, entry_id))
+    fn creation_target(&self, cx: &App) -> Option<SelectedEntry> {
+        self.selection.or_else(|| {
+            // An empty project can hide its only worktree root.
+            let entry_id = self.state.last_worktree_root_id?;
+            let worktree_id = self.project.read(cx).worktree_id_for_entry(entry_id, cx)?;
+            Some(SelectedEntry {
+                worktree_id,
+                entry_id,
             })
-        else {
+        })
+    }
+
+    fn add_entry(&mut self, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.active.is_some() {
+            return;
+        }
+        let Some(selection) = self.creation_target(cx) else {
             return;
         };
-
+        self.selection = Some(selection);
+        let SelectedEntry {
+            worktree_id,
+            entry_id,
+        } = selection;
         let directory_id;
         let new_entry_id = self.resolve_entry(entry_id);
         if let Some(worktree) = self.project.read(cx).worktree_for_id(worktree_id, cx) {
@@ -2840,10 +2915,16 @@ impl ProjectPanel {
     }
 
     pub fn undo(&mut self, _: &Undo, _window: &mut Window, _cx: &mut Context<Self>) {
+        if self.views.active.is_some() {
+            return;
+        }
         self.undo_manager.undo().log_err();
     }
 
     pub fn redo(&mut self, _: &Redo, _window: &mut Window, _cx: &mut Context<Self>) {
+        if self.views.active.is_some() {
+            return;
+        }
         self.undo_manager.redo().log_err();
     }
 
@@ -2853,6 +2934,9 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.views.active.is_some() {
+            return;
+        }
         if let Some(SelectedEntry {
             worktree_id,
             entry_id,
@@ -2861,6 +2945,15 @@ impl ProjectPanel {
         {
             let sub_entry_id = self.unflatten_entry_id(entry_id);
             if let Some(entry) = worktree.read(cx).entry_for_id(sub_entry_id) {
+                if !self.project.read(cx).can_modify_entry(
+                    &ProjectPath {
+                        worktree_id,
+                        path: entry.path.clone(),
+                    },
+                    cx,
+                ) {
+                    return;
+                }
                 #[cfg(target_os = "windows")]
                 if Some(entry) == worktree.read(cx).root_entry() {
                     return;
@@ -3238,6 +3331,9 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<ProjectPanel>,
     ) {
+        if self.views.active.is_some() {
+            return;
+        }
         maybe!({
             let items_to_delete = self.disjoint_effective_entries_excluding_roots(cx);
             if items_to_delete.is_empty() {
@@ -3290,8 +3386,10 @@ impl ProjectPanel {
             } else {
                 None
             };
+            let pending = self.undo_manager.pending_change();
             let next_selection = self.find_next_selection_after_deletion(items_to_delete, cx);
             cx.spawn_in(window, async move |panel, cx| {
+                let _pending = pending;
                 if let Some(answer) = answer
                     && answer.await != Ok(0)
                 {
@@ -4002,6 +4100,9 @@ impl ProjectPanel {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.active.is_some() {
+            return;
+        }
         if let Some(external_paths) = self.external_paths_from_system_clipboard(cx) {
             let target_entry_id = self
                 .selection
@@ -4046,6 +4147,9 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<()> {
+        if self.views.active.is_some() {
+            return None;
+        }
         maybe!({
             let (worktree, entry) = self.selected_entry_handle(cx)?;
             let entry = entry.clone();
@@ -4063,6 +4167,7 @@ impl ProjectPanel {
                 },
             }
 
+            let pending = self.undo_manager.pending_change();
             let mut transfer_tasks = Vec::new();
             let mut disambiguation_range = None;
             for source_entry in &entries {
@@ -4098,6 +4203,7 @@ impl ProjectPanel {
             let workspace = self.workspace.clone();
 
             cx.spawn_in(window, async move |project_panel, mut cx| {
+                let _pending = pending;
                 let mut last_succeed = None;
                 let mut changes = Vec::new();
 
@@ -4359,6 +4465,9 @@ impl ProjectPanel {
     }
 
     fn duplicate(&mut self, _: &Duplicate, window: &mut Window, cx: &mut Context<Self>) {
+        if self.views.active.is_some() {
+            return;
+        }
         let entries = self.disjoint_effective_entries_excluding_roots(cx);
         if entries.is_empty() {
             return;
@@ -4765,6 +4874,9 @@ impl ProjectPanel {
     }
 
     fn effective_entries(&self) -> BTreeSet<SelectedEntry> {
+        if self.views.active.is_some() {
+            return BTreeSet::new();
+        }
         if let Some(selection) = self.selection {
             let selection = SelectedEntry {
                 entry_id: self.resolve_entry(selection.entry_id),
@@ -4818,12 +4930,75 @@ impl ProjectPanel {
         })
     }
 
+    fn can_show_local_history(&self, entry: &Entry, cx: &App) -> bool {
+        let project = self.project.read(cx);
+        project.is_local()
+            && !project.is_shared()
+            && !project.is_read_only(cx)
+            && !entry.is_external
+            && !entry.is_private
+            && !entry.is_ignored
+            && !entry.is_hidden
+            && entry.canonical_path.is_none()
+            && !entry.is_fifo
+    }
+
+    fn show_local_history(
+        &mut self,
+        _: &editor::actions::ShowLocalHistory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((tree, entry)) = self.selected_sub_entry(cx) else {
+            return;
+        };
+        if self.can_show_local_history(entry, cx) {
+            let path = ProjectPath {
+                worktree_id: tree.read(cx).id(),
+                path: entry.path.clone(),
+            };
+            self.open_history_path(path, window, cx);
+        }
+    }
+
+    fn show_recent_changes(
+        &mut self,
+        _: &editor::local_history::RecentChanges,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut path) = self.selected_entry_project_path(cx) else {
+            cx.propagate();
+            return;
+        };
+        path.path = RelPath::empty_arc();
+        self.open_history_path(path, window, cx);
+    }
+
+    fn open_history_path(&self, path: ProjectPath, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let project = self.project.downgrade();
+        // Let the context menu restore tree focus before the modal captures it.
+        window.defer(cx, move |window, cx| {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    if workspace.project().downgrade() == project {
+                        editor::local_history::show_for_path(workspace, path, window, cx);
+                    }
+                });
+            }
+        });
+    }
+
     /// Compared to selected_entry, this function resolves to the currently
     /// selected subentry if dir auto-folding is enabled.
     fn selected_sub_entry<'a>(
         &self,
         cx: &'a App,
     ) -> Option<(Entity<Worktree>, &'a project::Entry)> {
+        if self.views.active.is_some() {
+            return self.structure_entry(cx);
+        }
         let (worktree, mut entry) = self.selected_entry_handle(cx)?;
 
         let resolved_id = self.resolve_entry(entry.id);
@@ -4896,6 +5071,9 @@ impl ProjectPanel {
         &self,
         cx: &'a App,
     ) -> Option<(Entity<Worktree>, &'a project::Entry)> {
+        if self.views.active.is_some() {
+            return self.structure_entry(cx);
+        }
         let selection = self.selection?;
         let project = self.project.read(cx);
         let worktree = project.worktree_for_id(selection.worktree_id, cx)?;
@@ -5002,6 +5180,14 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Expanding an unscanned directory can immediately queue another refresh.
+        // Selection belongs to the input event, not to whichever scan finishes last.
+        if let Some((worktree_id, entry_id)) = new_selected_entry {
+            self.selection = Some(SelectedEntry {
+                worktree_id,
+                entry_id,
+            });
+        }
         let now = Instant::now();
         let settings = ProjectPanelSettings::get_global(cx);
         // Renaming and creating entries use the current row's component offsets.
@@ -5308,12 +5494,6 @@ impl ProjectPanel {
                 })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                if let Some((worktree_id, entry_id)) = new_selected_entry {
-                    this.selection = Some(SelectedEntry {
-                        worktree_id,
-                        entry_id,
-                    });
-                }
                 if folding_changed {
                     this.remap_directory_selection(&mut new_state);
                 }
@@ -5378,16 +5558,7 @@ impl ProjectPanel {
         };
         let workspace = workspace.read(cx);
         let panel_id = cx.entity_id();
-        if workspace
-            .zoomed_item()
-            .and_then(|view| view.upgrade())
-            .is_some_and(|view| view.entity_id() != panel_id)
-            || !workspace.all_docks().into_iter().any(|dock| {
-                dock.read(cx)
-                    .visible_panel()
-                    .is_some_and(|panel| panel.panel_id() == panel_id)
-            })
-        {
+        if !workspace.is_panel_visible(panel_id, cx) {
             return;
         }
 
@@ -5433,10 +5604,10 @@ impl ProjectPanel {
         cx: &mut Context<Self>,
     ) {
         self.project.update(cx, |project, cx| {
-            if let Some((worktree, expanded_dir_ids)) = project
-                .worktree_for_id(worktree_id, cx)
-                .zip(self.state.expanded_dir_ids.get_mut(&worktree_id))
-            {
+            if let Some(worktree) = project.worktree_for_id(worktree_id, cx) {
+                // A second window can reveal an existing editor before the
+                // first background traversal has published the root row.
+                let expanded_dir_ids = self.state.expanded_dir_ids.entry(worktree_id).or_default();
                 project.expand_entry(worktree_id, entry_id, cx);
                 let worktree = worktree.read(cx);
 
@@ -5468,6 +5639,9 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.views.active.is_some() {
+            return;
+        }
         let mut paths: Vec<Arc<Path>> = paths.iter().map(|path| Arc::from(path.clone())).collect();
 
         let open_file_after_drop = paths.len() == 1 && paths[0].is_file();
@@ -5488,112 +5662,156 @@ impl ProjectPanel {
             return;
         };
 
+        let tree = worktree.read(cx);
+        let Some(parent) = tree.entry_for_path(&target_directory) else {
+            return;
+        };
+        let directory_identity = (parent.id, parent.inode, tree.abs_path());
+        let worktree_id = tree.id();
+        let mut planned = HashMap::default();
         let mut paths_to_replace = Vec::new();
         for path in &paths {
-            if let Some(name) = path.file_name()
-                && let Some(name) = name.to_str()
-            {
-                let target_path = target_directory.join(RelPath::from_unix_str(name).unwrap());
-                if worktree.read(cx).entry_for_path(&target_path).is_some() {
-                    paths_to_replace.push((name.to_string(), path.clone()));
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return;
+            };
+            let Some(relative) = RelPath::from_unix_str(name).log_err() else {
+                return;
+            };
+            let target: ProjectPath = (worktree_id, target_directory.join(relative)).into();
+            let current = tree.entry_for_path(&target.path).cloned();
+            if current.is_some() {
+                paths_to_replace.push((name.to_string(), path.clone()));
+            }
+            planned.insert(path.clone(), (target, current));
+        }
+        let pending = self.undo_manager.pending_change();
+        cx.spawn_in(window, async move |this, cx| {
+            let _pending = pending;
+            for (filename, original_path) in &paths_to_replace {
+                let prompt_message = if ui::is_chinese() {
+                    format!(
+                        "目标文件夹中已存在名为 {} 的文件或文件夹。要替换它吗？",
+                        MarkdownInlineCode(filename)
+                    )
+                } else {
+                    format!(
+                        concat!(
+                            "A file or folder with name {} ",
+                            "already exists in the destination folder. ",
+                            "Do you want to replace it?"
+                        ),
+                        MarkdownInlineCode(filename)
+                    )
+                };
+                let answer = cx
+                    .update(|window, cx| {
+                        window.prompt(
+                            PromptLevel::Info,
+                            &prompt_message,
+                            None,
+                            &[
+                                gpui::PromptButton::new(ui::t("Replace")),
+                                gpui::PromptButton::cancel(ui::t("Cancel")),
+                            ],
+                            cx,
+                        )
+                    })?
+                    .await?;
+
+                if answer == 1
+                    && let Some(item_idx) = paths.iter().position(|p| p == original_path)
+                {
+                    paths.remove(item_idx);
                 }
             }
-        }
 
-        cx.spawn_in(window, async move |this, cx| {
-            async move {
-                for (filename, original_path) in &paths_to_replace {
-                    let prompt_message = if ui::is_chinese() {
-                        format!(
-                            "目标文件夹中已存在名为 {} 的文件或文件夹。要替换它吗？",
-                            MarkdownInlineCode(filename)
-                        )
-                    } else {
-                        format!(
-                            concat!(
-                                "A file or folder with name {} ",
-                                "already exists in the destination folder. ",
-                                "Do you want to replace it?"
-                            ),
-                            MarkdownInlineCode(filename)
-                        )
-                    };
-                    let answer = cx
-                        .update(|window, cx| {
-                            window.prompt(
-                                PromptLevel::Info,
-                                &prompt_message,
-                                None,
-                                &[
-                                    gpui::PromptButton::new(ui::t("Replace")),
-                                    gpui::PromptButton::cancel(ui::t("Cancel")),
-                                ],
-                                cx,
-                            )
-                        })?
-                        .await?;
+            if paths.is_empty() {
+                return Ok(());
+            }
 
-                    if answer == 1
-                        && let Some(item_idx) = paths.iter().position(|p| p == original_path)
-                    {
-                        paths.remove(item_idx);
+            let copies = paths
+                .iter()
+                .map(|source| {
+                    let (target, _) = planned
+                        .get(source)
+                        .context("No destination for dropped item")?;
+                    anyhow::Ok((source.clone(), target.clone()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let checked = this
+                .read_with(cx, |panel, cx| {
+                    panel
+                        .project
+                        .read(cx)
+                        .check_external_destinations(copies, cx)
+                })?
+                .await?;
+
+            let task = this.update(cx, |panel, cx| {
+                // The replacement prompt can outlive the worktree, target
+                // directory, selected view or permission to replace a file.
+                let project = panel.project.read(cx);
+                let tree = worktree.read(cx);
+                anyhow::ensure!(
+                    panel.views.active.is_none()
+                        && project.worktree_for_id(worktree_id, cx).as_ref() == Some(&worktree)
+                        && tree
+                            .entry_for_path(&target_directory)
+                            .is_some_and(|parent| (parent.id, parent.inode, tree.abs_path())
+                                == directory_identity)
+                        && paths.iter().all(|path| planned
+                            .get(path)
+                            .is_some_and(|(target, confirmed)| tree.entry_for_path(&target.path)
+                                == confirmed.as_ref())),
+                    "{}",
+                    ui::t("The file is no longer available.")
+                );
+                checked.validate(project, cx)?;
+                anyhow::Ok(worktree.update(cx, |tree, cx| {
+                    tree.copy_external_entries(target_directory, paths, fs, cx)
+                }))
+            })??;
+
+            let opened_entries: Vec<_> = task
+                .await
+                .with_context(|| "failed to copy external paths")?;
+            this.update_in(cx, |this, window, cx| {
+                let mut did_open = false;
+                if open_file_after_drop && !opened_entries.is_empty() {
+                    let settings = ProjectPanelSettings::get_global(cx);
+                    if settings.auto_open.should_open_on_drop() {
+                        this.open_entry(opened_entries[0], true, false, cx);
+                        did_open = true;
                     }
                 }
 
-                if paths.is_empty() {
-                    return Ok(());
+                if !did_open {
+                    let new_selection = opened_entries
+                        .last()
+                        .map(|&entry_id| (worktree_id, entry_id));
+                    for &entry_id in &opened_entries {
+                        this.expand_entry(worktree_id, entry_id, cx);
+                    }
+                    this.marked_entries.clear();
+                    this.update_visible_entries(new_selection, false, false, window, cx);
                 }
 
-                let (worktree_id, task) = worktree.update(cx, |worktree, cx| {
-                    (
-                        worktree.id(),
-                        worktree.copy_external_entries(target_directory, paths, fs, cx),
-                    )
-                });
-
-                let opened_entries: Vec<_> = task
-                    .await
-                    .with_context(|| "failed to copy external paths")?;
-                this.update_in(cx, |this, window, cx| {
-                    let mut did_open = false;
-                    if open_file_after_drop && !opened_entries.is_empty() {
-                        let settings = ProjectPanelSettings::get_global(cx);
-                        if settings.auto_open.should_open_on_drop() {
-                            this.open_entry(opened_entries[0], true, false, cx);
-                            did_open = true;
-                        }
-                    }
-
-                    if !did_open {
-                        let new_selection = opened_entries
-                            .last()
-                            .map(|&entry_id| (worktree_id, entry_id));
-                        for &entry_id in &opened_entries {
-                            this.expand_entry(worktree_id, entry_id, cx);
-                        }
-                        this.marked_entries.clear();
-                        this.update_visible_entries(new_selection, false, false, window, cx);
-                    }
-
-                    let changes: Vec<Change> = opened_entries
-                        .iter()
-                        .filter_map(|entry_id| {
-                            worktree.read(cx).entry_for_id(*entry_id).map(|entry| {
-                                Change::Created(ProjectPath {
-                                    worktree_id,
-                                    path: entry.path.clone(),
-                                })
+                let changes: Vec<Change> = opened_entries
+                    .iter()
+                    .filter_map(|entry_id| {
+                        worktree.read(cx).entry_for_id(*entry_id).map(|entry| {
+                            Change::Created(ProjectPath {
+                                worktree_id,
+                                path: entry.path.clone(),
                             })
                         })
-                        .collect();
+                    })
+                    .collect();
 
-                    this.undo_manager.record(changes).log_err();
-                })
-            }
-            .log_err()
-            .await
+                this.undo_manager.record(changes).log_err();
+            })
         })
-        .detach();
+        .detach_and_notify_err(self.workspace.clone(), window, cx);
     }
 
     fn refresh_drag_cursor_style(
@@ -5687,6 +5905,9 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.views.active.is_some() {
+            return;
+        }
         let resolved_selections = selections
             .items()
             .map(|entry| SelectedEntry {
@@ -5721,6 +5942,7 @@ impl ProjectPanel {
                     .entry_for_id(target_entry_id)?
                     .clone();
 
+                let pending = self.undo_manager.pending_change();
                 let mut copy_tasks = Vec::new();
                 let mut disambiguation_range = None;
                 for selection in &entries {
@@ -5740,6 +5962,7 @@ impl ProjectPanel {
                 let item_count = copy_tasks.len();
 
                 cx.spawn_in(window, async move |project_panel, cx| {
+                    let _pending = pending;
                     let mut last_succeed = None;
                     let mut changes = Vec::new();
                     for task in copy_tasks.into_iter() {
@@ -5828,6 +6051,7 @@ impl ProjectPanel {
 
             let path_style = self.project.read(cx).path_style(cx);
 
+            let pending = self.undo_manager.pending_change();
             let mut move_tasks: Vec<(
                 ProjectEntryId,
                 Option<(String, String)>,
@@ -5855,6 +6079,7 @@ impl ProjectPanel {
             let workspace = self.workspace.clone();
             if folded_selection_info.is_empty() {
                 cx.spawn_in(window, async move |project_panel, mut cx| {
+                    let _pending = pending;
                     let mut changes = Vec::new();
                     for (entry_id, names, task) in move_tasks {
                         if let Some(CreatedEntry::Included(new_entry)) = task
@@ -5881,6 +6106,7 @@ impl ProjectPanel {
                 .detach();
             } else {
                 cx.spawn_in(window, async move |project_panel, mut cx| {
+                    let _pending = pending;
                     // Await all move tasks and collect successful results
                     let mut move_results: Vec<(ProjectEntryId, Entry)> = Vec::new();
                     let mut operations = Vec::new();
@@ -6589,41 +6815,13 @@ impl ProjectPanel {
         } else {
             details.filename_text_color
         };
+        let root_suffix = details
+            .path
+            .is_empty()
+            .then(|| self.root_suffix(details.worktree_id, cx))
+            .flatten();
         let java_folder = if kind.is_dir() && !details.is_ignored && !details.is_private {
-            let project = self.project.read(cx);
-            project
-                .java_projects_for_worktree(details.worktree_id)
-                .find_map(|(_, state)| {
-                    use project::java_project::JavaRootKind;
-                    let snapshot = state.snapshot()?;
-                    let directory = project
-                        .worktree_for_id(details.worktree_id, cx)?
-                        .read(cx)
-                        .abs_path()
-                        .join(details.path.as_std_path());
-                    let root = snapshot.owners(&directory).iter().find_map(|owner| {
-                        snapshot
-                            .module(&owner.module)?
-                            .roots
-                            .iter()
-                            .find(|root| root.path == directory)
-                    })?;
-                    match (root.kind, root.test) {
-                        (JavaRootKind::Source, false) => {
-                            Some((ui::t("Source directory"), Color::Accent))
-                        }
-                        (JavaRootKind::Source, true) => {
-                            Some((ui::t("Test source directory"), Color::Success))
-                        }
-                        (JavaRootKind::Resource, false) => {
-                            Some((ui::t("Resources"), Color::Modified))
-                        }
-                        (JavaRootKind::Resource, true) => {
-                            Some((ui::t("Test resources"), Color::Success))
-                        }
-                        (JavaRootKind::Unknown, _) => None,
-                    }
-                })
+            self.source_role(details.worktree_id, &details.path, cx)
         } else {
             None
         };
@@ -7332,6 +7530,16 @@ impl ProjectPanel {
                                         .into_any_element(),
                                 ),
                             })
+                            .when_some(root_suffix, |this, suffix| {
+                                this.child(
+                                    div().ml_2().child(
+                                        Label::new(suffix)
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    ),
+                                )
+                            })
                             .when_some(java_folder, |this, (label, color)| {
                                 this.child(
                                     div().ml_2().child(
@@ -7415,7 +7623,14 @@ impl ProjectPanel {
                 .into_iter()
                 .enumerate()
                 .map(move |(index, component)| {
-                    div()
+                    let segment = div();
+                    #[cfg(test)]
+                    let segment = project_panel_tests::observe_target(
+                        segment,
+                        || format!("project_panel_path_component_{component}"),
+                        cx,
+                    );
+                    segment
                         .id(SharedString::from(format!(
                             "project_panel_path_component_{}_{index}",
                             entry_id.to_usize()
@@ -7766,6 +7981,12 @@ impl ProjectPanel {
     fn dispatch_context(&self, window: &Window, cx: &Context<Self>) -> KeyContext {
         let mut dispatch_context = KeyContext::new_with_defaults(cx.platform_info().os);
         dispatch_context.add("ProjectPanel");
+        if self.views.active.is_some() {
+            dispatch_context.add("project_structure");
+        }
+        if self.project.read(cx).is_local() && !self.project.read(cx).is_shared() {
+            dispatch_context.add("project_views");
+        }
         dispatch_context.add("menu");
 
         let identifier = if self.filename_editor.focus_handle(cx).is_focused(window) {
@@ -7795,9 +8016,25 @@ impl ProjectPanel {
             .read(cx)
             .worktree_for_entry(entry_id, cx)
             .context("can't reveal a non-existent entry in the project panel")?;
-        let worktree = worktree.read(cx);
-        let worktree_id = worktree.id();
+        let worktree_id = worktree.read(cx).id();
+        if self.views.active.is_some() {
+            if self.follow_in_structure(
+                SelectedEntry {
+                    worktree_id,
+                    entry_id,
+                },
+                cx,
+            ) || skip_ignored
+            {
+                return Ok(());
+            }
+            self.choose_view(None, window, cx);
+            if self.views.active.is_some() {
+                return Ok(());
+            }
+        }
         let is_ignored = worktree
+            .read(cx)
             .entry_for_id(entry_id)
             .is_none_or(|entry| entry.is_ignored && !entry.is_always_included);
         if skip_ignored && is_ignored {
@@ -7824,7 +8061,15 @@ impl ProjectPanel {
             .and_then(|ws| ws.read(cx).active_item(cx))
             .map(|item| item.act_as_type(TypeId::of::<FileDiffView>(), cx).is_some())
             .unwrap_or(false);
-        if is_active_item_file_diff_view {
+        // Refocusing either side of a comparison must preserve both marks.
+        // An explicit reveal of a different item still needs to select it.
+        if is_active_item_file_diff_view
+            && (skip_ignored
+                || self.marked_entries.contains(&SelectedEntry {
+                    worktree_id,
+                    entry_id,
+                }))
+        {
             return Ok(());
         }
 
@@ -8064,15 +8309,64 @@ fn item_width_estimate(depth: usize, item_text_chars: usize, is_symlink: bool) -
 }
 
 impl ProjectPanel {
-    fn directory_view_menu(&self, button: IconButton) -> impl IntoElement + use<> {
+    fn reveal_active_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.edit_state.is_none()
+            && let Some(entry) = self.project.read(cx).active_entry()
+        {
+            self.reveal_entry(self.project.clone(), entry, false, window, cx)
+                .log_err();
+        }
+    }
+
+    fn directory_view_menu(
+        &self,
+        button: IconButton,
+        overflow: bool,
+        new_in_menu: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let fs = self.fs.clone();
         let workspace = self.workspace.clone();
+        let panel = cx.weak_entity();
+        let focus = self.focus_handle.clone();
         PopoverMenu::new("project-view-menu")
             .trigger_with_tooltip(button, Tooltip::text(ui::t("View Options")))
             .anchor(Anchor::TopRight)
             .menu(move |window, cx| {
                 let compact = ProjectPanelSettings::get_global(cx).auto_fold_dirs;
-                Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+                let panel = panel.upgrade()?;
+                if panel.read(cx).state.edit_state.is_some() {
+                    return None;
+                }
+                Some(ContextMenu::build(window, cx, |menu, _, cx| {
+                    let mut menu = menu.context(focus.clone());
+                    if overflow {
+                        let project = panel.read(cx).project.read(cx);
+                        let reveal = ContextMenuEntry::new(ui::t("Reveal Active File"))
+                            .icon(IconName::Crosshair)
+                            .when(project.active_entry().is_none(), |entry| {
+                                entry.disabled_with_reason(ui::t("No active file"))
+                            })
+                            .handler({
+                                let panel = panel.downgrade();
+                                move |window, cx| {
+                                    panel
+                                        .update(cx, |panel, cx| {
+                                            panel.reveal_active_file(window, cx)
+                                        })
+                                        .log_err();
+                                }
+                            });
+                        menu = menu.item(reveal).action_with_icon(
+                            ui::t("Collapse All"),
+                            IconName::ListCollapse,
+                            Box::new(CollapseAllEntries),
+                        );
+                        if new_in_menu && !project.is_read_only(cx) {
+                            menu = Self::new_entry_menu(menu.separator());
+                        }
+                        menu = menu.separator();
+                    }
                     for (label, enabled) in [
                         (ui::t("Show Each Directory Level"), false),
                         (ui::t("Compact Empty Middle Directories"), true),
@@ -8108,71 +8402,87 @@ impl ProjectPanel {
             })
     }
 
-    fn render_header(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_header(
+        &self,
+        width: Pixels,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let editing = self.state.edit_state.is_some();
-        let active_entry = self.project.read(cx).active_entry();
-        let button = |id: &'static str, icon: IconName, label: &'static str| {
-            IconButton::new(id, icon)
-                .shape(IconButtonShape::Square)
-                .icon_size(IconSize::Small)
+        let project = self.project.read(cx);
+        let writable = !project.is_read_only(cx);
+        let button_width =
+            (DynamicSpacing::Base24.rems(cx) + rems(0.125)).to_pixels(window.rem_size());
+        let title_width = rems(5.5).to_pixels(window.rem_size());
+        let overflow = width < title_width + button_width * if writable { 5. } else { 4. };
+        let new_in_menu = width < title_width + button_width * 3.;
+        let button = |id, icon, label: &'static str| {
+            IconButton::toolbar(id, icon, label)
                 .icon_color(Color::Muted)
-                .aria_label(label)
-                .tab_index(0_isize)
+                .when(editing, |button| {
+                    button
+                        .disabled(true)
+                        .aria_description(ui::t("Finish editing the file name first"))
+                })
         };
-
-        h_flex()
-            .w_full()
-            .h(ui::Tab::container_height(cx))
-            .flex_none()
-            .pl_3()
-            .pr_1p5()
-            .gap_0p5()
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
+        ui::tool_window_header(ui::t("Project"), cx)
             .child(
-                div().flex_1().min_w_0().overflow_hidden().child(
-                    Label::new(ui::t("Project"))
-                        .weight(FontWeight::SEMIBOLD)
-                        .truncate(),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.view_title(cx)),
             )
-            .child(
-                button(
-                    "reveal-active-file",
-                    IconName::Crosshair,
-                    ui::t("Reveal Active File"),
-                )
-                .disabled(editing || active_entry.is_none())
-                .tooltip(Tooltip::text(ui::t("Reveal Active File")))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let entry = this.project.read(cx).active_entry();
-                    if let Some(entry) = entry {
-                        this.reveal_entry(this.project.clone(), entry, false, window, cx)
-                            .log_err();
-                    }
-                })),
-            )
-            .child(
-                button(
-                    "collapse-all",
-                    IconName::ListCollapse,
-                    ui::t("Collapse All"),
-                )
-                .disabled(editing)
-                .tooltip(Tooltip::for_action_title(
-                    ui::t("Collapse All"),
-                    &CollapseAllEntries,
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.collapse_all_entries(&CollapseAllEntries, window, cx);
-                })),
-            )
-            .when(!self.project.read(cx).is_read_only(cx), |header| {
+            .when(!overflow, |header| {
+                let label = ui::t("Collapse All");
+                let shortcut =
+                    KeyBinding::for_action_in(&CollapseAllEntries, &self.focus_handle, cx)
+                        .keyboard_shortcut_text(window, cx);
+                header
+                    .child(
+                        button(
+                            "reveal-active-file",
+                            IconName::Crosshair,
+                            ui::t("Reveal Active File"),
+                        )
+                        .when(!editing && project.active_entry().is_none(), |button| {
+                            button
+                                .disabled(true)
+                                .aria_description(ui::t("No active file"))
+                                .tooltip(|_, cx| {
+                                    Tooltip::with_meta(
+                                        ui::t("Reveal Active File"),
+                                        None,
+                                        ui::t("No active file"),
+                                        cx,
+                                    )
+                                })
+                        })
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.reveal_active_file(window, cx)),
+                        ),
+                    )
+                    .child(
+                        button("collapse-all", IconName::ListCollapse, label)
+                            .when_some(shortcut, |button, shortcut| {
+                                button.aria_keyshortcuts(shortcut)
+                            })
+                            .tooltip(Tooltip::for_action_title_in(
+                                label,
+                                &CollapseAllEntries,
+                                &self.focus_handle,
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.collapse_all_entries(&CollapseAllEntries, window, cx);
+                            })),
+                    )
+            })
+            .when(writable && !new_in_menu, |header| {
                 let focus = self.focus_handle.clone();
                 header.child(
                     PopoverMenu::new("project-create-menu")
                         .trigger_with_tooltip(
-                            button("new-entry", IconName::Plus, ui::t("New")).disabled(editing),
+                            button("new-entry", IconName::Plus, ui::t("New")),
                             Tooltip::text(ui::t("New")),
                         )
                         .anchor(Anchor::TopRight)
@@ -8183,20 +8493,24 @@ impl ProjectPanel {
                         }),
                 )
             })
-            .child(
-                self.directory_view_menu(
-                    button(
-                        "project-view-options",
-                        IconName::Ellipsis,
-                        ui::t("View Options"),
-                    )
-                    .disabled(editing),
+            .child(self.directory_view_menu(
+                button(
+                    "project-view-options",
+                    IconName::Ellipsis,
+                    ui::t("View Options"),
                 ),
-            )
+                overflow,
+                new_in_menu,
+                cx,
+            ))
             .child(
-                button("close-project-panel", IconName::Dash, ui::t("Close Panel"))
-                    .tooltip(Tooltip::text(ui::t("Close Panel")))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close))),
+                IconButton::toolbar(
+                    "close-project-panel",
+                    IconName::Dash,
+                    ui::t("Hide Tool Window"),
+                )
+                .icon_color(Color::Muted)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::Close))),
             )
     }
 }
@@ -8205,6 +8519,10 @@ impl Render for ProjectPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !cx.has_active_drag() {
             self.clear_drag_state(cx);
+        }
+
+        if self.views.active.is_some() {
+            return self.render_structure(window, cx);
         }
 
         let has_worktree = !self.state.visible_entries.is_empty();
@@ -8331,6 +8649,12 @@ impl Render for ProjectPanel {
                     },
                 ))
                 .key_context(self.dispatch_context(window, cx))
+                .on_action(
+                    cx.listener(|this, _: &NextView, window, cx| this.cycle_view(true, window, cx)),
+                )
+                .on_action(cx.listener(|this, _: &PreviousView, window, cx| {
+                    this.cycle_view(false, window, cx)
+                }))
                 .on_action(cx.listener(Self::scroll_up))
                 .on_action(cx.listener(Self::scroll_down))
                 .on_action(cx.listener(Self::scroll_cursor_center))
@@ -8374,10 +8698,13 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::remove_from_project))
                 .on_action(cx.listener(Self::compare_marked_files))
                 .on_action(cx.listener(Self::open_context_menu))
+                .on_action(cx.listener(Self::show_local_history))
+                .on_action(cx.listener(Self::show_recent_changes))
                 .when(!project.is_read_only(cx), |el| {
                     el.on_action(cx.listener(|this, _: &NewReplaceInDirectory, window, cx| {
                         this.search_in_directory(true, window, cx);
                     }))
+                    .on_action(cx.listener(Self::new_element))
                     .on_action(cx.listener(Self::new_file))
                     .on_action(cx.listener(Self::new_directory))
                     .on_action(cx.listener(Self::rename))
@@ -8408,7 +8735,14 @@ impl Render for ProjectPanel {
                         .on_action(cx.listener(Self::download_from_remote))
                 })
                 .track_focus(&self.focus_handle(cx))
-                .child(self.render_header(cx))
+                .child({
+                    let panel = cx.entity();
+                    gpui::container_query(move |size, window, cx| {
+                        panel.update(cx, |panel, cx| panel.render_header(size.width, window, cx))
+                    })
+                    .h(ui::Tab::container_height(cx))
+                    .flex_none()
+                })
                 .child(
                     v_flex()
                         .debug_selector(|| "project-panel-entries".into())
@@ -8943,6 +9277,55 @@ impl EventEmitter<Event> for ProjectPanel {}
 impl EventEmitter<PanelEvent> for ProjectPanel {}
 
 impl Panel for ProjectPanel {
+    fn window_panes(
+        &self,
+        _cx: &App,
+    ) -> Result<Option<(workspace::pane_group::PaneGroup, Entity<workspace::Pane>)>> {
+        anyhow::ensure!(
+            self.state.edit_state.is_none() && self.undo_manager.can_transfer(),
+            "Project tree has a pending operation"
+        );
+        Ok(None)
+    }
+
+    fn window_binding_changed(
+        &mut self,
+        attached: bool,
+        previous: Option<Entity<Self>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !attached {
+            return;
+        }
+        if let Some(previous) = previous.filter(|panel| panel.read(cx).project == self.project) {
+            previous.update(cx, |previous, _| {
+                self.transfer_views(previous);
+                self.undo_manager.take_history(&mut previous.undo_manager);
+                self.state = State::derive(&previous.state, previous.state.auto_fold_dirs);
+                self.state.ancestors.clone_from(&previous.state.ancestors);
+                self.selection = previous.selection;
+                self.marked_entries.clone_from(&previous.marked_entries);
+                self.clipboard = previous.clipboard.take();
+                self.scroll_handle
+                    .set_offset(previous.scroll_handle.offset());
+            });
+            self.refresh_views(window, cx);
+            self.update_visible_entries(None, false, false, window, cx);
+        }
+        // A transferred Project already has the active entry. It will not
+        // emit ActiveEntryChanged a second time for a replacement view.
+        if self.views.active.is_none()
+            && self.selection.is_none()
+            && ProjectPanelSettings::get_global(cx).auto_reveal_entries
+            && let Some(entry) = self.project.read(cx).active_entry()
+        {
+            self.reveal_entry(self.project.clone(), entry, true, window, cx)
+                .log_err();
+        }
+        cx.notify();
+    }
+
     fn position(&self, _: &Window, cx: &App) -> DockPosition {
         match ProjectPanelSettings::get_global(cx).dock {
             DockSide::Left => DockPosition::Left,

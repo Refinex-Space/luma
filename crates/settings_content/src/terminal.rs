@@ -12,21 +12,25 @@ pub struct ProjectTerminalSettingsContent {
     /// What shell to use when opening a terminal.
     ///
     /// Default: system
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<Shell>,
     /// What working directory to use when launching the terminal
     ///
     /// Default: current_project_directory
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub working_directory: Option<WorkingDirectory>,
     /// Any key-value pairs added to this list will be added to the terminal's
     /// environment. Use `:` to separate multiple values.
     ///
     /// Default: {}
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<HashMap<String, String>>,
     /// Activates the python virtual environment, if one is found, in the
     /// terminal's working directory (as resolved by the working_directory
     /// setting). Set this to "off" to disable this behavior.
     ///
     /// Default: on
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub detect_venv: Option<VenvSettings>,
     /// Regexes used to identify paths for hyperlink navigation.
     ///
@@ -101,10 +105,12 @@ pub struct ProjectTerminalSettingsContent {
     /// before broader ones. Regexes use Rust's `regex` syntax. Invalid regexes
     /// are logged and ignored. The `path_hyperlink_timeout_ms` setting controls
     /// the discovery timeout. Setting it to `0` disables path hyperlinks.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path_hyperlink_regexes: Option<PathHyperlinkRegexes>,
     /// Timeout for hover and Cmd-click path hyperlink discovery in milliseconds.
     ///
     /// Default: 1
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path_hyperlink_timeout_ms: Option<u64>,
 }
 
@@ -278,6 +284,7 @@ pub enum Shell {
         /// The arguments to pass to the program.
         args: Vec<String>,
         /// An optional string to override the title of the terminal tab
+        #[serde(skip_serializing_if = "Option::is_none")]
         title_override: Option<String>,
     },
 }
@@ -671,20 +678,22 @@ mod test {
     }
 
     #[test]
-    #[ignore]
-    fn test_project_settings() {
-        let project_content =
-            json!({"terminal": {"shell": {"program": "/bin/project"}}, "option_as_meta": true});
-
-        let _user_content =
-            json!({"terminal": {"shell": {"program": "/bin/user"}}, "option_as_meta": false});
-
-        let project_settings =
-            serde_json::from_value::<ProjectSettingsContent>(project_content).unwrap();
-
+    fn project_terminal_serializes_only_explicit_fields() -> anyhow::Result<()> {
+        let project = json!({"terminal": {"shell": {"program": "/bin/project"}}});
+        let content = serde_json::from_value::<ProjectSettingsContent>(project.clone())?;
+        let terminal = content
+            .terminal
+            .as_ref()
+            .expect("project terminal settings");
         assert_eq!(
-            project_settings.terminal.unwrap().shell,
+            terminal.shell,
             Some(Shell::Program("/bin/project".to_owned()))
         );
+        assert_eq!(serde_json::to_value(terminal)?, project["terminal"]);
+
+        let shell = json!({"with_arguments":{"program":"/bin/project","args":["-l",""]}});
+        let command = serde_json::from_value::<Shell>(shell.clone())?;
+        assert_eq!(serde_json::to_value(command)?, shell);
+        Ok(())
     }
 }

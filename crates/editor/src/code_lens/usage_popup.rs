@@ -10,8 +10,8 @@ use gpui::{
 };
 use language::{Bias, Buffer, BufferSnapshot, ToPointUtf16 as _, point_from_lsp, point_to_lsp};
 use project::{
-    CodeAction, Location, Project,
-    java_project::{JavaSymbol, JavaUsage, JavaUsageKind},
+    CodeAction, File, Location, PathChange, Project,
+    java_project::{JavaSemanticState, JavaSymbol, JavaUsage, JavaUsageKind},
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent},
 };
 use ui::{Tooltip, prelude::*};
@@ -28,6 +28,13 @@ struct Usage {
     range: lsp::Range,
     current_file: bool,
     target: Target,
+}
+
+#[derive(Default)]
+struct UsageResults {
+    rows: Vec<Usage>,
+    omitted: usize,
+    partial: bool,
 }
 
 enum Target {
@@ -55,6 +62,8 @@ pub(super) struct UsagePopup {
     source: text::Anchor,
     server_id: lsp::LanguageServerId,
     java: Option<JavaSymbol>,
+    java_state: Option<JavaSemanticState>,
+    revision: u64,
     title: SharedString,
     path: SharedString,
     position: Point<Pixels>,
@@ -62,6 +71,7 @@ pub(super) struct UsagePopup {
     state: State,
     rows: Vec<Usage>,
     omitted: usize,
+    partial: bool,
     current_only: bool,
     visible: Vec<usize>,
     cursor: usize,
@@ -119,11 +129,33 @@ impl Editor {
                 popup.dismiss(false, window, cx)
             })
             .detach();
-            cx.subscribe_in(&project, window, |popup, _, event, window, cx| {
+            cx.subscribe_in(&project, window, |popup, project, event, window, cx| {
+                let java_tree = popup.java.as_ref().map(JavaSymbol::worktree_id);
                 let stale = match event {
-                    project::Event::BufferEdited { buffer_id, .. } => {
-                        *buffer_id == popup.source.buffer_id
+                    project::Event::BufferEdited { buffer_id, .. }
+                        if *buffer_id == popup.source.buffer_id =>
+                    {
+                        true
                     }
+                    project::Event::BufferEdited { buffer_id, .. } if java_tree.is_some() => {
+                        let buffer = project.read(cx).buffer_store().read(cx).get(*buffer_id);
+                        buffer.is_some_and(|buffer| {
+                            File::from_dyn(buffer.read(cx).file()).is_some_and(|file| {
+                                file.path.extension() == Some("java")
+                                    && Some(file.worktree_id(cx)) == java_tree
+                            })
+                        })
+                    }
+                    project::Event::WorktreeUpdatedEntries(id, changes) => {
+                        Some(*id) == java_tree
+                            && changes.iter().any(|(path, _, change)| {
+                                *change != PathChange::Loaded && path.extension() == Some("java")
+                            })
+                    }
+                    project::Event::WorktreeAdded(_)
+                    | project::Event::WorktreeRemoved(_)
+                    | project::Event::WorktreePathsChanged { .. }
+                    | project::Event::WorktreeOrderChanged => java_tree.is_some(),
                     project::Event::LanguageServerRemoved(id) => *id == popup.server_id,
                     project::Event::RemoteIdChanged(_) | project::Event::Closed => true,
                     _ => false,
@@ -150,6 +182,8 @@ impl Editor {
                 source,
                 server_id,
                 java: None,
+                java_state: None,
+                revision: 0,
                 title,
                 path,
                 position,
@@ -157,6 +191,7 @@ impl Editor {
                 state: State::Loading,
                 rows: Vec::new(),
                 omitted: 0,
+                partial: false,
                 current_only: false,
                 visible: Vec::new(),
                 cursor: 0,
@@ -191,7 +226,7 @@ impl UsagePopup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let task = if command.command == "java.show.references" {
+        if command.command == "java.show.references" {
             // Never navigate using JDT's cached URI array. Revalidate the symbol,
             // server, worktree and trust before searching and again on open.
             let symbol = self.project.update(cx, |project, cx| {
@@ -204,26 +239,18 @@ impl UsagePopup {
                 self.state = State::Failed;
                 return;
             };
-            let query = self.project.update(cx, |project, cx| {
-                project.java_usages(&symbol, JavaUsageKind::References, cx)
-            });
-            let source_uri = symbol.uri().clone();
             self.java = Some(symbol);
-            cx.background_spawn(async move {
-                let results = query.await?;
-                let rows = results
-                    .project
-                    .into_iter()
-                    .chain(results.libraries)
-                    .map(|usage| Usage {
-                        path: usage.label.clone().into(),
-                        range: usage.range,
-                        current_file: usage.uri() == &source_uri,
-                        target: Target::Java(usage),
-                    })
-                    .collect();
-                anyhow::Ok((rows, results.omitted))
+            // Directory-specific privacy settings can change without a file
+            // event, including while JDT has yet to return the target paths.
+            cx.observe_global_in::<settings::SettingsStore>(window, |popup, window, cx| {
+                popup.dismiss(popup.focus.is_focused(window), window, cx);
             })
+            .detach();
+            cx.observe_in(&self.project, window, |popup, _, window, cx| {
+                popup.refresh_java(window, cx);
+            })
+            .detach();
+            self.refresh_java(window, cx);
         } else {
             let source_uri = buffer
                 .read(cx)
@@ -238,7 +265,7 @@ impl UsagePopup {
                 .cloned();
             let empty = usage_count(command) == Some(0);
             let project = self.project.clone();
-            cx.spawn(async move |_, cx| {
+            let task = cx.spawn(async move |_, cx| {
                 let locations = match locations {
                     Some(value) => serde_json::from_value::<Vec<lsp::Location>>(value)?,
                     None if empty => Vec::new(),
@@ -274,19 +301,112 @@ impl UsagePopup {
                         target: Target::Lsp(uri),
                     });
                 }
-                Ok((rows, 0))
-            })
+                Ok(UsageResults {
+                    rows,
+                    ..Default::default()
+                })
+            });
+            self.receive_results(task, true, window, cx);
+        }
+    }
+
+    fn current_java_state(&self, cx: &App) -> Option<JavaSemanticState> {
+        let symbol = self.java.as_ref()?;
+        Some(
+            self.project
+                .read(cx)
+                .java_semantic_state(symbol.worktree_id(), Some(symbol.server_id())),
+        )
+    }
+
+    fn is_current(&self, revision: u64, cx: &App) -> bool {
+        self.revision == revision && self.java_state == self.current_java_state(cx)
+    }
+
+    fn clear_results(&mut self) {
+        self.revision += 1;
+        self.task = None;
+        self.preview_tasks.clear();
+        self.previews.clear();
+        self.rows.clear();
+        self.visible.clear();
+        self.cursor = 0;
+        self.omitted = 0;
+        self.partial = false;
+    }
+
+    fn refresh_java(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.current_java_state(cx) else {
+            return;
         };
+        if self.java_state == Some(state) || !self.focus.is_focused(window) {
+            return;
+        }
+        // A background reimport can change the number of matches while the user
+        // is browsing. Only the original click can authorize a direct jump.
+        let auto_open = self.java_state.is_none();
+        self.clear_results();
+        self.java_state = Some(state);
+        self.state = State::Loading;
+        cx.notify();
+        if !matches!(
+            state,
+            JavaSemanticState::Ready(_) | JavaSemanticState::Untracked
+        ) {
+            self.loading_delay = None;
+            return;
+        }
+        let Some(symbol) = self.java.as_ref() else {
+            return;
+        };
+        let query = self.project.update(cx, |project, cx| {
+            project.java_usages(symbol, JavaUsageKind::References, cx)
+        });
+        let source_uri = symbol.uri().clone();
+        let task = cx.background_spawn(async move {
+            let results = query.await?;
+            let partial = results.is_partial();
+            let rows = results
+                .project
+                .into_iter()
+                .chain(results.libraries)
+                .map(|usage| Usage {
+                    path: usage.label.clone().into(),
+                    range: usage.range,
+                    current_file: usage.uri() == &source_uri,
+                    target: Target::Java(usage),
+                })
+                .collect();
+            Ok(UsageResults {
+                rows,
+                omitted: results.omitted,
+                partial,
+            })
+        });
+        self.receive_results(task, auto_open, window, cx);
+    }
+
+    fn receive_results(
+        &mut self,
+        task: Task<Result<UsageResults>>,
+        auto_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let revision = self.revision;
         self.task = Some(cx.spawn_in(window, async move |popup, cx| {
-            let result = task.await.log_err();
+            let result = task.await;
             popup
                 .update_in(cx, |popup, window, cx| {
-                    if let Some((rows, omitted)) = result {
-                        popup.rows = rows;
-                        popup.omitted = omitted;
-                        popup.state = State::Ready;
-                        popup.filter(false, cx);
-                        if popup.rows.len() == 1 && omitted == 0 && popup.focus.is_focused(window) {
+                    if !popup.is_current(revision, cx) || !popup.focus.is_focused(window) {
+                        return;
+                    }
+                    if let Some(results) = result.log_err() {
+                        popup.rows = results.rows;
+                        popup.omitted = results.omitted;
+                        popup.partial = results.partial;
+                        popup.filter(popup.current_only, cx);
+                        if auto_open && popup.rows.len() == 1 && !popup.partial {
                             popup.open(0, window, cx);
                         }
                     } else {
@@ -296,6 +416,10 @@ impl UsagePopup {
                 })
                 .log_err();
         }));
+    }
+
+    fn show_results(&self) -> bool {
+        self.partial || self.rows.len() > 1 || (self.state == State::Ready && !self.rows.is_empty())
     }
 
     fn filter(&mut self, current_only: bool, cx: &mut Context<Self>) {
@@ -315,7 +439,9 @@ impl UsagePopup {
         cx.notify();
     }
 
-    fn dismiss(&self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn dismiss(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_results();
+        self.loading_delay = None;
         let id = cx.entity_id();
         if let Some(editor) = self.editor.upgrade() {
             editor.update(cx, |editor, cx| {
@@ -341,6 +467,9 @@ impl UsagePopup {
         preview: bool,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Entity<Buffer>>>> {
+        if self.java_state != self.current_java_state(cx) {
+            return None;
+        }
         match &row.target {
             Target::Java(usage) => {
                 if preview && usage.uri().scheme() != "file" {
@@ -390,6 +519,7 @@ impl UsagePopup {
         };
         self.cursor = index;
         self.state = State::Opening;
+        let revision = self.revision;
         self.task = Some(cx.spawn_in(window, async move |popup, cx| {
             let result = async {
                 let buffer = target.await?;
@@ -402,7 +532,10 @@ impl UsagePopup {
                     })
                 })?;
                 let navigation = popup.update_in(cx, |popup, window, cx| {
-                    ensure!(popup.focus.is_focused(window), "Usage popup dismissed");
+                    ensure!(
+                        popup.is_current(revision, cx) && popup.focus.is_focused(window),
+                        "Usage popup changed"
+                    );
                     popup.editor.update(cx, |editor, cx| {
                         editor.open_location(location, false, window, cx)
                     })
@@ -414,6 +547,9 @@ impl UsagePopup {
             if let Some(popup) = popup.upgrade() {
                 popup
                     .update_in(cx, |popup, window, cx| {
+                        if !popup.is_current(revision, cx) {
+                            return;
+                        }
                         if result.log_err().is_some() {
                             popup.dismiss(popup.focus.is_focused(window), window, cx);
                         } else {
@@ -427,7 +563,7 @@ impl UsagePopup {
         cx.notify();
     }
 
-    fn expand(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn expand(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss(true, window, cx);
         if self.java.is_some() {
             window.dispatch_action(
@@ -473,7 +609,7 @@ impl UsagePopup {
             return;
         }
         match event.keystroke.key.as_str() {
-            "left" | "right" if self.rows.len() > 1 => {
+            "left" | "right" if self.show_results() => {
                 self.filter(event.keystroke.key == "right", cx)
             }
             "up" => self.select(self.cursor.saturating_sub(1), cx),
@@ -498,6 +634,7 @@ impl UsagePopup {
         let Some(target) = self.target_buffer(row, true, cx) else {
             return;
         };
+        let revision = self.revision;
         self.preview_tasks.insert(
             index,
             cx.spawn(async move |popup, cx| {
@@ -506,6 +643,9 @@ impl UsagePopup {
                 });
                 popup
                     .update(cx, |popup, cx| {
+                        if !popup.is_current(revision, cx) {
+                            return;
+                        }
                         popup.previews.insert(index, preview);
                         popup.preview_tasks.remove(&index);
                         cx.notify();
@@ -526,6 +666,7 @@ impl UsagePopup {
         let line = (u64::from(row.range.start.line) + 1).to_string();
         let colors = cx.theme().colors();
         let selected = self.cursor == index;
+        let revision = self.revision;
         let preview = self.previews.get(&row_index).and_then(Option::as_ref);
         Some(
             h_flex()
@@ -545,12 +686,16 @@ impl UsagePopup {
                     row.hover(|style| style.bg(colors.element_hover))
                 })
                 .on_mouse_move(cx.listener(move |popup, _, _, cx| {
-                    if popup.cursor != index {
+                    if popup.revision == revision && popup.cursor != index {
                         popup.cursor = index;
                         cx.notify();
                     }
                 }))
-                .on_click(cx.listener(move |popup, _, window, cx| popup.open(index, window, cx)))
+                .on_click(cx.listener(move |popup, _, window, cx| {
+                    if popup.revision == revision && popup.visible.get(index) == Some(&row_index) {
+                        popup.open(index, window, cx);
+                    }
+                }))
                 .child(icon.size(IconSize::Small).color(Color::Accent))
                 .child(
                     div()
@@ -638,7 +783,7 @@ impl Render for UsagePopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
         let viewport = window.viewport_size();
-        let show_results = self.rows.len() > 1 || self.omitted > 0;
+        let show_results = self.show_results();
         let delayed = !show_results
             && self.loading_delay.is_some()
             && matches!(self.state, State::Loading | State::Opening);
@@ -654,7 +799,22 @@ impl Render for UsagePopup {
         let message = match self.state {
             State::Failed => Some(ui::t("Could not load usages")),
             State::OpenFailed => Some(ui::t("Could not open file")),
-            State::Loading | State::Opening => Some(ui::t("Loading…")),
+            State::Loading => Some(match self.java_state {
+                Some(JavaSemanticState::Loading) => ui::t("Importing Java project…"),
+                Some(JavaSemanticState::AwaitingBuildSync) => {
+                    ui::t("Waiting for Java build synchronization…")
+                }
+                Some(JavaSemanticState::Failed) => ui::t("Java project import failed"),
+                Some(JavaSemanticState::Restricted) => ui::t("Project is in Restricted Mode"),
+                Some(JavaSemanticState::Ambiguous) => {
+                    ui::t("Multiple Java language servers are active")
+                }
+                _ => ui::t("Loading…"),
+            }),
+            State::Opening => Some(ui::t("Loading…")),
+            State::Ready if count == 0 && self.partial => {
+                Some(ui::t("No matches in the available results"))
+            }
             State::Ready if count == 0 => Some(ui::t("No usages found")),
             State::Ready => None,
         };
@@ -679,6 +839,9 @@ impl Render for UsagePopup {
                     .text_color(colors.text_muted)
                     .child(self.path.clone()),
             )
+            .when(self.partial, |header| {
+                header.child(Label::new(ui::t("Partial results")).color(Color::Warning))
+            })
             .when(self.state == State::Ready, |header| {
                 header.child(Label::new(usage_label(count)).color(Color::Muted))
             })
@@ -810,9 +973,19 @@ mod tests {
     use crate::{editor_tests::init_test, test::editor_lsp_test_context::EditorLspTestContext};
     use futures::StreamExt as _;
     use gpui::{Modifiers, TestAppContext};
+    use serde_json::json;
+    use std::time::Duration;
 
-    #[gpui::test]
-    async fn test_java_usage_refresh_and_mouse_navigation(cx: &mut TestAppContext) {
+    const CALLER: &str = "class Caller {\n  String s = \"😀\" + A.KEY;\n}";
+    const CALLER_DIRECTORY: &str = "dir/clients";
+
+    fn caller_path() -> std::path::PathBuf {
+        EditorLspTestContext::root_path()
+            .join(CALLER_DIRECTORY)
+            .join("Caller.java")
+    }
+
+    async fn java_lens(cx: &mut TestAppContext, unresolved_entry: bool) -> EditorLspTestContext {
         use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
         use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
         use std::sync::Arc;
@@ -861,18 +1034,35 @@ mod tests {
                 });
             fs
         });
-        let target = EditorLspTestContext::root_path()
-            .join("dir")
-            .join("Caller.java");
         fs.as_fake()
-            .insert_file(
-                target.clone(),
-                "class Caller {\n  String s = \"😀\" + A.KEY;\n}"
-                    .as_bytes()
-                    .to_vec(),
+            .insert_tree(
+                EditorLspTestContext::root_path().join(CALLER_DIRECTORY),
+                json!({"Caller.java": CALLER}),
             )
             .await;
-        let target = lsp::Uri::from_file_path(target).expect("target URI");
+        cx.set_request_handler::<lsp::request::ExecuteCommand, _, _>(
+            move |_, params, _| async move {
+                let root = EditorLspTestContext::root_path();
+                let directory = root.join("dir");
+                let mut entries = vec![json!({"kind": 3, "path": directory})];
+                if unresolved_entry {
+                    entries.push(json!({"kind": 1}));
+                }
+                Ok(Some(match params.command.as_str() {
+                    "java.project.getAll" => {
+                        json!([lsp::Uri::from_file_path(root).expect("root URI")])
+                    }
+                    "java.project.listSourcePaths" => json!({
+                        "status": true, "data": [{"path": directory, "projectName": "example"}]
+                    }),
+                    "java.project.getSettings" => json!({
+                        "org.eclipse.jdt.ls.core.natureIds": ["org.eclipse.jdt.core.javanature"],
+                        "org.eclipse.jdt.ls.core.classpathEntries": entries
+                    }),
+                    command => anyhow::bail!("unexpected JDT command {command}"),
+                }))
+            },
+        );
         let mut lenses = cx.set_request_handler::<lsp::request::CodeLensRequest, _, _>(
             |uri, params, _| async move {
                 if params.text_document.uri != uri {
@@ -899,6 +1089,205 @@ mod tests {
                 ..lens
             })
         });
+        cx.set_state("ˇclass A {\n  static int KEY;\n  int v = KEY;\n}");
+        assert!(lenses.next().await.is_some());
+        cx.run_until_parked();
+        cx
+    }
+
+    fn click_java_lens(cx: &mut EditorLspTestContext) {
+        let lens = cx.debug_bounds("usage-lens-1-0").expect("Java field lens");
+        cx.simulate_click(lens.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn popup(editor: &Editor) -> &Entity<UsagePopup> {
+        editor
+            .code_lens
+            .as_ref()
+            .and_then(|state| state.popup.as_ref())
+            .expect("visible popup")
+    }
+
+    fn settle_import(cx: &mut EditorLspTestContext) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn java_lens_partial_single_match_requires_confirmation(cx: &mut TestAppContext) {
+        let mut cx = java_lens(cx, true).await;
+        settle_import(&mut cx);
+        cx.set_request_handler::<lsp::request::References, _, _>(|uri, _, _| async move {
+            Ok(Some(vec![lsp::Location::new(
+                uri,
+                lsp::Range::new(lsp::Position::new(2, 10), lsp::Position::new(2, 13)),
+            )]))
+        });
+        click_java_lens(&mut cx);
+        assert!(cx.debug_bounds("usage-row-0").is_some());
+        assert!(cx.debug_bounds("usage-row-1").is_none());
+        cx.editor(|editor, _, cx| {
+            let popup = popup(editor).read(cx);
+            assert!(popup.partial);
+            assert_eq!(popup.omitted, 0);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-popup").is_none());
+        cx.editor(|editor, _, cx| {
+            assert_eq!(
+                editor
+                    .selections
+                    .newest::<text::Point>(&editor.display_snapshot(cx))
+                    .head()
+                    .row,
+                2
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn java_lens_waits_for_import_and_drops_stale_requests(cx: &mut TestAppContext) {
+        enum ServerStatus {}
+        impl lsp::notification::Notification for ServerStatus {
+            type Params = serde_json::Value;
+            const METHOD: &'static str = "language/status";
+        }
+        enum ProjectEvent {}
+        impl lsp::notification::Notification for ProjectEvent {
+            type Params = serde_json::Value;
+            const METHOD: &'static str = "language/eventNotification";
+        }
+
+        let mut cx = java_lens(cx, false).await;
+        let mut first = true;
+        let (requested, mut requests) = futures::channel::mpsc::unbounded();
+        cx.set_request_handler::<lsp::request::References, _, _>(move |uri, _, cx| {
+            requested.unbounded_send(()).expect("request recorded");
+            let delayed = std::mem::take(&mut first);
+            async move {
+                let location = lsp::Location::new(
+                    uri,
+                    lsp::Range::new(lsp::Position::new(2, 10), lsp::Position::new(2, 13)),
+                );
+                if delayed {
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                    return Ok(Some(vec![location]));
+                }
+                let omitted = lsp::Location::new(
+                    "https://example.org/Other.java".parse().expect("URI"),
+                    location.range,
+                );
+                Ok(Some(vec![location, omitted]))
+            }
+        });
+        click_java_lens(&mut cx);
+        assert!(requests.try_recv().is_err(), "JDT is still importing");
+        assert!(cx.debug_bounds("usage-popup").is_some());
+        cx.editor(|editor, _, cx| {
+            assert_eq!(
+                popup(editor).read(cx).java_state,
+                Some(JavaSemanticState::Loading)
+            );
+        });
+        settle_import(&mut cx);
+        assert!(requests.try_recv().is_ok());
+        let project = cx.editor(|editor, _, _| editor.project().expect("project").clone());
+        let fs = cx.editor(|_, _, cx| project.read(cx).fs().clone());
+        fs.as_fake()
+            .insert_file(
+                EditorLspTestContext::root_path().join("pom.xml"),
+                b"<project/>".to_vec(),
+            )
+            .await;
+        settle_import(&mut cx);
+        assert!(cx.debug_bounds("usage-row-0").is_none());
+        cx.editor(|editor, _, cx| {
+            assert_eq!(
+                popup(editor).read(cx).java_state,
+                Some(JavaSemanticState::AwaitingBuildSync)
+            );
+        });
+        assert!(
+            requests.try_recv().is_err(),
+            "POM change awaits JDT confirmation"
+        );
+        cx.notify::<ServerStatus>(json!({"type":"Started"}));
+        settle_import(&mut cx);
+        assert!(cx.debug_bounds("usage-row-0").is_some());
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-row-0").is_some());
+        cx.editor(|editor, _, cx| {
+            let popup = popup(editor).read(cx);
+            assert_eq!(popup.omitted, 1);
+            assert!(popup.partial);
+            project.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        assert!(requests.try_recv().is_ok());
+        assert!(requests.try_recv().is_err());
+        fs.as_fake()
+            .insert_file(
+                EditorLspTestContext::root_path().join(".classpath"),
+                b"<classpath/>".to_vec(),
+            )
+            .await;
+        // The default worktree exclusions hide .classpath. JDT reports the
+        // change using the URI of the affected project.
+        cx.notify::<ProjectEvent>(json!({
+            "eventType": 100,
+            "data": lsp::Uri::from_file_path(EditorLspTestContext::root_path()).expect("project URI")
+        }));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-popup").is_some());
+        assert!(cx.debug_bounds("usage-row-0").is_none());
+        cx.editor(|editor, _, cx| {
+            let popup = popup(editor).read(cx);
+            assert_eq!(popup.java_state, Some(JavaSemanticState::Loading));
+            assert!(popup.previews.is_empty());
+        });
+        cx.simulate_keystrokes("escape");
+        settle_import(&mut cx);
+        assert!(cx.debug_bounds("usage-popup").is_none());
+        assert!(
+            requests.try_recv().is_err(),
+            "closed popup requested usages"
+        );
+    }
+
+    #[gpui::test]
+    async fn java_lens_dismisses_on_source_edits_and_revocation(cx: &mut TestAppContext) {
+        use project::trusted_worktrees::PathTrust;
+
+        let mut cx = java_lens_with_usages(cx).await;
+        cx.update_buffer(|buffer, cx| buffer.edit([(0..0, "// edit\n")], None, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-popup").is_none());
+        cx.set_state("ˇclass A {\n  static int KEY;\n  int v = KEY;\n}");
+        settle_import(&mut cx);
+        click_java_lens(&mut cx);
+        assert!(cx.debug_bounds("usage-row-1").is_some());
+        cx.editor(|editor, _, cx| {
+            let project = editor.project().expect("project").read(cx);
+            let store = project.worktree_store().downgrade();
+            let tree = project.worktrees(cx).next().expect("tree").read(cx).id();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust store")
+                .update(cx, |trust, cx| {
+                    trust.restrict(store, [PathTrust::Worktree(tree)].into_iter().collect(), cx);
+                });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-popup").is_none());
+    }
+
+    async fn java_lens_with_usages(cx: &mut TestAppContext) -> EditorLspTestContext {
+        let mut cx = java_lens(cx, false).await;
+        settle_import(&mut cx);
+        let target = lsp::Uri::from_file_path(caller_path()).expect("target URI");
         let mut references =
             cx.set_request_handler::<lsp::request::References, _, _>(move |uri, params, _| {
                 let target = target.clone();
@@ -920,35 +1309,150 @@ mod tests {
                     Ok(Some(vec![usage(uri, 2, 10), usage(target, 1, 22)]))
                 }
             });
-        cx.set_state("ˇclass A {\n  static int KEY;\n  int v = KEY;\n}");
-        assert!(lenses.next().await.is_some());
-        cx.run_until_parked();
-        let lens = cx.debug_bounds("usage-lens-1-0").expect("Java field lens");
-        cx.simulate_click(lens.center(), Modifiers::none());
-        cx.run_until_parked();
+        click_java_lens(&mut cx);
         assert!(references.try_recv().is_ok());
         assert!(cx.debug_bounds("usage-row-1").is_some());
+        cx
+    }
+
+    fn assert_popup_cleared(popup: &Entity<UsagePopup>, cx: &mut EditorLspTestContext) {
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-popup").is_none());
+        cx.update(|_, cx| {
+            let popup = popup.read(cx);
+            assert!(popup.rows.is_empty() && popup.visible.is_empty());
+            assert!(popup.previews.is_empty() && popup.preview_tasks.is_empty());
+            assert!(popup.task.is_none());
+        });
+    }
+
+    fn make_target_private(popup: &Entity<UsagePopup>, cx: &mut EditorLspTestContext) {
+        cx.update(|_, cx| {
+            let state = popup.read(cx);
+            let tree = state.java.as_ref().expect("Java query").worktree_id();
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store
+                    .set_local_settings(
+                        tree,
+                        settings::LocalSettingsPath::InWorktree(
+                            util::rel_path::RelPath::from_unix_str(CALLER_DIRECTORY)
+                                .expect("target directory")
+                                .into(),
+                        ),
+                        settings::LocalSettingsKind::Settings,
+                        Some(r#"{"private_files":["**/Caller.java"]}"#),
+                        cx,
+                    )
+                    .expect("private target");
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn java_lens_clears_previews_when_target_becomes_private(cx: &mut TestAppContext) {
+        let mut cx = java_lens_with_usages(cx).await;
+        let popup = cx.editor(|editor, _, _| popup(editor).clone());
+        cx.update(|_, cx| assert!(popup.read(cx).previews.get(&0).is_some_and(Option::is_some)));
+        make_target_private(&popup, &mut cx);
+        assert_popup_cleared(&popup, &mut cx);
+    }
+
+    #[gpui::test]
+    async fn java_lens_cancels_delayed_results_on_privacy_change(cx: &mut TestAppContext) {
+        let mut cx = java_lens(cx, false).await;
+        settle_import(&mut cx);
+        cx.set_request_handler::<lsp::request::References, _, _>(|_, _, cx| async move {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            Ok(Some(vec![lsp::Location::new(
+                lsp::Uri::from_file_path(caller_path()).expect("target URI"),
+                lsp::Range::new(lsp::Position::new(1, 22), lsp::Position::new(1, 25)),
+            )]))
+        });
+        click_java_lens(&mut cx);
+        let popup = cx.editor(|editor, _, _| popup(editor).clone());
+        cx.update(|_, cx| assert!(popup.read(cx).task.is_some()));
+        make_target_private(&popup, &mut cx);
+        assert_popup_cleared(&popup, &mut cx);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        assert_popup_cleared(&popup, &mut cx);
+    }
+
+    #[gpui::test]
+    async fn java_lens_clears_previews_when_target_enters_nested_worktree(cx: &mut TestAppContext) {
+        let mut cx = java_lens_with_usages(cx).await;
+        let popup = cx.editor(|editor, _, _| popup(editor).clone());
+        let nested = cx
+            .update(|_, cx| {
+                let state = popup.read(cx);
+                assert!(state.previews.get(&0).is_some_and(Option::is_some));
+                let project = state.project.clone();
+                project.update(cx, |project, cx| {
+                    project.create_worktree(
+                        EditorLspTestContext::root_path().join(CALLER_DIRECTORY),
+                        true,
+                        cx,
+                    )
+                })
+            })
+            .await
+            .expect("nested worktree");
+        assert_popup_cleared(&popup, &mut cx);
+        cx.update(|_, cx| {
+            let project = popup.read(cx).project.clone();
+            project.update(cx, |project, cx| {
+                project.remove_worktree(nested.read(cx).id(), cx)
+            });
+        });
+        settle_import(&mut cx);
+        assert_popup_cleared(&popup, &mut cx);
+    }
+
+    #[gpui::test]
+    async fn java_lens_dismisses_after_same_length_target_edits(cx: &mut TestAppContext) {
+        let mut cx = java_lens_with_usages(cx).await;
+        let file = caller_path();
+        let (fs, buffer) = cx.editor(|editor, _, cx| {
+            editor
+                .project()
+                .expect("project")
+                .update(cx, |project, cx| {
+                    let path = project.find_project_path(&file, cx).expect("project file");
+                    (project.fs().clone(), project.open_buffer(path, cx))
+                })
+        });
+        let buffer = buffer.await.expect("caller");
+        cx.editor(|_, _, cx| {
+            buffer.update(cx, |buffer, cx| {
+                let start = CALLER.find("KEY").expect("identifier");
+                buffer.edit([(start..start + 3, "ALT")], None, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-popup").is_none());
+        drop(buffer);
+        click_java_lens(&mut cx);
+        assert!(cx.debug_bounds("usage-row-1").is_some());
+        fs.as_fake()
+            .insert_file(&file, CALLER.replace("KEY", "ALT").into_bytes())
+            .await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-popup").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_java_usage_refresh_and_mouse_navigation(cx: &mut TestAppContext) {
+        let mut cx = java_lens_with_usages(cx).await;
         cx.simulate_keystrokes("right");
         assert!(cx.debug_bounds("usage-row-1").is_none());
         cx.editor(|editor, _, cx| {
-            let popup = editor
-                .code_lens
-                .as_ref()
-                .and_then(|state| state.popup.as_ref())
-                .expect("filtered popup")
-                .read(cx);
+            let popup = popup(editor).read(cx);
             assert_eq!(popup.visible, [1]);
         });
         cx.simulate_keystrokes("left");
         let first = cx.debug_bounds("usage-row-0").expect("Caller.java");
         assert!(cx.debug_bounds("usage-row-1").is_some());
         cx.editor(|editor, _, cx| {
-            let popup = editor
-                .code_lens
-                .as_ref()
-                .and_then(|state| state.popup.as_ref())
-                .expect("popup")
-                .read(cx);
+            let popup = popup(editor).read(cx);
             let preview = popup
                 .previews
                 .get(&0)
@@ -970,7 +1474,7 @@ mod tests {
                 .expect("target buffer");
             assert_eq!(
                 buffer.read(cx).file().expect("file").path().as_unix_str(),
-                "dir/Caller.java"
+                "dir/clients/Caller.java"
             );
         });
     }

@@ -17,7 +17,8 @@ use workspace::Workspace;
 mod maven_panel;
 mod modal;
 
-pub use modal::{Rerun, ShowAttachModal, Spawn, TaskOverrides, TasksModal};
+pub use maven_panel::ToggleBuildPanel;
+pub use modal::{Rerun, ShowAttachModal, Spawn, TaskOverrides, TaskSelection, TasksModal};
 
 /// Inserts `new_task` (pretty-printed JSON object text) at the end of the top-level JSON
 /// array in the editor's buffer, creating the array if the buffer has none, and moves the
@@ -246,11 +247,11 @@ pub fn toggle_modal(
     cx: &mut Context<Workspace>,
 ) -> Task<()> {
     let task_store = workspace.project().read(cx).task_store().clone();
-    let workspace_handle = workspace.weak_handle();
     let can_open_modal = workspace
         .project()
         .read_with(cx, |project, _| !project.is_via_collab());
     if can_open_modal {
+        let selection = TaskSelection::capture(workspace, cx);
         let task_contexts = task_contexts(workspace, window, cx);
         cx.spawn_in(window, async move |workspace, cx| {
             let task_contexts = Arc::new(task_contexts.await);
@@ -264,7 +265,7 @@ pub fn toggle_modal(
                                 reveal_target: Some(target),
                             }),
                             true,
-                            workspace_handle,
+                            selection,
                             window,
                             cx,
                         )

@@ -31,6 +31,8 @@ mod new_process_modal;
 #[cfg(test)]
 mod persistence;
 #[cfg(test)]
+mod smart_step;
+#[cfg(test)]
 mod stack_frame_list;
 #[cfg(test)]
 mod variable_list;
@@ -55,6 +57,27 @@ pub async fn init_test_workspace(
     project: &Entity<Project>,
     cx: &mut TestAppContext,
 ) -> WindowHandle<MultiWorkspace> {
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    cx.update(|cx| {
+        let project = project.read(cx);
+        // Tests that installed a trust policy must retain their explicit grants and revocations.
+        if project.is_local()
+            && project.fs().is_fake()
+            && TrustedWorktrees::try_get_global(cx).is_none()
+        {
+            let store = project.worktree_store();
+            let roots = project
+                .visible_worktrees(cx)
+                .map(|tree| PathTrust::Worktree(tree.read(cx).id()))
+                .collect();
+            trusted_worktrees::init(Default::default(), cx);
+            TrustedWorktrees::try_get_global(cx)
+                .expect("fixture trust")
+                .update(cx, |trust, cx| {
+                    trust.trust(&store, roots, cx);
+                });
+        }
+    });
     let workspace_handle =
         cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
 

@@ -1,7 +1,7 @@
 use super::{DatabasePanel, orm_catalog};
 use database_core::MappingStatus;
 use editor::{
-    Editor, EditorEvent, SelectionEffects,
+    Editor, EditorEvent, SelectionEffects, TableNavigation as _,
     actions::{GoToPersistenceMapping, ShowPersistence},
     scroll::Autoscroll,
 };
@@ -23,8 +23,11 @@ use workspace::{Item, Workspace};
 pub(super) fn register(
     workspace: &mut Workspace,
     panel: &Entity<DatabasePanel>,
-    _: &mut Context<Workspace>,
+    cx: &mut Context<Workspace>,
 ) {
+    if !cx.has_global::<editor::TableNavigationProvider>() {
+        cx.set_global(editor::TableNavigationProvider(orm_catalog::navigation));
+    }
     let panel = panel.downgrade();
     // A late navigation must not replace a newer request at the same cursor position.
     let navigation = Rc::new(Cell::new(None));
@@ -267,6 +270,8 @@ struct PersistenceView {
     list_scroll: UniformListScrollHandle,
     detail_scroll: ScrollHandle,
     compact: bool,
+    #[cfg(feature = "test-support")]
+    reveal_bounds: Rc<Cell<Option<gpui::Bounds<Pixels>>>>,
 }
 
 impl PersistenceView {
@@ -371,6 +376,8 @@ impl PersistenceView {
             list_scroll: UniformListScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             compact: false,
+            #[cfg(feature = "test-support")]
+            reveal_bounds: Rc::default(),
         }
     }
 
@@ -897,7 +904,7 @@ impl PersistenceView {
         )
     }
 
-    fn mapping(&self, table: &Table, cx: &App) -> Div {
+    fn mapping(&self, index: &Arc<OrmIndex>, row: &Row, table: &Table, cx: &Context<Self>) -> Div {
         let status = self
             .panel
             .upgrade()
@@ -922,7 +929,20 @@ impl PersistenceView {
         .flatten()
         .collect::<Vec<_>>()
         .join(".");
-        v_flex()
+        let target = self
+            .panel
+            .upgrade()
+            .filter(|_| {
+                status == MappingStatus::Matched
+                    && table.explicit
+                    && !index.incomplete
+                    && !matches!(
+                        row.confidence,
+                        Confidence::Ambiguous | Confidence::Unresolved
+                    )
+            })
+            .and_then(|panel| orm_catalog::Navigator::capture(&panel, cx));
+        let mut block = v_flex()
             .w_full()
             .min_w_0()
             .gap_1()
@@ -941,38 +961,110 @@ impl PersistenceView {
                     })),
             )
             .child(Label::new(name).buffer_font(cx).size(LabelSize::Small))
-            .child(muted(message).color(color))
+            .child(muted(message).color(color));
+        if let Some(navigator) = target {
+            if !navigator.contains(table, cx) {
+                return block.child(muted(ui::t("Object is outside the loaded tree")));
+            }
+            let view = cx.weak_entity();
+            let entry = self.matches.get(self.selected).copied();
+            let snapshot = Arc::downgrade(index);
+            let table = table.clone();
+            let button = Button::new("persistence-reveal-table", ui::t("Show in Database"))
+                .start_icon(Icon::new(IconName::Database).size(IconSize::Small))
+                .label_size(LabelSize::Small)
+                .color(Color::Accent)
+                .tab_index(0_isize)
+                .aria_label(ui::t("Show in Database"))
+                .on_click(move |_, window, cx| {
+                    let Some(view) = view.upgrade() else {
+                        return;
+                    };
+                    let current = view.read(cx);
+                    if !current.workspace.upgrade().is_some_and(|owner| {
+                        owner
+                            .read(cx)
+                            .active_item_as::<PersistenceView>(cx)
+                            .as_ref()
+                            == Some(&view)
+                    }) || current.matches.get(current.selected).copied() != entry
+                        || !current
+                            .current(cx)
+                            .is_some_and(|index| snapshot.ptr_eq(&Arc::downgrade(index)))
+                    {
+                        return;
+                    }
+                    let revealed = navigator.reveal(&table, window, cx);
+                    view.update(cx, |view, cx| {
+                        view.error = (!revealed).then(|| {
+                            ui::t("Database metadata changed. Select the mapping again.").to_owned()
+                        });
+                        cx.notify();
+                    });
+                });
+            #[cfg(feature = "test-support")]
+            let button = {
+                let hit = self.reveal_bounds.clone();
+                div().relative().child(button).child(
+                    canvas(move |bounds, _, _| hit.set(Some(bounds)), |_, _, _, _| ())
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                )
+            };
+            block = block.child(h_flex().child(button));
+        }
+        block
     }
 
     fn link(&self, index: &Arc<OrmIndex>, site: &Site, number: usize, cx: &Context<Self>) -> Div {
-        let label = format!("{}  ·  {}", file_location(site), site.module);
+        let file = file_location(site);
+        let full = format!("{file}  ·  {}", site.module);
         let tooltip = format!(
             "{}  ·  {}\n{}",
             ui::t("Open source"),
-            label,
+            full,
             site.path.display()
         );
+        let label = if self.compact { file } else { full };
+        let module = site.module.clone();
         let snapshot = Arc::downgrade(index);
         let site = site.clone();
         let row = self.matches.get(self.selected).copied();
-        h_flex().w_full().min_w_0().child(
-            Button::new(("persistence-location", number), label)
-                .label_size(LabelSize::Small)
-                .color(Color::Accent)
-                .start_icon(Icon::new(IconName::FileCode).size(IconSize::Small))
-                .end_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::XSmall))
-                .truncate(true)
-                .tab_index(0_isize)
-                .aria_label(tooltip.clone())
-                .tooltip(Tooltip::text(tooltip))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    if let Some(index) = snapshot.upgrade()
-                        && view.matches.get(view.selected).copied() == row
-                    {
-                        view.open(index, &site, window, cx);
-                    }
-                })),
-        )
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .child(
+                Button::new(("persistence-location", number), label)
+                    .label_size(LabelSize::Small)
+                    .color(Color::Accent)
+                    .start_icon(Icon::new(IconName::FileCode).size(IconSize::Small))
+                    .when(!self.compact, |button| {
+                        button.end_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::XSmall))
+                    })
+                    .truncate(true)
+                    .tab_index(0_isize)
+                    .aria_label(tooltip.clone())
+                    .tooltip(Tooltip::text(tooltip))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        if let Some(index) = snapshot.upgrade()
+                            && view.matches.get(view.selected).copied() == row
+                        {
+                            view.open(index, &site, window, cx);
+                        }
+                    })),
+            )
+            .when(self.compact, |links| {
+                links.child(
+                    div()
+                        .pl_1()
+                        .min_w_0()
+                        .max_w_full()
+                        .child(muted(module).truncate_middle()),
+                )
+            })
     }
 
     fn detail(
@@ -1012,7 +1104,7 @@ impl PersistenceView {
                     }),
             )
             .when_some(row.table.as_ref(), |this, table| {
-                this.child(self.mapping(table, cx))
+                this.child(self.mapping(index, row, table, cx))
             })
             .when_some(row.sql.as_ref(), |this, sql| {
                 this.child(
@@ -1166,6 +1258,8 @@ impl PersistenceView {
 
 impl Render for PersistenceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "test-support")]
+        self.reveal_bounds.set(None);
         let compact = self.compact;
         let owner = cx.entity();
         let mut root = v_flex()
@@ -1309,8 +1403,107 @@ pub fn compact(workspace: &Workspace, cx: &App) -> Option<bool> {
     Some(item.read(cx).compact)
 }
 
+#[cfg(feature = "test-support")]
+pub struct MappingFixture {
+    panel: Entity<DatabasePanel>,
+    source: database_core::Source,
+}
+
+#[cfg(feature = "test-support")]
+impl MappingFixture {
+    pub fn connect(
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<Self> {
+        use anyhow::{Context as _, ensure};
+        let home = paths::home_dir();
+        let file = home.join("customers.sqlite");
+        ensure!(
+            home.parent()
+                .and_then(std::path::Path::file_name)
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("luma-spring-visual-"))
+                && file.canonicalize()? == file
+                && file.is_file()
+                && file.metadata()?.len() < 256 * 1024,
+            "Expected an isolated mapping fixture"
+        );
+        let panel = workspace
+            .read(cx)
+            .panel::<DatabasePanel>(cx)
+            .context("Database panel")?;
+        let source = database_core::Source {
+            id: uuid::Uuid::new_v4(),
+            name: "CRM".into(),
+            engine: database_core::Engine::Sqlite,
+            route: Default::default(),
+            database: file.to_str().context("Fixture path")?.to_owned(),
+            host: String::new(),
+            port: 0,
+            user: String::new(),
+            tls: false.into(),
+            ca_cert: String::new(),
+            read_only: true,
+            production: false,
+        };
+        panel.update(cx, |panel, cx| {
+            ensure!(
+                !panel.loading && panel.sources.is_empty() && panel.connections.is_empty(),
+                "Expected empty fixture panel"
+            );
+            panel.sources.push(super::Saved {
+                source: source.clone(),
+                credential: false,
+                group: String::new(),
+            });
+            panel.connect(source.clone(), String::new(), 0, window, cx);
+            anyhow::Ok(())
+        })?;
+        Ok(Self { panel, source })
+    }
+
+    pub fn ready(&self, cx: &App) -> anyhow::Result<bool> {
+        let panel = self.panel.read(cx);
+        anyhow::ensure!(
+            !matches!(panel.status, Some((_, Color::Error))),
+            "Could not load fixture"
+        );
+        Ok(orm_catalog::check(panel, None, None, "customers", None, cx) == MappingStatus::Matched)
+    }
+
+    pub fn describe(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<(String, String)>>> {
+        DatabasePanel::columns(
+            self.panel.clone(),
+            self.source.clone(),
+            "customers".to_owned(),
+            window,
+            cx,
+        )
+    }
+
+    pub fn reveal_bounds(&self, workspace: &Workspace, cx: &App) -> Option<gpui::Bounds<Pixels>> {
+        workspace
+            .active_item_as::<PersistenceView>(cx)?
+            .read(cx)
+            .reveal_bounds
+            .get()
+    }
+
+    pub fn disconnect(&self, cx: &mut App) {
+        self.panel.update(cx, |panel, cx| {
+            panel.disconnect(self.source.id);
+            cx.notify();
+        });
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use gpui::{TestAppContext, VisualTestContext, size};
     use project::trusted_worktrees::{self, PathTrust};
@@ -1346,7 +1539,9 @@ mod tests {
         }
     }
 
-    async fn workspace(cx: &mut TestAppContext) -> (Entity<Workspace>, &mut VisualTestContext) {
+    pub(crate) async fn workspace(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, &mut VisualTestContext) {
         cx.update(|cx| {
             let settings = settings::SettingsStore::test(cx);
             cx.set_global(settings);

@@ -55,6 +55,21 @@ For a release build:
 cargo run --locked --release -p zed --bin zed
 ```
 
+To build a smaller local executable using the macOS bundle's optimization settings, run
+
+```sh
+node script/stage-mac-runtime.mjs --build
+target/luma-runtime/zed
+```
+
+This uses the [Cargo profile](https://doc.rust-lang.org/cargo/reference/profiles.html) in `.cargo/bundle-config.toml`. The editor, language, project and GPUI crates keep optimization level 3. The script reads the executable location from [Cargo's build messages](https://doc.rust-lang.org/cargo/reference/external-tools.html#json-messages), so a custom target directory also relocates `luma-runtime`. To stage a regular release you already built, omit `--build` or pass explicit input and output paths.
+
+The staging command removes local symbols from the copy, verifies the Mach-O build UUID and checks the linker signature when present. Repeating the command keeps an identical executable in place. It accepts linker output before application signing. Keep the original Cargo output and its object files for debugging. See [Apple’s guide to matching debug symbols to builds](https://developer.apple.com/documentation/xcode/building-your-app-to-include-debugging-information).
+
+The local release install path in `script/bundle-mac -i` also stages the editor before bundle signing. Distribution builds keep their existing debug symbol extraction and signing steps.
+
+To measure first launches, run `node script/stage-mac-runtime.mjs --build --startup-probe` and then `node script/bench-search.mjs --release --mixed --desktop-only --local-runtime --rounds 5 --fresh-executable <commit>` with the default target directory. Each run creates a fresh executable outside the writable test profile before starting the clock. Omit `--fresh-executable` to reuse the binary with a new profile per process. The probe draws a hidden workspace and checks editor input. macOS file caches remain enabled. Rebuild without `--startup-probe` for everyday use.
+
 And to run the tests:
 
 ```sh
@@ -120,7 +135,7 @@ If you have matching debug symbols, use them to resolve the addresses in the pro
 ### During the incident
 
 - Run `sample <pid> 10 -f luma-sample.txt` (use the process ID for the Luma channel you are profiling).
-- Get the exact build: type {#action zed::About} in the command palette and copy the version and commit.
+- To identify the exact build, run {#action zed::About} from **Find Action** and copy the version and commit.
 
 Keep `luma-sample.txt` alongside the exact version and commit.
 

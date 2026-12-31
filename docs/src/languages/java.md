@@ -7,9 +7,12 @@ description: "Configure Java language support in Luma, including language server
 
 [Java 开发操作手册（中文）](./java-guide.zh-CN.md)按使用场景列出 20 项功能的入口、操作步骤和排查方法。
 
+Press {#kb search::FindAction} to find an action by name in the current editor.
+After [importing the project](#java-project-import), you can [run a main class](#run-a-java-application) directly from its source file.
+
 Luma uses these components for Java.
 
-- Zed Java: [zed-extensions/java](https://github.com/zed-extensions/java)
+- [Java language extension](https://github.com/zed-extensions/java)
 - Tree-sitter: [tree-sitter/tree-sitter-java](https://github.com/tree-sitter/tree-sitter-java)
 - Language Server: [eclipse-jdtls/eclipse.jdt.ls](https://github.com/eclipse-jdtls/eclipse.jdt.ls)
 
@@ -79,11 +82,30 @@ On macOS and Linux, register the [Java stdio adapter](https://github.com/Refinex
 
 在已保存的 Java 文件中，把光标放到符号上，执行「显示 Java 上下文」。先核对来源、位置和候选关系，再点「添加到智能体草稿」。草稿不会自动发送。外部工具需要单独批准连接，切换项目或更换客户端时请先停止共享。查看已添加的 JSON 时可点击折叠标记展开。
 
+## Move Java statements and declarations {#java-structured-editing}
+
+Place the caret inside a call and press {#kb editor::MoveStatementUp} or
+{#kb editor::MoveStatementDown}. A multiline call moves as one statement.
+On a method declaration, the same commands move the method with its Javadoc
+and annotations. To move individual lines, use {#kb editor::MoveLineUp} or
+{#kb editor::MoveLineDown}.
+
+Moving into a single-statement branch can add braces. When a new block is
+needed, these commands and {#kb editor::CompleteStatement} read the file's
+`ij_java_brace_style` from EditorConfig. Check the resulting scope and
+execution order. One undo restores the edit and your selections. If the
+Java parser is still loading or the selection crosses unrelated scopes,
+the structural command leaves the text alone.
+
+With multiple selections, {#kb editor::ToggleCase} switches all of them
+in the same direction. A caret with no selection acts on its word.
+Java escape sequences keep their spelling.
+
 ## Java navigation and usages {#java-navigation-and-usages}
 
 Open the top-level folder of a trusted local project and wait for JDT LS
 to import its modules. Place the cursor on a Java symbol and open the
-editor context menu or the command palette.
+editor context menu or **Find Action**.
 
 | Action                                     | What you can do                                                                                                         |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
@@ -95,30 +117,76 @@ editor context menu or the command palette.
 | Toggle Project Symbols                     | Search for workspace symbols and library classes returned by the server.                                                |
 | Rename                                     | Request a semantic rename. Review the affected files before saving.                                                     |
 
+### Navigate to a parent or an override {#java-method-hierarchy}
+
+Press {#kb java::GoToSuper} on a class, a method name or inside a method.
+On a call inside a method, this follows the enclosing declaration. Use
+{#kb editor::GoToDefinition} to follow the call itself. A single verified
+parent opens directly. If both an interface and a base class declare the
+method, choose the declaration you need. Use **Back** to return to the
+original caret.
+
+Press {#kb java::ShowMethodHierarchy} to see the methods above and below the
+current declaration. Filter by name, package or path. Use **Parent Methods**
+or **Implementations** to follow one direction. Tab expands the selected
+declaration and Shift+Tab returns to the previous level. Enter or F4 opens
+the selection. Esc closes the list or cancels a pending lookup.
+
+A class that only inherits a method can connect two declarations without
+being an override itself. To inspect those types, choose **Show Supertypes**
+or **Show Subtypes**. Private and static methods do not participate in
+overriding. If only part of the hierarchy is available, review individual
+candidates. Reopen the hierarchy after editing a source or changing modules.
+
+### Trace a value through a static call
+
+Wait for JDT to finish importing your trusted local project. Place the caret
+on a local variable or parameter and choose **Value Sources** or **Value Uses**.
+Follow the argument into the called static method, then follow its return value
+back to the corresponding call. Filter by method or file path. Press `Enter`
+to open the selected expression.
+
+A trace can follow a chain of declared module dependencies one call at a time.
+Production code cannot follow a test-only dependency. A missing source root,
+ambiguous binding, generated file or unresolved project import can stop the
+trace. If you edit a file or refresh the model, run the trace again.
+See [Finding and navigating](../finding-navigating.md#trace-values-inside-a-method).
+
 ### Inspect usages while editing {#inspect-java-usages}
 
-Choose **Project** for locations inside the current worktree or **Libraries**
-for JDT class locations. The list shows the file, position, path and module
-when ownership is unambiguous. Use the arrow keys to switch scopes or
-select a row. Press Enter or click a row to open it. Luma loads the target
-file on demand.
+In the Java Usages list, press R for references or I for implementations.
+Use Left and Right to switch scope. **Project** groups production, test and
+unclassified sources. If source roots disagree, Luma leaves the scope
+unclassified. **Libraries** lists JDT class locations. Press Enter on a group
+to expand or collapse it. On a result, press Space to preview the source and
+Enter or F4 to open it.
 
-The panel tracks the original symbol position as files change. It groups
-consecutive edits and refreshes while visible. After replacing the symbol
-or restarting JDT LS, place the cursor on the declaration and run the
-search again. **Partial results** means some locations fell outside the
-worktree or could not be validated. An empty list cannot rule out framework
-callbacks, tests, reflection, injection or generated callers.
+The panel tracks the original symbol as files change. It discards outdated
+locations and waits for JDT LS to confirm build changes before querying
+again. Press Escape to cancel a query and F5 to retry. After replacing the
+symbol or restarting JDT LS, run the search again from the declaration.
+**Partial results** can indicate an incomplete classpath, missing project
+metadata or omitted locations. A single partial result still requires
+confirmation in the Code Lens popup. An empty list cannot rule out framework
+callbacks, reflection, injection or generated callers.
 
 ### Navigate library sources {#java-library-sources}
 
-JDT LS supplies the class location and source attachment. Luma opens
-attached sources in a read-only tab. You can search for uses or explore
-types from the tab. The class handle remains local to the issuing server.
-Library navigation, the Java usages dock and the type picker require an
-unshared local project. If a class cannot open, check the imported
-classpath and attach a matching source JAR or install a JDK with
-`src.zip`. Reload the project and follow the definition again.
+Place the caret on a reference and press {#kb editor::GoToDefinition}.
+When JDT LS identifies a local source attachment, Luma opens it in a
+read-only tab. You can search for uses or explore types from that tab.
+
+When a dependency has no source attachment, Luma can display a read-only
+**Compiled declaration** from the class file in the imported JAR. This view
+shows signatures and type relationships. It omits method bodies and constant
+values. If a member name matches several overloads, navigation stops at the
+type. Press {#kb pane::GoBack} to return to the reference, then start
+**Find Java Usages** there. Use {#kb pane::GoForward} to revisit the tab.
+
+Use a trusted, unshared local project. If the dependency or target Java
+version is ambiguous, check the classpath in **Project Structure → Libraries**.
+Attach a matching source JAR or install a JDK with `src.zip` to inspect
+implementations. After reloading, follow the reference again.
 
 Luma disables decompiled-reference search and automatic Maven and Eclipse
 source downloads by default. It checks for an attachment before requesting
@@ -169,11 +237,38 @@ keeps generated Eclipse metadata in the server workspace. An explicit
 launcher argument takes precedence. Existing project descriptors remain in
 place. For a custom launcher, set the equivalent JVM option yourself if needed.
 
+## Go to related symbols {#java-related}
+
+In a trusted, local, unshared project, wait for Java import to finish and
+save the file. Place the caret on a declaration and press {#kb java::GoToRelated}.
+You can also choose **Navigate → Go to Related Symbol** or use the editor
+context menu.
+
+- On a Spring injection point, follow the matching Bean definitions. From a
+  Bean declaration, look up its injection sites.
+- On a request mapping or a controller method, switch between the handler,
+  inherited interface method and mapping annotation.
+- On a property key in YAML or a properties file, find Java bindings and
+  other definitions. From the Java field, follow the same links back.
+- On a MyBatis method or XML statement ID, navigate between the declaration
+  and mapping. Entity fields can also lead to a
+  [cached database column](../database.md#java-mapping-cache).
+
+A single verified result opens directly. If there are alternatives, uncertain
+matches or partial results, filter by symbol, module or file. Check the
+owning module and line before pressing Enter. Use **Back** to return.
+Esc cancels a pending lookup or closes the list.
+
+Spring links use the [Spring Tools](#spring-tools) index.
+[Persistence mappings](#java-persistence) use the local JDK reader.
+The lookup does not start your application, send HTTP requests or run SQL.
+If the index, source or active database changes, run the command again.
+
 ## Explore Java persistence mappings {#java-persistence}
 
 Save the Java or XML file in a trusted local project. Wait for JDT LS to import
 the modules. Choose **Java Persistence** in the editor menu or run
-`java::ShowPersistence` from the command palette. You can explore the mappings
+`java::ShowPersistence` from **Find Action**. You can explore the mappings
 without a database connection.
 
 - Select **Entity** to see a JPA type and its table. **Attribute** shows the
@@ -284,8 +379,12 @@ and MapStruct, check for
 Save your files and wait for JDT LS to finish importing the project.
 Refactoring requires a trusted, local, unshared worktree. Open a Java source
 file and choose **Java Refactoring** from the context menu or run
-`java::Refactor` from the command palette. For a rename, use **Rename**
+`java::Refactor` from **Find Action**. For a rename, use **Rename**
 on the symbol, type its new name, and press Enter to open the preview.
+
+Choose **Code → Generate…** ({#kb java::Generate}) to generate members. JDT LS can offer constructors, accessors, method overrides, `equals` and `hashCode`, `toString`, or methods that delegate to a field. In a selection list, press `Space` to toggle a member. Review the diff before choosing **Apply and save**, especially when a method already exists.
+
+Use {#kb editor::RefactorThis} to choose a refactoring. You can also request an operation directly with {#kb java::ExtractMethod} for an extraction, {#kb java::ChangeSignature} for a signature change or {#kb java::Inline} for inlining. If the selection is ambiguous, choose a candidate. If no matching operation is available, adjust the selection and try again.
 
 JDT LS supplies the operations for the current symbol, selection, and
 diagnostics. The available choices depend on the server and project.
@@ -300,19 +399,27 @@ diagnostics. The available choices depend on the server and project.
 | Generate constructors, accessors, or overrides         | Select the class or field. Select the required constructor and members when prompted.                         |
 | Implement methods, change a type, or organize imports  | Use a matching diagnostic or source action supplied by JDT LS.                                                |
 
-For a signature change, keep the original number on each existing parameter.
-For example, `#2 String name, #1 int id, boolean verbose = false` swaps two
-parameters and supplies a default for the added argument. Removing a numbered
-entry requests removal of that parameter. Review every affected caller.
+In **Change Signature**, edit the parameter table. Select a row and press
+`Alt+Up` or `Alt+Down` to move it. Luma keeps the original argument
+associated with that row. To add a parameter, click **+** or press
+`Alt+Insert`. For a new `boolean verbose` parameter, enter `false` under
+**Call site default** to pass `false` at existing calls. Use `Tab` to move
+between fields. Check the signature preview and the edits at each caller.
 
 ### Review and undo a change {#java-refactoring-preview}
 
 Use the file picker or the Left and Right arrows to review each change.
-The preview includes file operations, module names when available, and
-text differences. Press Escape to cancel. **Apply and save** writes the
-entire set of changes. The dialog checks file versions, permissions, and
-destinations again before saving. If an input has changed, request a new
-preview. Close a file before an operation that would delete it.
+Press `Tab` to inspect the affected modules, files, and related tests.
+Select a test to see the static call path. Test discovery checks the
+module, class, method, and declaration. You still need to run the test
+to get a result.
+
+Press `Escape` to cancel. **Apply and save** writes the entire set of
+changes. Luma rechecks file versions, permissions, the Git checkout, and
+destinations before saving. Closing the last editor for a file that was
+open in the preview also invalidates the changes. Use **Refresh preview**
+when available, then review the new result before confirming. Close a
+file before requesting an operation that deletes it.
 
 To reverse the last successful refactoring in this project session, run
 `java::UndoRefactoring` and review **Undo and save**. The reversal includes
@@ -338,7 +445,7 @@ and 32 MiB of original text per preview.
 ## Inspect JVM bytecode and recordings {#jvm-intelligence}
 
 Open a trusted, local, unshared folder and run `jvm::ShowJvmIntelligence`
-from the command palette. In the Java editor, choose **JVM Intelligence**
+from **Find Action**. In the Java editor, choose **JVM Intelligence**
 from the context menu. Use **Files → Open file…** for an existing artifact
 inside the worktree. Keep dumps in a local folder outside version control.
 Luma rejects private, excluded and linked paths.
@@ -405,42 +512,31 @@ does not enable production Spring support.
 
 ### Connect Spring Tools {#connect-spring-tools}
 
-1. Install [Spring Boot Tools](https://open-vsx.org/extension/VMware/vscode-spring-boot)
-   from a source you trust. Keep the language server's executable JAR and
-   the adjacent `lib` directory together outside your worktrees. Luma was
-   tested with the server distributed in version 2.5.0.
-2. In **JDK Manager**, choose a JDK 21 or newer for **Spring Tools**.
-   If you leave this unset, Luma looks for a compatible local installation.
-   JDT LS keeps its own JDK 25, and your modules keep their project JDKs.
-3. Run `spring::SelectSpringLanguageServer` in the command palette and
-   select the `spring-boot-language-server-…-exec.jar` file.
-   Selecting this file authorizes Luma to run it for trusted Spring
-   projects. Only choose a distribution you trust.
+1. Get the [Spring Boot language server](https://github.com/spring-projects/spring-tools/wiki/Developer-Manual-Integrate-Language-Server-Into-Client)
+   from a trusted Spring Tools distribution. Keep its executable JAR and
+   adjacent `lib` directory together outside your workspace.
+2. Open **Project Structure → Build tools → Language services**.
+   Select a JDK 21 or newer for **Spring Tools**, or let Luma find a
+   compatible installation. The language server has its own JDK.
+   JDT LS and the application keep their separate JDK selections.
+3. Under **Spring Tools JAR (user)**, click **Choose trusted JAR…**
+   and select `spring-boot-language-server-…-exec.jar`. Review the
+   path and choose **Apply**. This allows Luma to run that executable
+   in trusted Spring projects on this computer. **Discard Changes** cancels
+   your edits. Use **Clear binding** and **Apply** to disconnect the server.
+4. Open a Java file in a Spring module. After the import completes,
+   check the service status or open **Spring Beans**.
 
-You can also set an absolute path in your **user** settings. The following
-example uses a placeholder installation directory. Project settings
-cannot select this executable.
-
-```json [settings]
-{
-  "lsp": {
-    "spring-boot": {
-      "settings": {
-        "server_jar": "/opt/spring-tools/language-server/spring-boot-language-server-2.5.0-SNAPSHOT-exec.jar"
-      }
-    }
-  }
-}
-```
-
-To disconnect Spring Tools, remove `server_jar` from your user settings.
-If the service stops responding, use `spring::RestartSpringLanguageServer`.
-A restart sends the latest imported module classpaths to a new service
-instance. A build file change may need a JDT LS project reload first.
+The shortcut action {#action spring::SelectSpringLanguageServer} saves
+your selection immediately. A project cannot set the executable path.
+If the service stops responding, use **Restart service** in Project Structure
+or {#action spring::RestartSpringLanguageServer}. After a build file
+change, reload the Java project first so the new service receives the
+updated module classpaths.
 
 ### Navigate beans and injection points {#spring-bean-navigation}
 
-Use the Java context menu or the command palette.
+Use the Java context menu or **Find Action**.
 
 | Action                         | Result                                                                                                            |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
@@ -466,7 +562,7 @@ affected module if its generated classes or metadata are missing.
 In a trusted local workspace, place the cursor on a bean declaration,
 an injection point or a `@Bean` method name and choose **Spring Bean Graph**
 from the Java context menu. You can also run `spring::ShowSpringBeanGraph`
-from the command palette. If the selection has no unique match, select a
+from **Find Action**. If the selection has no unique match, select a
 bean in the explorer.
 
 Arrows point **from the consumer to a candidate dependency**. Select a
@@ -490,9 +586,15 @@ also link to the declaring configuration when Spring Tools reports it.
 
 Choose **Simulate conditions** to try Spring profiles such as `dev,local`
 and simple non-sensitive properties such as `feature.enabled=true`.
-Choose **Apply** to compare the eligible and excluded candidates. Omitted
-inputs remain unknown. **Reset** clears the simulation. This view does not
-read your environment, edit configuration files or change a running service.
+Use `!legacy.mode` to simulate an absent key. An empty assignment such as
+`legacy.mode=` means the key exists. An omitted key stays unknown.
+
+Choose **Apply** to compare the candidates. For a
+[boolean property condition](https://docs.spring.io/spring-boot/api/java/org/springframework/boot/autoconfigure/condition/ConditionalOnBooleanProperty.html),
+each named key must equal the requested boolean, which defaults to true.
+Only an explicitly absent key uses `matchIfMissing`. **Reset** clears the
+simulation. This view does not read your environment, edit configuration
+files or change a running service.
 
 The graph uses the current static Spring Tools index and JDT member ranges.
 It can identify an indexed auto-configuration class or a `FactoryBean`
@@ -505,7 +607,7 @@ after a build or a project import if dependencies are missing.
 
 [Connect Spring Tools](#connect-spring-tools) in a trusted local workspace and
 save your changes. Choose **REST Endpoint Explorer** in the Java context menu
-or run `spring::ShowSpringEndpoints` from the command palette.
+or run `spring::ShowSpringEndpoints` from **Find Action**.
 
 - Start on a handler, mapping annotation, interface method or class path to
   find its endpoints. When several handlers share a declaration, choose a
@@ -610,7 +712,7 @@ suggestions may still work.
 Open a trusted local Spring project, wait for the Java and Spring Tools
 imports to finish, and save your changes. In a Java file or an application
 configuration file, choose **Microservices Explorer** from the context
-menu. The command palette action is `spring::ShowMicroservices`.
+menu. In **Find Action**, run `spring::ShowMicroservices`.
 
 Search by service name, Java caller, path or HTTP method. Use the module,
 kind and source filters together. Press Enter to open a row's source.
@@ -631,8 +733,9 @@ references to that declaration.
   **Build dependencies** shows libraries identified on the production
   classpath. A client configured with a direct URL bypasses lookup by
   service name. The URL itself is withheld.
-- **Launch configurations** links to application entry points. Use
-  [Spring Boot Dashboard](#spring-boot-dashboard) to manage the services.
+- **Launch configurations** links to application entry points. When a
+  row identifies a local Boot application, open it in
+  [Services](#spring-boot-dashboard) to select the module without starting it.
 
 Enter comma-separated Spring profiles and apply them to compare static
 targets. This leaves application launch profiles and Maven profiles
@@ -656,37 +759,45 @@ scope or access limits. It does not establish that the service is offline.
 Switching selections or losing project trust clears the snapshot. Static
 matches remain independent of these observations.
 
-### Run services in the Spring Boot Dashboard {#spring-boot-dashboard}
+### Run Spring Boot applications in Services {#spring-boot-dashboard}
 
-[Connect Spring Tools](#connect-spring-tools), open a Java file and wait for
-project import. In a trusted, local, unshared workspace, run
-`spring::ShowBootDashboard` from the command palette. The dashboard lists
-Boot applications that Spring Tools identifies and JDT confirms have a
-runnable main method. If a service is missing, save your changes, check
-the module's build output and refresh the dashboard.
+Open the main class and press {#kb spring::ShowBootDashboard}, or choose
+**View → Tool Windows → Services**. The tool window keeps your editor
+open. It lists applications in trusted, unshared local projects where
+Spring Tools identifies the Boot entry point and JDT LS confirms the
+main method. If you have not [connected Spring Tools](#connect-spring-tools),
+choose **Java Application…** to run a Java main class directly.
 
-1. Choose an application and select the runtime. The JDK selector inherits
-   the run, module or project JDK from [JDK Manager](#jdk-manager). You can
-   choose a different application JDK for this configuration.
-2. Enter comma-separated Spring profiles, a worktree-relative working
-   directory and a server port. Leave the port empty to use the application's
-   settings or enter `0` to request a free port. The default directory is the
-   module directory.
-3. Enter JVM and program arguments as separate JSON arrays of strings, such
-   as `["-Xmx512m"]` and `["--spring.application.name=orders"]`. Enter one
-   environment variable per line. A name alone inherits the value. A
-   `NAME=value` assignment lasts for the current project session.
-4. Choose **Run** or **Debug**. For debugging, first
-   [install the Java debug tools](#debugging) and restart JDT LS. Use
-   the standard debugger panel for breakpoints, watches and stepping.
-5. Open **Logs** for the selected instance. To run the same application
-   twice, save a copy with another name and a different or random port.
-   **Stop** ends the selected launch. After an error, review its exit status
-   and recent logs, adjust the configuration and launch it again.
+1. Select the application and check its module. Choose **Java**, **Maven**
+   or **Gradle**. For Java launches, you can also edit **Active profiles**
+   and **Server port** in **Run → Java Application…** for a detected Boot
+   entry point. Pick the saved configuration on the main toolbar to run it
+   even when you are editing a different module.
+2. Choose the application JDK or keep the inherited selection from
+   [Project Structure](#jdk-manager). Enter profiles separated by commas,
+   such as `dev,local`. Leave the working directory empty to use the module
+   directory, or enter a path relative to the workspace root. Leave the
+   port empty to use the application's settings, or enter `0` for a free port.
+3. Enter JVM options such as `-Xmx512m -Djava.awt.headless=true` and
+   program arguments such as `--spring.application.name=orders` in their
+   respective fields. Quote individual arguments that contain spaces.
+   Enter one environment variable per line. A name alone inherits the
+   value. A `NAME=value` assignment lasts for the current project session.
+4. Choose **Run** or **Debug** and inspect **Logs**. Debugging requires
+   the [Java debug tools](#debugging). You can restart a running debug
+   session with {#kb debugger::RerunSession} in **Debug**, even before the first breakpoint.
+5. To run a second instance, save a copy with another name and a different
+   or random port. **Restart** replaces the selected instance. **Stop**
+   ends that instance. Review its exit status and logs after an error.
 
-Use the arrow keys to select a service and switch between the configuration
-and logs. Luma keeps up to 1,500 lines per instance in memory. Logs can
-contain application data. Review them before sharing.
+With the service list focused, press Up or Down to select an instance,
+Left for its configuration, Right for logs and {#kb spring::OpenServiceSource}
+to open the main method. Use {#kb spring::RerunService} to run it again.
+Press Enter to edit an idle configuration. Tab moves between fields and
+Escape returns to the list. Your draft survives reindexing of the same
+application. Revoking project trust stops the services and clears drafts.
+Luma keeps up to 1,500 log lines per instance in memory. Review logs for
+application data before sharing them.
 
 | Runtime | How Luma launches the application                                                                                                                                                                                                                                                                                                  |
 | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -699,10 +810,11 @@ the [Maven panel](#maven-projects). Build scripts and plugins can execute
 project code. Review them before trusting a workspace.
 
 **Save** stores a local configuration for this project under
-`spring-boot` in Luma's configuration directory. Compatible Java launch
-entries from the worktree's debug configurations appear with an `IDE ·`
-prefix. Change the name to save a local copy. Luma leaves the original
-configuration and build files intact.
+`spring-boot` in Luma's configuration directory. Services also lists
+project Java configurations whose module and launch options can be
+represented in full. Edit other configurations in **Java Application…**.
+To customize a project entry locally, change its name before saving.
+The original configuration and build files stay intact.
 
 Saved configurations keep environment variable names. Re-enter session
 values after reopening the project. Luma saves a limited set of ordinary
@@ -732,8 +844,14 @@ that do not end in `/health` are unsupported.
 Open the folder that owns `settings.gradle` or `settings.gradle.kts`. For a
 single project you can open the folder containing its build script. In a
 workspace with several builds, focus a file inside the one you want to
-inspect. Run `gradle::ShowGradleProjects` from the command palette, or
+inspect. Run `gradle::ShowGradleProjects` from **Find Action**, or
 choose **Gradle Projects** from a build script's context menu.
+
+When you reopen a trusted workspace, **Last sync · Read only** lets you
+search modules, source sets and dependencies without starting Gradle.
+If several composites include the same build, choose its owner by the
+full root path. Follow a project dependency to filter the list to that
+module. Choose **Refresh Gradle project** to load tasks and tests.
 
 Check the build root and executable before approving the import. Gradle
 evaluates the project's configuration, including plugins and build logic.
@@ -743,6 +861,20 @@ Only approve builds you trust. Imports and tasks run in local, unshared
 worktrees.
 
 ### Inspect a build {#gradle-build-model}
+
+For a [composite build](https://docs.gradle.org/current/userguide/composite_builds.html),
+open the common workspace folder that contains the main and included builds.
+Start the import from the main settings file. Luma uses Gradle 8.3 or newer
+to identify each participant. In **All builds**, select the main build or
+an included build by its Gradle path. The folder name beside the path helps
+when the settings script has renamed a build.
+
+For example, `:north:core:test` and `:south:core:test` can refer to different
+test suites with the same class names. Choose the full task path. To see
+which local project replaced an external dependency, search for
+`COMPOSITE_BUILD` in **Dependencies**, open the selected module, and use
+**Build configuration** to inspect its script. Press Escape to clear the
+search, leave the field, or return to the previous scope.
 
 - **Build configuration** shows the Gradle version and JVM reported by
   the running build. Select a settings script, build script or the default
@@ -768,8 +900,8 @@ worktrees.
 Use the left and right arrow keys to change sections when the list has
 focus. In a narrow window, open the section menu above the list. If a
 dependency is missing from the local cache or a plugin cannot provide its
-model, Luma marks the report as incomplete. File dependencies and projects
-in separate included builds can also leave gaps. A resolved graph does
+model, Luma marks the report as incomplete. File dependencies can also
+leave gaps. A resolved graph does
 not guarantee that every artifact is cached. Check the build's own reports
 for task errors. Luma keeps raw build output out of the project view.
 
@@ -780,25 +912,19 @@ A complete Wrapper takes precedence. Change its version using Gradle's
 and review the project changes. If any Wrapper files are missing, restore
 the script, JAR and properties together.
 
-For a build without a Wrapper, set an absolute build root and local
-distribution directory in your **user settings**. Luma next checks
-`GRADLE_HOME` and then `PATH`. The installation must be outside the open
-worktrees.
+For a build without a Wrapper, open **Project Structure → Build tools**.
+Select the **Build root** and click **Choose Gradle installation…**. Pick
+a distribution outside the open project folders, then click **Apply**.
+Each build root has its own installation. **Use automatic detection**
+removes the local override. Luma checks `GRADLE_HOME`, then `PATH` when
+the variable is unset. Correct an invalid path or clear it before retrying.
 
-```json
-{
-  "gradle_installations": {
-    "/work/orders": "/opt/gradle-8.14.3"
-  }
-}
-```
-
-Select **Gradle JVM** in [JDK Manager](#jdk-manager) to set the launcher
+Select **Gradle JVM** under **Build JVMs** to set the launcher
 JDK for that worktree. Luma also requests this home for the build JVM.
 Gradle's own daemon JVM criteria can select a different runtime. Compare
 the reported build JVM with the configured launcher, the Project SDK
 and the compiler in each source set. The same Gradle JVM choice applies
-to processor imports and Gradle launches in Spring Boot Dashboard.
+to processor imports and Gradle launches in the Services tool window.
 Application runtimes and JDT LS have their own settings.
 
 Save changes to build scripts, catalogs or tool settings and refresh the
@@ -808,7 +934,7 @@ after changing external build logic, user Gradle properties or local caches.
 
 ## Maven projects {#maven-projects}
 
-Open a local folder containing a `pom.xml`. In the command palette, search
+Open a local folder containing a `pom.xml`. In **Find Action**, search
 for **Maven** and choose **Maven: Toggle Focus**. You can also click the
 **m** icon on the right toolbar. Click it again to hide Maven. Right-click
 the icon to move the button or dock the panel on the left, right, or bottom.
@@ -816,6 +942,16 @@ To restore the single toolbar, turn off **Layout → Side Toolbars**.
 Select the top-level project and click
 **Import Maven project**. Importing can execute the project's Wrapper,
 extensions, and Maven plugins. Only import projects you trust.
+
+On reopening, **Last sync · Read only** shows the modules, source and
+resource roots, and dependency tree from the last sync. Choose
+**Sync Maven projects** to run goals or inspect the effective POM.
+If you enabled automatic import, Maven still follows that setting.
+
+Luma keeps this structure in the local application cache for trusted,
+unshared workspaces. It skips snapshots older than 30 days or with changed
+build inputs. The snapshot cannot supply a launcher, a JDK or task
+permissions. If you change an external setting or repository, sync again.
 
 Luma discovers candidate POMs in the worktree. After import, a reactor
 groups modules by aggregation. Expand a project or module to see
@@ -945,8 +1081,8 @@ Choose when to reload:
 tests explicitly. **Open or create settings.xml** and **Open or create
 toolchains.xml** use the configured paths or the files under `~/.m2`.
 
-Use the project tab for build and test options in `.zed/settings.json`. For
-example, set **Build threads (-T)** to `4`, `1C`, or `1.5C`. Thread count,
+Open **Settings → Maven** and select the project tab for build and test options.
+For example, set **Build threads (-T)** to `4`, `1C`, or `1.5C`. Thread count,
 failure mode and recursive execution apply to goals. Imports still read the
 full reactor, and explicit module runs retain their upstream dependencies.
 Console privacy filters apply at every output level. Test reruns apply to
@@ -1008,12 +1144,17 @@ JDT LS synchronization settings.
 
 ## Project Structure {#project-structure}
 
-Choose **Project Structure…** from the title bar gear or the **File** menu.
+Press {#kb workspace::OpenProjectStructure} or choose **File → Project Structure…**.
 Luma selects the folder containing the active file. With several folders
 open, check the path at the top. Right-click a folder in the Project Panel
 and choose **Show in Project Structure** to inspect its module.
 
-Open a Java file to start the JDT LS import. Under **Modules**, filter by
+In **Restricted Mode**, choose **Manage Trust** to review the selected folder.
+Check the path and the project's commands and extensions. Select **Stay in
+Restricted Mode** to keep builds and language services disabled for it.
+
+Open a Java file or click **Load Java project** on the **Project** page
+to start JDT LS. Under **Modules**, filter by
 name or path and inspect **Sources**, **Paths**, **Dependencies**, and **SDK**.
 Check inferred directory roles against the build file. **Libraries** shows
 the imported Java classpath and source attachments. **Problems** lists
@@ -1030,9 +1171,20 @@ Use **Apply** to save JDK changes locally. Changing the language level in
 Luma leaves the build file intact. Check the imported Java model after
 syncing the project.
 
+### Recover an import {#recover-java-import}
+
+1. If a language service fails to start, click **Check JDK** in the notification or select the issue under **Problems**. Verify the folder at the top. Each service has its own launch JDK. JDT LS needs a full JDK 25 even when the project targets an older release.
+2. Choose a compatible installation under **Build tools → Language services**. **Apply and restart** saves the pending changes and restarts the selected service for this folder. If the settings are already saved, choose **Restart service**. A running service can still be using the previous JDK until you restart it.
+3. If dependencies are missing, select the affected **Build root**. Check the Wrapper, installation and JDK before starting a build. **Maven settings** opens the selected reactor. For Gradle, compare the launcher JDK with the JVM reported by the last import.
+4. Save the build files, apply your choices and select **Reload**. Review the folder and confirm only when you trust its build scripts. Reloading can run project code, fetch dependencies and modify files.
+5. If the Java classpath is still out of date, choose **Project → Reload Java project**. Wait for **Java model ready** and check the module and a cross-module reference. A failed import can leave the last successful model visible for inspection.
+
+Use **Refresh** to read the current model without requesting a build. If the
+project changed while you were reviewing a confirmation, select it again.
+
 ## JDK Manager {#jdk-manager}
 
-Open the command palette and search for **JDK**. Choose **JDK: Open Manager**.
+Open **Find Action** and search for **JDK**. Choose **JDK: Open Manager**.
 Changes are saved in the local user's `jdk` settings. Luma keeps them out
 of remote settings synchronization and leaves the system `JAVA_HOME` alone.
 
@@ -1066,7 +1218,7 @@ affected choice.
 | Module SDK                | Select an imported module or enter a relative folder such as `services/api`. Nested folders inherit the closest assignment.                              |
 | Language level            | Sets the target of managed `javac` tasks. If the task already sets a conflicting release, correct the task or the binding.                               |
 | Java compiler             | Selects the JDK for `javac`. An explicit project compiler also requests a forked compiler for Maven goals.                                               |
-| Gradle JVM                | Selects the launcher JDK for Gradle import, tasks, processor discovery and Gradle runs in Spring Boot Dashboard.                                         |
+| Gradle JVM                | Selects the launcher JDK for Gradle import, tasks, processor discovery and Gradle runs in the Services tool window.                                      |
 | Maven importer and runner | Choose separate JDKs for model import and goal execution. Sync again after a change.                                                                     |
 | Maven toolchain           | Offers this JDK to toolchain-aware Maven plugins through a temporary user toolchains file. Clear the selection to use the regular Maven toolchains file. |
 | JDT LS and Spring Tools   | Select a launch JDK for each installed service. Restart the affected language server to use the new VM.                                                  |
@@ -1112,84 +1264,104 @@ system locations, `~/.jdks`, SDKMAN, asdf and mise, and from host variables
 such as `JAVA_HOME`, `JAVA_8_HOME` and `JAVA_17_HOME`. It maps their versions
 to JDT LS project runtimes. Your build still uses its own toolchain.
 
-For a JDK in a custom location, set the project runtime once in **user**
-settings. Both JDT LS and Code Quality can then find it. Use the JDK home
-containing `bin/java` and `bin/javac` (usually `Contents/Home` on macOS).
-
-```json [settings]
-{
-  "lsp": {
-    "jdtls": {
-      "initialization_options": {
-        "settings": {
-          "java": {
-            "configuration": {
-              "runtimes": [
-                { "name": "JavaSE-1.8", "path": "/path/to/jdk8" },
-                { "name": "JavaSE-17", "path": "/path/to/jdk17" }
-              ]
-            }
-          }
-        }
-      }
-    }
-  }
-}
-```
+For a JDK in a custom location, open **Project Structure → Installed JDKs**
+and choose **Add JDK…**. Select the installation containing `bin/java` and
+`bin/javac`, or the `.jdk` bundle on macOS. Assign it to **Project SDK**
+or **Modules → SDK**, then click **Apply**. Check the imported language
+level and JVM against the [build settings](#assign-java-tools).
 
 ## Extension Install
 
-You can install by opening {#action zed::Extensions}({#kb zed::Extensions}) and searching for `java`.
+Run {#action zed::Extensions} and search for `java` to install the extension.
 
 ## Quick start and configuration
 
 The Java extension may download JDT LS and its support tools on first use.
-Luma uses the project-specific JDT LS choice in JDK Manager first. If it
-is unset, Luma looks for a complete JDK 25 in the user-level
+To pin the launcher for a folder, choose **Project Structure → Build tools
+→ JDT LS**. An unavailable explicit selection needs to be corrected or
+cleared. [Check the launch JDK](#recover-java-import) if startup fails.
+
+With **Automatic** selected, Luma checks an existing personal
 `lsp.jdtls.settings.java_home`, the desktop package, then installed JDKs.
-A worktree cannot override the launch JDK with `java_home`. For source builds,
-[prepare the runtime](../development/code-quality-bundle.md#prepare) or install
-JDK 25. If startup fails, check that your custom launcher honors `JAVA_HOME`
-and does not hard-code a different Java executable.
+Project files cannot set the launch JDK. For source builds,
+[prepare the runtime](../development/code-quality-bundle.md#prepare) or
+install a full JDK 25.
 
-- You can provide a **custom launch script for JDTLS**, by adding an executable named `jdtls` (or `jdtls.bat` on Windows) to your `$PATH` environment variable. If this is present, the extension will skip downloading and launching a managed instance and use the one from the environment.
+If you provide a custom `jdtls` launcher (`jdtls.bat` on Windows) on `PATH`,
+make sure it honors `JAVA_HOME`. See [Configure Lombok](#java-annotation-processing)
+for agent and compiler settings. Set `lombok_support` to `false` in user
+settings to disable the extension's automatic agent support.
 
-See [Configure Lombok](#java-annotation-processing) for agent and compiler
-settings. Set `lombok_support` to `false` in user settings to disable the
-extension's automatic agent support.
+## Run a Java application {#run-a-java-application}
 
-To override the bundled JDK, use these user settings.
+Open a trusted local project, wait for the Java import, and save your source.
+Running an application can execute project code, build plugins and processors.
 
-```jsonc
-{
-  "lsp": {
-    "jdtls": {
-      "settings": {
-        "java_home": "/path/to/your/JDK25",
-        "lombok_support": true,
-      },
-    },
-  },
-}
-```
+1. Open the Java file containing the main method. Use {#action java::RunMain}
+   to run that file, even when a different configuration is selected. If the
+   file has several entry points, choose a module and main class.
+2. To keep a reusable configuration, choose **Run → Java Application…**.
+   Enter a name and select the module, **Run JDK** and main class. Leave the
+   JDK on **Use project settings** to follow your local run, module or project
+   binding. Selecting a release saves the major version. If several JDKs
+   match, set the configuration's local JDK in **Project Structure**.
+3. Enter VM options and program arguments separately. For instance,
+   `-Xmx512m` is a VM option. The program arguments `--name "Order service" ""`
+   pass three arguments, including a final empty string. The JVM receives
+   the values directly. A wildcard such as `*` stays literal.
+4. Leave the working directory empty to use the module directory. Relative
+   paths start at the project root. Use **Add variable** for non-sensitive
+   values only. Saved configurations are project files.
+5. Click **Save**. Press {#kb debugger::RunSelectedConfiguration} to run the
+   selection. Use {#kb debugger::StopActiveExecution} to stop a running task.
+   Choose **Current File** in the run toolbar to follow the active editor again.
+
+Luma verifies the main class and builds its module before launching the JVM.
+If the build fails, check the project diagnostics. When the same class occurs
+in multiple modules, check the selected module and its production output.
+If discovery is incomplete, open the main class and refresh.
+A regular application run works without installing Java debug tools.
+
+Open **Run** with {#kb terminal_panel::ShowRun}. Check the module and process ID,
+then press `Enter` to send input to the selected console. With the run list
+focused, {#kb terminal_panel::RestartSelectedRun} starts a fresh instance of that
+configuration. Opening a class with the same name in another module does not
+redirect the saved configuration. Use {#kb terminal_panel::StopSelectedRun}
+to stop that instance.
 
 ## Debugging
 
 Use **Java (JDT)** in a trusted, local, unshared workspace. Launching an
 application or test can execute project code, build plugins, and processors.
 
-1. Open a Java source file. Run `java::InstallJavaDebugTools` in the command
-   palette and review the download prompt. Luma checks the Open VSX archives
+1. Open a Java source file. Run `java::InstallJavaDebugTools` in **Find Action**
+   and review the download prompt. Luma checks the Open VSX archives
    for Java Debug 0.60.1 and Test Runner for Java 0.47.0 and verifies each JAR.
 2. Restart JDT LS and wait for project import. If you change the project JDK,
    build files, or classpath, wait for import to finish and refresh **Java Tests**.
 3. Save your changes. Set a breakpoint in the gutter and run `java::DebugMain`.
    Select the module and main class if Luma finds several entry points.
+   Press {#kb debugger::DebugSelectedConfiguration} to debug the configuration
+   selected in the run toolbar. Enable **Stop on entry when debugging** in
+   the configuration if you want to pause before the first breakpoint.
 
 Use the debugger panel to inspect threads, stack frames, variables, and
 watches. Edit a breakpoint to add a condition. Choose exception filters in
 the debugger and use the debug console to evaluate an expression in the
 selected frame. Evaluation can call methods and change application state.
+
+To inspect just the first call inside a loop, place the caret on an executable
+line and press {#kb editor::ToggleTemporaryBreakpoint}. Look for a clock in the
+gutter. After the first hit, press {#kb debugger::Continue} to run the remaining
+iterations. A stop on a different line leaves the clock in place.
+See [Breakpoints](../debugger.md#breakpoints) for conditions and hit counts.
+
+To enter the second call in `debit(base) + credit(base)`, pause on that line
+and press {#kb debugger::SmartStepInto}. Choose `credit` with the arrow keys
+and press `Enter`. Press {#kb debugger::StepOver} to see a local value after
+an assignment. If you select a caller or open another file, press
+{#kb debugger::ShowExecutionPoint} to return to the current instruction.
+The console shows application output while the program runs.
 
 After saving a change, run `java::HotCodeReplace` on an application you
 launched from Luma. Luma asks JDT to rebuild and lists the classes the JVM
@@ -1199,6 +1371,16 @@ To debug a JVM you started separately, run `java::AttachJavaDebugger`, select
 the JDT project, and confirm the JDWP port on `127.0.0.1`. Check that the port
 belongs to the application you intend to debug. Stopping the session detaches
 from that JVM. Luma terminates its own launches when you stop them.
+
+### Review the impact of a change
+
+Run **Analyze Impact and Related Tests** on a method to follow direct and indirect callers in the imported project. Select a test to see its call path and use **Review in Java Tests** to confirm the module, class and method. A candidate may be a helper in test sources. Luma checks the method against test discovery before offering to run it. Dynamic dispatch and calls outside the project may be missing.
+
+In Java Context, follow a source location to inspect its Spring beans, routes, configuration bindings or persistence mappings. Use `Backspace` to retrace a query or return to your original selection. Table names come from static mappings. Navigation does not open a database connection.
+
+### Run Gradle tests
+
+Open **Gradle Projects**, choose **Tests**, then select a test task, source set and class or method. Check the proposed filter before running it. If a class directory maps to multiple source sets, refresh the build model and resolve the ambiguity. Use the failure location to inspect the source, then return and rerun just the failed method. Results are tied to this invocation.
 
 ### Run and debug Maven tests
 
@@ -1214,91 +1396,57 @@ saved Java test you can also use `java::RunJavaTests` or `java::DebugJavaTests`.
 - Luma checks the selected module's test classpath, compiles prerequisites
   with `-am test-compile`, and invokes `surefire:test` or
   `failsafe:integration-test failsafe:verify`. If your build needs additional
-  lifecycle steps, run the full lifecycle in the Maven panel. Gradle test
-  execution isn't available in this view.
-- Open **Results** to inspect the latest run, jump to an available source
-  location, or **Rerun failed tests**. Check **Maven Console** if the build
-  stops before producing results. Cancel an active run before starting another.
+  lifecycle steps, run the full lifecycle in the Maven panel. Use the
+  [Gradle test view](#run-gradle-tests) for Gradle builds.
+- Open **Results** and press `Enter` on a failure to jump to its source.
+  Check **Maven Console** if the build stops before producing results.
+  Cancel an active run before starting another.
 - Test debugging needs a single suspended fork whose listener Luma can verify
   on macOS or Linux. Ordinary test runs do not require a debugger port.
 
+#### Rerun a failing parameter
+
+When tests fail, **Results** starts with the failed cases. Use the filter
+to show the rest of the run. Counts always cover the full run. The selected
+case shows its duration and source link beside the tree, or below it in a
+narrow pane. The hammer opens the Maven build output.
+
+For example, suppose a JUnit Jupiter method runs with three inputs and only
+the second fails. **Rerun failed invocations (1) · JUnit Platform** repeats
+just that invocation. Luma matches the platform's unique IDs to the current
+Surefire report, even when all three inputs have the same display name.
+
+Luma runs Maven `test-compile`, then starts JUnit Platform with the module's
+test classpath and selected JDK. The separate JVM does not use Surefire's
+fork options. If the build supplies JVM arguments or system properties
+through Surefire, choose **Rerun method · Surefire**. With focus in
+**Results**, {#kb java::RerunJavaTests} repeats the full Maven selection
+shown in the toolbar. A passing invocation alone never verifies the whole
+method.
+
+**Rerun failed methods** includes every invocation of each listed method.
+You'll see this scope when individual IDs cannot be verified, including
+after a debug run or a Failsafe run. Luma never widens an invocation retry
+automatically. If the source, module, or runtime changed, save your work,
+refresh discovery, and start a new run from **Tests**. An incomplete run
+or a run where every case was skipped does not count as a pass.
+
 ### Reuse Java configurations
 
-Save a selection from **Java Tests** or add entries to `.zed/debug.json`.
-Use the project name shown by JDT. A module directory can have a different
-name. Choose the saved configuration from the debugger to start it again.
+Open **Run → Java Application…** or choose **Edit Configurations…** from
+the run selector. Select a configuration to edit it. To try other options
+without changing the original, choose **Duplicate Configuration** and give
+the copy a unique name.
 
-```jsonc
-[
-  {
-    "adapter": "Java (JDT)",
-    "label": "Orders application",
-    "request": "launch",
-    "projectName": "orders-app",
-    "mainClass": "com.example.OrdersApplication",
-    "stopOnEntry": true,
-    "vmArgs": ["-Xmx512m"],
-    "args": ["--server.port=8081"],
-  },
-  {
-    "adapter": "Java (JDT)",
-    "label": "Orders test",
-    "request": "launch",
-    "projectName": "orders-app",
-    "test": {
-      "scope": "method",
-      "names": ["com.example.OrdersTest#createsOrder"],
-      "integration": false,
-    },
-  },
-  {
-    "adapter": "Java (JDT)",
-    "label": "Attach to orders",
-    "request": "attach",
-    "projectName": "orders-app",
-    "hostName": "127.0.0.1",
-    "port": 5005,
-  },
-]
-```
+A selected project configuration survives switching editor tabs and reopening
+the saved workspace. Luma checks the original folder and definition before
+launching. Reselect the configuration if another tool renamed or replaced it.
+Variables that depend on the editor resolve against the current file and
+selection at launch.
 
-For an application, `cwd` defaults to the module directory. A relative `cwd`
-starts at the worktree root. Use `env` for non-sensitive application settings.
-Keep credentials out of saved configurations. Set the run JDK by configuration
-label in JDK Manager, or use the module or project SDK. The Maven runner and
-JDT LS each use their own JDK settings. Luma resolves classpaths at launch.
-
-### Java extension configurations
-
-Existing configurations with `"adapter": "Java"` use the extension's
-[Java Debug fork](https://github.com/zed-industries/java-debug).
-
-To get started with Java, click the `edit debug.json` button in the Debug menu, and replace the contents of the file with the following:
-
-```jsonc
-[
-  {
-    "adapter": "Java",
-    "request": "launch",
-    "label": "Launch Debugger",
-    // if your project has multiple entry points, specify the one to use:
-    // "mainClass": "com.myorganization.myproject.MyMainClass",
-    //
-    // this effectively sets a breakpoint at your program entry:
-    "stopOnEntry": true,
-    // the working directory for the debug process
-    "cwd": "$ZED_WORKTREE_ROOT",
-  },
-]
-```
-
-You should then be able to start a new Debug Session with the "Launch Debugger" scenario from the debug menu.
-
-## Launch Scripts (aka Tasks) in Windows
-
-This extension provides tasks for running your application and tests from within Zed via little play buttons next to tests/entry points. However, due to current limitations of Zed's extension interface, we can not provide scripts that will work across Maven and Gradle on both Windows and Unix-compatible systems, so out of the box the launch scripts only work on Mac and Linux.
-
-There is a fairly straightforward fix that you can apply to make it work on Windows by supplying your own task scripts. Please see [this Issue](https://github.com/zed-extensions/java/issues/94) for information on how to do that and read the [Tasks section in Zed's documentation](https://zed.dev/docs/tasks) for more information.
+For a test or a local attachment, use **Save Configuration…** in **Java Tests**.
+Select that configuration in the debugger to use it again. Keep credentials
+out of saved configurations.
 
 ## Advanced Configuration/JDTLS initialization Options
 
@@ -1309,7 +1457,7 @@ JDTLS provides many configuration options that can be passed via the `initialize
   "lsp": {
     "jdtls": {
       "initialization_options": {
-        // use this if your zed project root folder is not the same as the java project root:
+        // use this if your workspace folder is not the same as the java project root:
         "workspaceFolders": ["file:///home/snjeza/Project"],
         "settings": {
           "java": {
@@ -1379,5 +1527,5 @@ JDTLS provides many configuration options that can be passed via the `initialize
 
 ## See also
 
-[Zed Java Repo](https://github.com/zed-extensions/java)
+[Java extension repository](https://github.com/zed-extensions/java)
 [Eclipse JDTLS Repo](https://github.com/eclipse-jdtls/eclipse.jdt.ls)

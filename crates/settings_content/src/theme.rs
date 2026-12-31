@@ -507,7 +507,13 @@ pub enum BufferLineHeight {
     /// The default line height.
     Standard,
     /// A custom line height, where 1.0 is the font's height. Must be at least 1.0.
-    Custom(#[serde(deserialize_with = "deserialize_line_height")] f32),
+    Custom(
+        #[serde(
+            deserialize_with = "deserialize_line_height",
+            serialize_with = "serialize_f32_with_two_decimal_places"
+        )]
+        f32,
+    ),
 }
 
 fn deserialize_line_height<'de, D>(deserializer: D) -> Result<f32, D::Error>
@@ -1461,6 +1467,15 @@ mod tests {
             serde_json::from_value::<BufferLineHeight>(json!({"custom": 1.5})).unwrap(),
             BufferLineHeight::Custom(1.5)
         );
+    }
+
+    #[test]
+    fn buffer_line_height_uses_the_same_precision_as_terminal_text() -> anyhow::Result<()> {
+        assert_eq!(
+            serde_json::to_value(BufferLineHeight::Custom(1.8))?,
+            json!({"custom":1.8})
+        );
+        Ok(())
     }
 
     #[test]

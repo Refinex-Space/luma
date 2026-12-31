@@ -24,8 +24,19 @@ pub mod java;
 pub mod jvm;
 mod new_process_modal;
 mod persistence;
+mod run_toolbar;
+#[cfg(feature = "test-support")]
+pub use run_toolbar::run_configuration_ready;
+pub use run_toolbar::{
+    ChooseDebugConfiguration, ChooseRunConfiguration, ClearRunConfiguration,
+    DebugContextConfiguration, DebugSelectedConfiguration, RunContextConfiguration,
+    RunSelectedConfiguration, SelectRunConfiguration, StopActiveExecution,
+};
 pub(crate) mod session;
 pub mod spring_dashboard;
+#[cfg(all(feature = "test-support", target_os = "macos"))]
+#[path = "session/step_replay.rs"]
+pub mod step_replay;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests;
@@ -50,6 +61,10 @@ actions!(
         RerunSession,
         /// Steps into the next function call.
         StepInto,
+        /// Steps into a specific call at the paused instruction.
+        SmartStepInto,
+        /// Shows the top frame of the paused thread in the editor.
+        ShowExecutionPoint,
         /// Steps over the current line.
         StepOver,
         /// Steps out of the current function.
@@ -124,12 +139,12 @@ actions!(
 pub fn init(cx: &mut App) {
     workspace::FollowableViewRegistry::register::<DebugSession>(cx);
 
-    cx.observe_new(|workspace: &mut Workspace, _, cx| {
+    cx.observe_new(|workspace: &mut Workspace, window, cx| {
         java::register(workspace, cx);
         annotation_processing::register(workspace, cx);
         gradle::register(workspace, cx);
         jvm::register(workspace, cx);
-        spring_dashboard::register(workspace, cx);
+        spring_dashboard::register(workspace, window, cx);
         workspace.register_action(|workspace, _: &HotCodeReplace, window, cx| {
             let active = workspace
                 .panel::<DebugPanel>(cx)
@@ -231,8 +246,26 @@ pub fn init(cx: &mut App) {
                 .when(status == Some(ThreadStatus::Stopped), |div| {
                     div.on_action({
                         let active_item = active_item.clone();
-                        move |_: &StepInto, _, cx| {
-                            active_item.update(cx, |item, cx| item.step_in(cx)).ok();
+                        move |_: &StepInto, window, cx| {
+                            active_item
+                                .update(cx, |item, cx| item.step_into(window, cx))
+                                .ok();
+                        }
+                    })
+                    .on_action({
+                        let active_item = active_item.clone();
+                        move |_: &SmartStepInto, window, cx| {
+                            if let Some(item) = active_item.upgrade() {
+                                item.update(cx, |item, cx| item.smart_step_into(window, cx));
+                            }
+                        }
+                    })
+                    .on_action({
+                        let active_item = active_item.clone();
+                        move |_: &ShowExecutionPoint, window, cx| {
+                            if let Some(item) = active_item.upgrade() {
+                                item.update(cx, |item, cx| item.show_execution_point(window, cx));
+                            }
                         }
                     })
                     .on_action({

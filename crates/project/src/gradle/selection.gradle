@@ -1,0 +1,33 @@
+import groovy.json.JsonSlurper
+
+// Gradle also resolves abbreviated task and project names. Check the exact
+// participant chain before Gradle can select a replacement task by prefix.
+def invocation = gradle
+while (invocation.parent != null) invocation = invocation.parent
+def file = invocation.startParameter.projectProperties['lumaTaskSelection']
+def selection = new JsonSlurper().parse(new File(file))
+if (!invocation.startParameter.offline || invocation.startParameter.taskNames != selection.arguments) {
+    throw new GradleException('Gradle task request changed')
+}
+gradle.projectsEvaluated { build ->
+    def root = build.rootProject
+    if (build.parent != null && !root.hasProperty('buildTreePath')) return
+    String path = root.hasProperty('buildTreePath') ? root.buildTreePath : ':'
+    int current = selection.chain.findIndexOf { it.path == path }
+    if (current < 0) return
+    if (root.projectDir.absolutePath != selection.chain[current].directory) {
+        throw new GradleException('Gradle build directory changed')
+    }
+    if (current + 1 < selection.chain.size()) {
+        def child = selection.chain[current + 1]
+        if (!build.includedBuilds.any { it.name == child.alias && it.projectDir.absolutePath == child.directory }) {
+            throw new GradleException('Gradle included build changed')
+        }
+    } else {
+        def module = root.findProject(selection.module)
+        if (module == null || module.projectDir.absolutePath != selection.directory ||
+            !module.tasks.names.contains(selection.name)) {
+            throw new GradleException('Gradle task owner changed')
+        }
+    }
+}

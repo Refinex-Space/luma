@@ -1,5 +1,8 @@
+mod pending_writes;
+
 use crate::{
-    ProjectPath,
+    Project, ProjectPath,
+    local_history::capture,
     lsp_store::{
         OpenLspBufferHandle,
         generated_java::{GeneratedJava, JavaWriteGuard},
@@ -32,6 +35,23 @@ use std::{io, sync::Arc, time::Instant};
 use text::{BufferId, ReplicaId};
 use util::{ResultExt as _, TryFutureExt, debug_panic, maybe, rel_path::RelPath};
 use worktree::{File, PathChange, ProjectEntryId, Worktree, WorktreeId, WorktreeSettings};
+
+/// A clean editor may still be waiting for a filesystem notification. Compare
+/// its full encoded text, including the BOM and line endings, before using it
+/// as the base of a programmatic edit.
+pub fn matches_disk_snapshot(buffer: &Buffer, snapshot: &fs::FileSnapshot) -> bool {
+    match (buffer.file().map(|file| file.disk_state()), snapshot) {
+        (Some(DiskState::New), fs::FileSnapshot::Missing) => buffer.is_empty(),
+        (Some(DiskState::Present { .. }), fs::FileSnapshot::Present(bytes)) => {
+            file_content::encode_text(
+                buffer.text_with_line_endings(),
+                buffer.encoding(),
+                buffer.has_bom(),
+            ) == *bytes
+        }
+        _ => false,
+    }
+}
 
 /// A set of open buffers.
 pub struct BufferStore {
@@ -83,7 +103,8 @@ struct RemoteBufferStore {
 }
 
 struct LocalBufferStore {
-    pending_saves: Arc<parking_lot::Mutex<HashMap<ProjectPath, usize>>>,
+    pending_writes: pending_writes::PendingWrites,
+    history_owner: Option<WeakEntity<Project>>,
     local_buffer_ids_by_entry_id: HashMap<ProjectEntryId, BufferId>,
     worktree_store: Entity<WorktreeStore>,
     _subscription: Subscription,
@@ -401,6 +422,7 @@ impl LocalBufferStore {
         worktree: Entity<Worktree>,
         path: Arc<RelPath>,
         old_file: Option<Option<Arc<dyn language::File>>>,
+        expected: Option<fs::FileSnapshot>,
         guard: JavaWriteGuard,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<()>> {
@@ -426,93 +448,129 @@ impl LocalBufferStore {
             worktree_id: file.worktree_id(cx),
             path: file.path().clone(),
         });
-        let paths = std::iter::once(destination)
-            .chain(previous)
-            .collect::<Vec<_>>();
-        let pending = self.pending_saves.clone();
+        let mut paths = vec![destination.clone()];
+        if let Some(origin) = &previous
+            && origin != &destination
         {
-            let mut saves = pending.lock();
-            for path in &paths {
-                *saves.entry(path.clone()).or_default() += 1;
-            }
+            paths.push(origin.clone());
         }
-        let release = util::defer(move || {
-            let mut saves = pending.lock();
-            for path in paths {
-                if let Some(count) = saves.get_mut(&path) {
-                    *count -= 1;
-                    if *count == 0 {
-                        saves.remove(&path);
-                    }
-                }
-            }
-        });
+        let lease = self.pending_writes.acquire(Some(buffer_id), paths);
+        let history = self
+            .history_owner
+            .as_ref()
+            .filter(|_| {
+                // Programmatic settings writes have their own checked snapshot and can
+                // contain private values. Only capture ordinary text saves here.
+                expected.is_none()
+                    && encoding == encoding_rs::UTF_8
+                    && !has_bom
+                    && !buffer.has_conflict()
+                    && file.as_ref().is_none_or(|file| !file.is_private())
+            })
+            .and_then(|owner| {
+                capture::Access::capture(owner, &self.worktree_store, destination.worktree_id, cx)
+            })
+            .map(|access| (access, text.clone()));
+        let absolute = worktree.read(cx).absolutize(&path);
+        let was_deleted = file
+            .as_ref()
+            .is_some_and(|file| file.disk_state().is_deleted());
+        let store = self.worktree_store.clone();
         let write = {
             let path = path.clone();
             let worktree = worktree.clone();
             move |cx: &mut App| {
                 worktree.update(cx, |worktree, cx| {
-                    worktree.write_file(path, text, line_ending, encoding, has_bom, cx)
+                    let Some(local) = worktree.as_local() else {
+                        return Task::ready(Err(anyhow!("Expected a local worktree")));
+                    };
+                    local.write_file_with_snapshot(
+                        path,
+                        text,
+                        line_ending,
+                        encoding,
+                        has_bom,
+                        expected,
+                        cx,
+                    )
                 })
             }
         };
-        let save = if guard.active {
-            let Some(local) = worktree.read(cx).as_local() else {
-                return Task::ready(Err(anyhow!("Expected a local worktree")));
-            };
-            let fs = local.fs().clone();
-            let absolute = local.absolutize(&path);
-            cx.spawn(async move |_, cx| {
-                guard.check_path(fs.as_ref(), &absolute, false, cx).await?;
-                anyhow::ensure!(
-                    worktree.read_with(cx, |tree, _| tree.absolutize(&path)) == absolute,
-                    "Worktree moved while saving. Save again"
-                );
-                cx.update(write).await
-            })
-        } else {
-            write(cx)
-        };
-
         cx.spawn(async move |this, cx| {
-            let _release = release;
-            let new_file = save.await?;
-            let mtime = new_file.disk_state().mtime();
-            this.update(cx, |this, cx| {
-                if let Some((downstream_client, project_id)) = this.downstream_client.clone() {
-                    if has_changed_file {
-                        downstream_client
+            lease.wait().await?;
+            let history = if let Some((access, text)) = history {
+                access
+                    .before_save(&destination, previous.as_ref(), text, line_ending, cx)
+                    .await
+            } else {
+                None
+            };
+            if guard.active {
+                let fs = worktree
+                    .read_with(cx, |tree, _| {
+                        tree.as_local().map(|local| local.fs().clone())
+                    })
+                    .context("Expected a local worktree")?;
+                guard.check_path(fs.as_ref(), &absolute, false, cx).await?;
+            }
+            let save = cx.update(|cx| {
+                anyhow::ensure!(
+                    store
+                        .read(cx)
+                        .worktree_for_id(destination.worktree_id, cx)
+                        .as_ref()
+                        == Some(&worktree)
+                        && worktree.read(cx).absolutize(&path) == absolute,
+                    "{}",
+                    i18n::t("Worktree moved while saving. Save again")
+                );
+                if lease.queued() || history.is_some() {
+                    let current = buffer_handle.read(cx).file();
+                    let bound = current.map(|file| ProjectPath::from_file(file.as_ref(), cx));
+                    anyhow::ensure!(
+                        (bound == previous
+                            || (old_file.is_some() && bound.as_ref() == Some(&destination)))
+                            && (was_deleted
+                                || !current.is_some_and(|file| file.disk_state().is_deleted())),
+                        "{}",
+                        i18n::t("The file moved or was removed while waiting to save. Save again.")
+                    );
+                }
+                anyhow::Ok(write(cx))
+            })?;
+            let publication = cx.spawn(async move |cx| {
+                let new_file = save.await?;
+                let mtime = new_file.disk_state().mtime();
+                this.update(cx, |this, cx| {
+                    if has_changed_file && let Some((client, project_id)) = &this.downstream_client
+                    {
+                        client
                             .send(proto::UpdateBufferFile {
-                                project_id,
+                                project_id: *project_id,
                                 buffer_id: buffer_id.to_proto(),
                                 file: Some(language::File::to_proto(&*new_file, cx)),
                             })
                             .log_err();
                     }
-                    downstream_client
-                        .send(proto::BufferSaved {
-                            project_id,
-                            buffer_id: buffer_id.to_proto(),
-                            version: serialize_version(&version),
-                            mtime: mtime.map(|time| time.into()),
-                        })
-                        .log_err();
-                }
-            })?;
-            if has_changed_file {
-                buffer_handle.update(cx, |buffer, cx| buffer.file_updated(new_file, cx));
-            }
-            // Report the new path before the save, so that observers like language servers know
-            // the document by its new path when they learn about the save.
-            if let Some(old_file) = old_file {
-                this.update(cx, |this, cx| {
-                    this.did_change_buffer_file_path(buffer_handle.clone(), old_file, cx)
+                    this.notify_saved_version(buffer_id, &version, mtime);
                 })?;
-            }
-            buffer_handle.update(cx, |buffer, cx| {
-                buffer.did_save(version.clone(), mtime, cx);
+                if has_changed_file {
+                    buffer_handle.update(cx, |buffer, cx| buffer.file_updated(new_file, cx));
+                }
+                // Report the new path before the save, so that observers like language servers know
+                // the document by its new path when they learn about the save.
+                if let Some(old_file) = old_file {
+                    this.update(cx, |this, cx| {
+                        this.did_change_buffer_file_path(buffer_handle.clone(), old_file, cx)
+                    })?;
+                }
+                buffer_handle.update(cx, |buffer, cx| buffer.did_save(version, mtime, cx));
+                if let Some(history) = history {
+                    history.finish(cx).await;
+                }
+                anyhow::Ok(())
             });
-            Ok(())
+            lease.complete(publication, cx).await
         })
     }
 
@@ -569,15 +627,13 @@ impl LocalBufferStore {
             .copied()
             .or_else(|| this.path_to_buffer_id.get(&project_path).copied())?;
 
-        if this.refactoring_paths.contains(&project_path)
-            || this
-                .refactoring_paths
-                .iter()
-                .any(|target| this.path_to_buffer_id.get(target) == Some(&buffer_id))
-        {
+        if BufferStore::path_reserved(&this.refactoring_paths, &project_path) {
             return None;
         }
         let buffer = if let Some(buffer) = this.get(buffer_id) {
+            if this.reserved(&buffer, cx) {
+                return None;
+            }
             Some(buffer)
         } else {
             this.opened_buffers.remove(&buffer_id);
@@ -729,6 +785,7 @@ impl LocalBufferStore {
     fn save_buffer(
         &self,
         buffer: Entity<Buffer>,
+        expected: Option<fs::FileSnapshot>,
         guard: JavaWriteGuard,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<()>> {
@@ -736,7 +793,15 @@ impl LocalBufferStore {
             return Task::ready(Err(anyhow!("buffer doesn't have a file")));
         };
         let worktree = file.worktree.clone();
-        self.save_local_buffer(buffer, worktree, file.path.clone(), None, guard, cx)
+        self.save_local_buffer(
+            buffer,
+            worktree,
+            file.path.clone(),
+            None,
+            expected,
+            guard,
+            cx,
+        )
     }
 
     fn save_buffer_as(
@@ -754,7 +819,7 @@ impl LocalBufferStore {
             return Task::ready(Err(anyhow!("no such worktree")));
         };
         let old_file = buffer.read(cx).file().cloned();
-        self.save_local_buffer(buffer, worktree, path.path, Some(old_file), guard, cx)
+        self.save_local_buffer(buffer, worktree, path.path, Some(old_file), None, guard, cx)
     }
 
     #[ztracing::instrument(skip_all)]
@@ -762,6 +827,7 @@ impl LocalBufferStore {
         &self,
         path: Arc<RelPath>,
         worktree: Entity<Worktree>,
+        text_only: bool,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<Entity<Buffer>>> {
         let load_file = worktree.update(cx, |worktree, cx| worktree.load_file(path.as_ref(), cx));
@@ -790,6 +856,9 @@ impl LocalBufferStore {
                     cx.insert_entity(reservation, |cx| {
                         let mut buffer =
                             Buffer::build(text_buffer, Some(loaded.file), capability, cx);
+                        if text_only {
+                            buffer = buffer.with_deferred_syntax();
+                        }
                         buffer.set_encoding(loaded.encoding);
                         buffer.set_has_bom(loaded.has_bom);
                         buffer
@@ -817,6 +886,9 @@ impl LocalBufferStore {
                 Err(e) => return Err(e),
             };
             let check = this.update(cx, |this, cx| {
+                if text_only && this.downstream_client.is_some() {
+                    Buffer::ensure_syntax(&buffer, cx);
+                }
                 this.add_buffer(buffer.clone(), cx)?;
                 let buffer_id = buffer.read(cx).remote_id();
                 if let Some(file) = File::from_dyn(buffer.read(cx).file()) {
@@ -921,7 +993,8 @@ impl BufferStore {
     pub fn local(worktree_store: Entity<WorktreeStore>, cx: &mut Context<Self>) -> Self {
         Self {
             state: BufferStoreState::Local(LocalBufferStore {
-                pending_saves: Default::default(),
+                pending_writes: Default::default(),
+                history_owner: None,
                 local_buffer_ids_by_entry_id: Default::default(),
                 worktree_store: worktree_store.clone(),
                 _subscription: cx.subscribe(&worktree_store, |this, _, event, cx| {
@@ -977,7 +1050,39 @@ impl BufferStore {
     }
 
     pub(crate) fn is_saving(&self, path: &ProjectPath) -> bool {
-        matches!(&self.state, BufferStoreState::Local(local) if local.pending_saves.lock().contains_key(path))
+        matches!(&self.state, BufferStoreState::Local(local) if local.pending_writes.busy(path))
+    }
+
+    pub(crate) fn bind_local_history(&mut self, project: WeakEntity<Project>) {
+        if let Some(store) = self.as_local_mut() {
+            store.history_owner = Some(project);
+        }
+    }
+
+    pub(crate) fn begin_file_change(
+        &self,
+        paths: Vec<ProjectPath>,
+    ) -> Result<pending_writes::WriteLease> {
+        let BufferStoreState::Local(store) = &self.state else {
+            anyhow::bail!("Expected a local worktree");
+        };
+        self.check_file_change(&paths)?;
+        Ok(store.pending_writes.acquire(None, paths))
+    }
+
+    fn check_file_change(&self, paths: &[ProjectPath]) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .refactoring_paths
+                .iter()
+                .any(|reserved| paths.iter().any(|path| {
+                    path.worktree_id == reserved.worktree_id
+                        && (path.path.starts_with(&reserved.path)
+                            || reserved.path.starts_with(&path.path))
+                })),
+            "A refactoring is in progress"
+        );
+        Ok(())
     }
 
     fn as_local_mut(&mut self) -> Option<&mut LocalBufferStore> {
@@ -1007,15 +1112,39 @@ impl BufferStore {
         project_path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
-        if self.refactoring_paths.contains(&project_path) {
-            return Task::ready(Err(anyhow!("Java refactoring is in progress")));
+        self.load_buffer(project_path, false, cx)
+    }
+
+    pub(crate) fn open_for_text(
+        &mut self,
+        project_path: ProjectPath,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Buffer>>> {
+        self.load_buffer(project_path, self.downstream_client.is_none(), cx)
+    }
+
+    fn load_buffer(
+        &mut self,
+        project_path: ProjectPath,
+        text_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Buffer>>> {
+        if Self::path_reserved(&self.refactoring_paths, &project_path) {
+            return Task::ready(Err(anyhow!("A refactoring is in progress")));
         }
         if let Some(buffer) = self.get_by_path(&project_path) {
+            if !text_only {
+                Buffer::ensure_syntax(&buffer, cx);
+            }
             return Task::ready(Ok(buffer));
         }
 
+        let mut joined = false;
         let task = match self.loading_buffers.entry(project_path.clone()) {
-            hash_map::Entry::Occupied(e) => e.get().clone(),
+            hash_map::Entry::Occupied(e) => {
+                joined = true;
+                e.get().clone()
+            }
             hash_map::Entry::Vacant(entry) => {
                 let path = project_path.path.clone();
                 let Some(worktree) = self
@@ -1026,7 +1155,9 @@ impl BufferStore {
                     return Task::ready(Err(anyhow!("no such worktree")));
                 };
                 let load_buffer = match &self.state {
-                    BufferStoreState::Local(this) => this.open_buffer(path, worktree, cx),
+                    BufferStoreState::Local(this) => {
+                        this.open_buffer(path, worktree, text_only, cx)
+                    }
                     BufferStoreState::Remote(this) => this.open_buffer(path, worktree, cx),
                 };
 
@@ -1048,7 +1179,7 @@ impl BufferStore {
             }
         };
 
-        cx.background_spawn(async move {
+        let result = cx.background_spawn(async move {
             task.await.map_err(|e| {
                 if e.error_code() != ErrorCode::Internal {
                     anyhow!(e.error_code())
@@ -1056,7 +1187,18 @@ impl BufferStore {
                     anyhow!("{e}")
                 }
             })
-        })
+        });
+        // A regular open can join a pending text-only load. Promote the *same*
+        // entity before returning it, regardless of which waiter ran first.
+        if joined && !text_only {
+            cx.spawn(async move |_, cx| {
+                let buffer = result.await?;
+                cx.update(|cx| Buffer::ensure_syntax(&buffer, cx));
+                Ok(buffer)
+            })
+        } else {
+            result
+        }
     }
 
     pub fn create_buffer(
@@ -1071,69 +1213,120 @@ impl BufferStore {
         }
     }
 
-    pub(crate) fn reserve_java_paths(&mut self, paths: HashSet<ProjectPath>) -> Result<()> {
+    pub(crate) fn new_edit_buffer(cx: &mut App) -> Entity<Buffer> {
+        // Created documents stay detached until the whole workspace edit
+        // succeeds. Publishing a buffer early would start language services
+        // and expose a file that might still be rolled back.
+        cx.new(|cx| {
+            let mut buffer = Buffer::local("", cx);
+            apply_initial_line_ending(&mut buffer, cx);
+            buffer
+        })
+    }
+
+    pub(crate) fn register_edit_buffer(
+        &mut self,
+        buffer: Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.add_buffer(buffer, cx)
+    }
+
+    pub(crate) fn path_reserved(paths: &HashSet<ProjectPath>, target: &ProjectPath) -> bool {
+        !paths.is_empty()
+            && (paths.contains(target)
+                || target.path.ancestors().skip(1).any(|ancestor| {
+                    paths.contains(&ProjectPath {
+                        worktree_id: target.worktree_id,
+                        path: ancestor.into(),
+                    })
+                }))
+    }
+
+    pub(crate) fn reserve_edit_paths(&mut self, paths: HashSet<ProjectPath>) -> Result<()> {
         anyhow::ensure!(
             self.refactoring_paths.is_empty()
-                && paths
-                    .iter()
-                    .all(|path| !self.loading_buffers.contains_key(path)),
-            "A Java file is still loading or being refactored"
+                && !self
+                    .loading_buffers
+                    .keys()
+                    .any(|path| Self::path_reserved(&paths, path)),
+            "A file is still loading or being refactored"
         );
-        let local = self
-            .as_local_mut()
-            .context("Cannot reserve remote Java files")?;
-        {
-            let saves = local.pending_saves.lock();
-            anyhow::ensure!(
-                paths.iter().all(|path| !saves.contains_key(path)),
-                "Wait for outstanding saves before refactoring"
-            );
-        }
+        let local = self.as_local_mut().context("Cannot reserve remote files")?;
+        anyhow::ensure!(
+            !paths
+                .iter()
+                .any(|path| local.pending_writes.blocks_edit(path)),
+            "Wait for outstanding saves before refactoring"
+        );
         self.refactoring_paths = paths;
         Ok(())
     }
 
-    pub(crate) fn release_java_paths(&mut self, tree: &Entity<Worktree>, cx: &mut Context<Self>) {
-        let snapshot = tree.read(cx).snapshot();
+    pub(crate) fn release_edit_paths(&mut self, cx: &mut Context<Self>) {
+        // During replacement a file's old entry ID can follow a backup. Only
+        // the final name, after publication or rollback, identifies the file.
         for location in std::mem::take(&mut self.refactoring_paths) {
-            let id = snapshot
-                .entry_for_path(&location.path)
-                .map(|entry| entry.id)
-                .or_else(|| {
-                    self.get_by_path(&location)
-                        .and_then(|buffer| File::from_dyn(buffer.read(cx).file())?.entry_id)
-                });
-            if let Some(id) = id {
-                LocalBufferStore::local_worktree_entry_changed(
-                    self,
-                    id,
-                    &location.path,
-                    tree,
-                    &snapshot,
-                    cx,
-                );
+            let Some(buffer) = self.get_by_path(&location) else {
+                continue;
+            };
+            let Some(old) = File::from_dyn(buffer.read(cx).file()) else {
+                continue;
+            };
+            let Some(tree) = self
+                .worktree_store
+                .read(cx)
+                .worktree_for_id(location.worktree_id, cx)
+            else {
+                continue;
+            };
+            if old.worktree != tree || old.path != location.path {
+                continue;
+            }
+            let current = if let Some(entry) = tree.read(cx).entry_for_path(&location.path) {
+                File::for_entry(entry.clone(), tree.clone())
+            } else if matches!(old.disk_state, DiskState::Present { .. }) {
+                Arc::new(File {
+                    entry_id: None,
+                    disk_state: DiskState::Deleted,
+                    ..old.clone()
+                })
+            } else {
+                continue;
+            };
+            if *current != *old {
+                self.finish_edit_file(buffer, current, None, cx);
             }
         }
     }
 
-    pub(crate) fn finish_java_file(
+    pub(crate) fn finish_edit_file(
         &mut self,
         buffer: Entity<Buffer>,
         file: Arc<File>,
+        saved: Option<clock::Global>,
         cx: &mut Context<Self>,
     ) {
         let id = buffer.read(cx).remote_id();
+        let mtime = file.disk_state.mtime();
         let previous = buffer.read(cx).file().cloned();
-        let moved = previous
-            .as_ref()
-            .is_some_and(|old| old.path() != &file.path);
+        let mut rebound = false;
         if let Some(old) = File::from_dyn(previous.as_ref()) {
-            self.path_to_buffer_id.remove(&ProjectPath {
+            rebound = old.worktree != file.worktree
+                || old.path != file.path
+                || old.entry_id != file.entry_id;
+            // In a rename cycle another document may already own this old
+            // path or entry. Never erase that document's new mapping.
+            let old_path = ProjectPath {
                 worktree_id: old.worktree_id(cx),
                 path: old.path.clone(),
-            });
+            };
+            if self.path_to_buffer_id.get(&old_path) == Some(&id) {
+                self.path_to_buffer_id.remove(&old_path);
+            }
             if let Some(entry) = old.entry_id
                 && let Some(local) = self.as_local_mut()
+                && local.local_buffer_ids_by_entry_id.get(&entry) == Some(&id)
             {
                 local.local_buffer_ids_by_entry_id.remove(&entry);
             }
@@ -1150,22 +1343,56 @@ impl BufferStore {
         {
             local.local_buffer_ids_by_entry_id.insert(entry, id);
         }
+        if let Some((client, project_id)) = &self.downstream_client {
+            client
+                .send(proto::UpdateBufferFile {
+                    project_id: *project_id,
+                    buffer_id: id.to_proto(),
+                    file: Some(file.to_proto(cx)),
+                })
+                .log_err();
+        }
         buffer.update(cx, |buffer, cx| buffer.file_updated(file, cx));
-        if moved {
+        if rebound {
             cx.emit(BufferStoreEvent::BufferChangedFilePath {
-                buffer,
+                buffer: buffer.clone(),
                 old_file: previous,
             });
         }
+        if let Some(version) = saved {
+            self.notify_saved_version(id, &version, mtime);
+            buffer.update(cx, |buffer, cx| buffer.did_save(version, mtime, cx));
+        }
     }
 
-    fn reserved(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+    fn notify_saved_version(
+        &self,
+        buffer_id: BufferId,
+        version: &clock::Global,
+        mtime: Option<fs::MTime>,
+    ) {
+        if let Some((client, project_id)) = &self.downstream_client {
+            client
+                .send(proto::BufferSaved {
+                    project_id: *project_id,
+                    buffer_id: buffer_id.to_proto(),
+                    version: serialize_version(version),
+                    mtime: mtime.map(Into::into),
+                })
+                .log_err();
+        }
+    }
+
+    pub(crate) fn reserved(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
         !self.refactoring_paths.is_empty()
             && buffer.read(cx).file().is_some_and(|file| {
-                self.refactoring_paths.contains(&ProjectPath {
-                    worktree_id: file.worktree_id(cx),
-                    path: file.path().clone(),
-                })
+                Self::path_reserved(
+                    &self.refactoring_paths,
+                    &ProjectPath {
+                        worktree_id: file.worktree_id(cx),
+                        path: file.path().clone(),
+                    },
+                )
             })
     }
 
@@ -1174,15 +1401,41 @@ impl BufferStore {
         buffer: Entity<Buffer>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.save_buffer_inner(buffer, None, cx)
+    }
+
+    /// Use an already verified base for local edits prepared outside the editor.
+    /// The ordinary save path still owns reservations, encoding, and notifications.
+    pub fn save_buffer_if_unchanged(
+        &mut self,
+        buffer: Entity<Buffer>,
+        expected: fs::FileSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.save_buffer_inner(buffer, Some(expected), cx)
+    }
+
+    fn save_buffer_inner(
+        &mut self,
+        buffer: Entity<Buffer>,
+        expected: Option<fs::FileSnapshot>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         if self.reserved(&buffer, cx) {
-            return Task::ready(Err(anyhow!("Java refactoring is in progress")));
+            return Task::ready(Err(anyhow!("A refactoring is in progress")));
         }
         if let Err(error) = self.generated_java.check_buffer(buffer.read(cx), cx) {
             return Task::ready(Err(error));
         }
         match &mut self.state {
-            BufferStoreState::Local(this) => {
-                this.save_buffer(buffer, self.generated_java.write_guard(cx.entity()), cx)
+            BufferStoreState::Local(this) => this.save_buffer(
+                buffer,
+                expected,
+                self.generated_java.write_guard(cx.entity()),
+                cx,
+            ),
+            BufferStoreState::Remote(_) if expected.is_some() => {
+                Task::ready(Err(anyhow!("Expected a local worktree")))
             }
             BufferStoreState::Remote(this) => this.save_remote_buffer(buffer, None, cx),
         }
@@ -1194,8 +1447,8 @@ impl BufferStore {
         path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        if self.reserved(&buffer, cx) || self.refactoring_paths.contains(&path) {
-            return Task::ready(Err(anyhow!("Java refactoring is in progress")));
+        if self.reserved(&buffer, cx) || Self::path_reserved(&self.refactoring_paths, &path) {
+            return Task::ready(Err(anyhow!("A refactoring is in progress")));
         }
         if let Err(error) =
             self.generated_java
@@ -1367,8 +1620,11 @@ impl BufferStore {
         }
     }
 
-    pub fn shared(&mut self, remote_id: u64, downstream_client: AnyProtoClient, _cx: &mut App) {
+    pub fn shared(&mut self, remote_id: u64, downstream_client: AnyProtoClient, cx: &mut App) {
         self.downstream_client = Some((downstream_client, remote_id));
+        for buffer in self.buffers() {
+            Buffer::ensure_syntax(&buffer, cx);
+        }
     }
 
     pub fn unshared(&mut self, _cx: &mut Context<Self>) {
@@ -1921,6 +2177,16 @@ impl BufferStore {
 
     pub fn forget_shared_buffers_for(&mut self, peer_id: &proto::PeerId) {
         self.shared_buffers.remove(peer_id);
+    }
+
+    pub(crate) fn buffer_shared_with_peer(
+        &self,
+        peer_id: proto::PeerId,
+        buffer_id: BufferId,
+    ) -> Option<Entity<Buffer>> {
+        let shared = self.shared_buffers.get(&peer_id)?.get(&buffer_id)?;
+        self.get(buffer_id)
+            .filter(|handle| handle == &shared.buffer)
     }
 
     pub fn is_shared(&self, buffer_id: BufferId, cx: &App) -> bool {

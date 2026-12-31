@@ -167,8 +167,76 @@ pub enum ItemBufferKind {
     None,
 }
 
+type WindowItemBuilder =
+    dyn Fn(&Entity<Workspace>, &mut Window, &mut App) -> Result<Box<dyn ItemHandle>>;
+type WindowItemCheck = dyn Fn(&dyn ItemHandle, &App) -> bool;
+
+/// Window-bound views need fresh subscriptions and focus handles. Splitting is
+/// not a safe substitute: some items start a new process when split.
+pub struct WindowItemTransfer {
+    rebuild: Box<WindowItemBuilder>,
+    matches: Box<WindowItemCheck>,
+}
+
+impl WindowItemTransfer {
+    /// A transient input state must not silently fall back to a saved file.
+    pub fn unavailable() -> Self {
+        Self {
+            rebuild: Box::new(|_, _, _| anyhow::bail!("Item is not ready for transfer")),
+            matches: Box::new(|_, _| false),
+        }
+    }
+
+    pub fn rebuild(
+        &self,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Box<dyn ItemHandle>> {
+        (self.rebuild)(workspace, window, cx)
+    }
+
+    pub fn matches(&self, item: &dyn ItemHandle, cx: &App) -> bool {
+        (self.matches)(item, cx)
+    }
+
+    /// The check must hold for both the original view and the replacement
+    /// until the destination takes ownership.
+    pub fn new<T: Item>(
+        rebuild: impl Fn(&Entity<Workspace>, &mut Window, &mut App) -> Result<Entity<T>> + 'static,
+        matches: impl Fn(&T, &App) -> bool + 'static,
+    ) -> Self {
+        Self {
+            rebuild: Box::new(move |workspace, window, cx| {
+                Ok(Box::new(rebuild(workspace, window, cx)?))
+            }),
+            matches: Box::new(move |item, cx| {
+                item.downcast::<T>()
+                    .is_some_and(|entity| matches(entity.read(cx), cx))
+            }),
+        }
+    }
+}
+
 pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     type Event;
+
+    fn window_transfer(&self, _source: WeakEntity<Self>, _cx: &App) -> Option<WindowItemTransfer> {
+        None
+    }
+
+    /// Refresh a cached database binding without reattaching subscriptions.
+    fn window_binding_changed(
+        &mut self,
+        _database_id: Option<WorkspaceId>,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    /// Capture document-specific eligibility before a command UI takes focus.
+    fn action_check(&self, _item: WeakEntity<Self>, _cx: &App) -> Option<crate::ItemActionCheck> {
+        None
+    }
 
     /// Returns the tab contents.
     ///
@@ -487,6 +555,9 @@ where
 
 pub trait ItemHandle: 'static + Send {
     fn item_focus_handle(&self, cx: &App) -> FocusHandle;
+    fn item_action_check(&self, cx: &App) -> Option<crate::ItemActionCheck>;
+    fn window_transfer(&self, cx: &App) -> Option<WindowItemTransfer>;
+    fn window_binding_changed(&self, database_id: Option<WorkspaceId>, cx: &mut App);
     fn subscribe_to_item_events(
         &self,
         window: &mut Window,
@@ -645,6 +716,18 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn item_focus_handle(&self, cx: &App) -> FocusHandle {
         self.read(cx).focus_handle(cx)
+    }
+
+    fn item_action_check(&self, cx: &App) -> Option<crate::ItemActionCheck> {
+        self.read(cx).action_check(self.downgrade(), cx)
+    }
+
+    fn window_transfer(&self, cx: &App) -> Option<WindowItemTransfer> {
+        self.read(cx).window_transfer(self.downgrade(), cx)
+    }
+
+    fn window_binding_changed(&self, database_id: Option<WorkspaceId>, cx: &mut App) {
+        self.update(cx, |item, cx| item.window_binding_changed(database_id, cx));
     }
 
     fn telemetry_event_text(&self, cx: &App) -> Option<&'static str> {
@@ -961,7 +1044,9 @@ impl<T: Item> ItemHandle for Entity<T> {
                         ItemEvent::Edit => {
                             let autosave = item.workspace_settings(cx).autosave;
 
-                            if let AutosaveSetting::AfterDelay { milliseconds } = autosave {
+                            if !workspace.persistence_suspended()
+                                && let AutosaveSetting::AfterDelay { milliseconds } = autosave
+                            {
                                 let delay = Duration::from_millis(milliseconds.0);
                                 let item = item.clone();
                                 pending_autosave.fire_new(
@@ -969,6 +1054,9 @@ impl<T: Item> ItemHandle for Entity<T> {
                                     window,
                                     cx,
                                     move |workspace, window, cx| {
+                                        if workspace.persistence_suspended() {
+                                            return Task::ready(Ok(()));
+                                        }
                                         Pane::autosave_item(
                                             &item,
                                             workspace.project().clone(),
@@ -988,7 +1076,8 @@ impl<T: Item> ItemHandle for Entity<T> {
                 &self.read(cx).focus_handle(cx),
                 window,
                 move |workspace, _event, window, cx| {
-                    if let Some(item) = weak_item.upgrade()
+                    if !workspace.persistence_suspended()
+                        && let Some(item) = weak_item.upgrade()
                         && item.workspace_settings(cx).autosave == AutosaveSetting::OnFocusChange
                     {
                         // Only trigger autosave if focus has truly left the item.
@@ -1662,6 +1751,34 @@ pub mod test {
             self
         }
 
+        fn replicate(&self, cx: &mut Context<Self>) -> Self {
+            Self {
+                state: self.state.clone(),
+                label: self.label.clone(),
+                save_count: self.save_count,
+                save_as_count: self.save_as_count,
+                reload_count: self.reload_count,
+                is_dirty: self.is_dirty,
+                save_error: self.save_error.clone(),
+                buffer_kind: self.buffer_kind,
+                has_conflict: self.has_conflict,
+                has_deleted_file: self.has_deleted_file,
+                capability: self.capability,
+                project_items: self.project_items.clone(),
+                nav_history: None,
+                tab_descriptions: None,
+                tab_detail: Default::default(),
+                workspace_id: self.workspace_id,
+                focus_handle: cx.focus_handle(),
+                serialize: None,
+                child_focus_handles: self
+                    .child_focus_handles
+                    .iter()
+                    .map(|_| cx.focus_handle())
+                    .collect(),
+            }
+        }
+
         pub fn set_state(&mut self, state: String, cx: &mut Context<Self>) {
             self.push_to_nav_history(cx);
             self.state = state;
@@ -1779,33 +1896,27 @@ pub mod test {
         where
             Self: Sized,
         {
-            Task::ready(Some(cx.new(|cx| {
-                Self {
-                    state: self.state.clone(),
-                    label: self.label.clone(),
-                    save_count: self.save_count,
-                    save_as_count: self.save_as_count,
-                    reload_count: self.reload_count,
-                    is_dirty: self.is_dirty,
-                    save_error: self.save_error.clone(),
-                    buffer_kind: self.buffer_kind,
-                    has_conflict: self.has_conflict,
-                    has_deleted_file: self.has_deleted_file,
-                    capability: self.capability,
-                    project_items: self.project_items.clone(),
-                    nav_history: None,
-                    tab_descriptions: None,
-                    tab_detail: Default::default(),
-                    workspace_id: self.workspace_id,
-                    focus_handle: cx.focus_handle(),
-                    serialize: None,
-                    child_focus_handles: self
-                        .child_focus_handles
-                        .iter()
-                        .map(|_| cx.focus_handle())
-                        .collect(),
-                }
-            })))
+            Task::ready(Some(cx.new(|cx| self.replicate(cx))))
+        }
+
+        fn window_transfer(
+            &self,
+            source: WeakEntity<Self>,
+            _: &App,
+        ) -> Option<super::WindowItemTransfer> {
+            let state = self.state.clone();
+            let label = self.label.clone();
+            let dirty = self.is_dirty;
+            Some(super::WindowItemTransfer::new(
+                move |_, _, cx| source.update(cx, |item, cx| cx.new(|cx| item.replicate(cx))),
+                move |item: &Self, _| {
+                    item.state == state && item.label == label && item.is_dirty == dirty
+                },
+            ))
+        }
+
+        fn window_binding_changed(&mut self, id: Option<WorkspaceId>, _: &mut Context<Self>) {
+            self.workspace_id = id;
         }
 
         fn is_dirty(&self, _: &App) -> bool {

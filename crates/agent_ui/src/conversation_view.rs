@@ -19373,35 +19373,23 @@ pub(crate) mod tests {
         );
     }
 
-    /// JetBrains keymaps route Shift+Enter through `editor::NewlineBelow`.
     #[gpui::test]
-    async fn test_thread_search_shift_enter_navigates_with_jetbrains_keymap(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_thread_search_shift_enter_navigates_with_native_keymap(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            // Load both the default binding and the conflicting base keymap.
             search::init(cx);
 
-            let mut default_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
-                "keymaps/default-linux.json",
-                cx,
-            )
-            .unwrap();
-            for binding in &mut default_bindings {
-                binding.set_meta(settings::KeybindSource::Default.meta());
+            for path in [
+                settings::DEFAULT_KEYMAP_PATH,
+                settings::SPECIFIC_OVERRIDES_KEYMAP_PATH,
+            ] {
+                let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(path, cx)
+                    .expect("native keymap");
+                for binding in &mut bindings {
+                    binding.set_meta(settings::KeybindSource::Default.meta());
+                }
+                cx.bind_keys(bindings);
             }
-            cx.bind_keys(default_bindings);
-
-            let mut jetbrains_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
-                "keymaps/linux/jetbrains.json",
-                cx,
-            )
-            .unwrap();
-            for binding in &mut jetbrains_bindings {
-                binding.set_meta(settings::KeybindSource::Base.meta());
-            }
-            cx.bind_keys(jetbrains_bindings);
         });
 
         let connection = StubAgentConnection::new();

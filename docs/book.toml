@@ -40,6 +40,7 @@ enable = false
 # The destination URLs are relative to the site root.
 # - Redirects to other docs pages should end in `.html`
 [output.zed-html.redirect]
+"/migrate/vs-code.html" = "/docs/getting-started.html"
 # AI
 "/ai.html" = "/docs/ai/overview.html"
 "/assistant-panel.html" = "/docs/ai/agent-panel.html"

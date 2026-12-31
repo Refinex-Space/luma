@@ -5,7 +5,7 @@ description: "How to control usage metrics and crash reporting in Luma."
 
 # Telemetry in Luma
 
-Luma defaults to **off** for both usage metrics and crash reports. Existing explicit preferences still apply. Importing settings from VS Code or Cursor leaves these preferences unchanged.
+Luma defaults to **off** for both usage metrics and crash reports. Existing explicit preferences still apply.
 
 These controls apply to client telemetry. Hosted services such as Zed AI and real-time collaboration process their own requests and account data.
 
@@ -45,7 +45,7 @@ This data does not include your code or sensitive project details. Events are se
 
 Usage data is tied to a random telemetry ID. If you've authenticated, this ID may be linked to your email so Zed can analyze patterns over time and reach out for feedback.
 
-To inspect client events, run {#action zed::OpenTelemetryLog} from the command palette or click `Help > View Telemetry Log`.
+To inspect client events, run {#action zed::OpenTelemetryLog} from **Find Action** or click `Help > View Telemetry Log`.
 
 For the full list of event types, see the `Event` enum in [telemetry_events.rs](https://github.com/zed-industries/zed/blob/main/crates/telemetry_events/src/telemetry_events.rs).
 

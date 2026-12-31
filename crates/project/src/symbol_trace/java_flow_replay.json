@@ -1,0 +1,172 @@
+{
+  "version": {
+    "name": "JDT Language Server (Standard)",
+    "version": "1.62.0-SNAPSHOT"
+  },
+  "files": [
+    "platform/util/src/com/intellij/openapi/util/text/StringUtil.java",
+    "platform/util/base/src/com/intellij/openapi/util/text/Strings.java",
+    "platform/util-rt/src/com/intellij/openapi/util/text/StringUtilRt.java"
+  ],
+  "model": [
+    {
+      "project": "/util/",
+      "settings": {
+        "org.eclipse.jdt.ls.core.classpathEntries": [
+          {
+            "kind": 3,
+            "path": "/fixture/util/src",
+            "attributes": {}
+          },
+          {
+            "kind": 2,
+            "path": "/util-base",
+            "attributes": {}
+          }
+        ],
+        "org.eclipse.jdt.ls.core.natureIds": [
+          "org.eclipse.jdt.core.javanature"
+        ],
+        "org.eclipse.jdt.ls.core.outputPath": "/fixture/util/bin"
+      }
+    },
+    {
+      "project": "/util-base/",
+      "settings": {
+        "org.eclipse.jdt.ls.core.classpathEntries": [
+          {
+            "kind": 3,
+            "path": "/fixture/util-base/src",
+            "attributes": {}
+          },
+          {
+            "kind": 2,
+            "path": "/util-rt",
+            "attributes": {}
+          }
+        ],
+        "org.eclipse.jdt.ls.core.natureIds": [
+          "org.eclipse.jdt.core.javanature"
+        ],
+        "org.eclipse.jdt.ls.core.outputPath": "/fixture/util-base/bin"
+      }
+    },
+    {
+      "project": "/util-rt/",
+      "settings": {
+        "org.eclipse.jdt.ls.core.classpathEntries": [
+          {
+            "kind": 3,
+            "path": "/fixture/util-rt/src",
+            "attributes": {}
+          }
+        ],
+        "org.eclipse.jdt.ls.core.natureIds": [
+          "org.eclipse.jdt.core.javanature"
+        ],
+        "org.eclipse.jdt.ls.core.outputPath": "/fixture/util-rt/bin"
+      }
+    }
+  ],
+  "bindings": [
+    {
+      "caller": 0,
+      "callee": 1,
+      "reference": 94751,
+      "declaration": 3106,
+      "name": "toLowerCase",
+      "position": {
+        "line": 2866,
+        "character": 19
+      },
+      "target": {
+        "start": {
+          "line": 97,
+          "character": 21
+        },
+        "end": {
+          "line": 97,
+          "character": 32
+        }
+      },
+      "back": 1
+    },
+    {
+      "caller": 1,
+      "callee": 2,
+      "reference": 3158,
+      "declaration": 2035,
+      "name": "toLowerCase",
+      "position": {
+        "line": 98,
+        "character": 24
+      },
+      "target": {
+        "start": {
+          "line": 66,
+          "character": 21
+        },
+        "end": {
+          "line": 66,
+          "character": 32
+        }
+      },
+      "back": 1
+    },
+    {
+      "caller": 0,
+      "callee": 1,
+      "reference": 88929,
+      "declaration": 1013,
+      "name": "isDecimalDigit",
+      "position": {
+        "line": 2696,
+        "character": 19
+      },
+      "target": {
+        "start": {
+          "line": 27,
+          "character": 24
+        },
+        "end": {
+          "line": 27,
+          "character": 38
+        }
+      },
+      "back": 1
+    }
+  ],
+  "roots": {
+    "data": [
+      {
+        "path": "/fixture/util/src",
+        "displayPath": "workspace/util/src",
+        "classpathEntry": "/util/src",
+        "projectName": "util",
+        "projectType": "ECLIPSE"
+      },
+      {
+        "path": "/fixture/util-base/src",
+        "displayPath": "workspace/util-base/src",
+        "classpathEntry": "/util-base/src",
+        "projectName": "util-base",
+        "projectType": "ECLIPSE"
+      },
+      {
+        "path": "/fixture/util-rt/src",
+        "displayPath": "workspace/util-rt/src",
+        "classpathEntry": "/util-rt/src",
+        "projectName": "util-rt",
+        "projectType": "ECLIPSE"
+      }
+    ],
+    "status": true
+  },
+  "revision": "69f3bd2fc1129de9078ffd2540ab0cd0ef5b9e6e",
+  "offset": 94727,
+  "sha256": [
+    "205a4f9f60d7dbb9bf5c61329a70cf15e1f0cd2ed5298b618a4fed964535f4fa",
+    "026450c61944b07e4948498df072946d3822a518fd02adcc43371920331c53ab",
+    "31d691e0490b3425778d79812ce2332e23bf32bb94978e89b8f1969e64eeebda"
+  ]
+}

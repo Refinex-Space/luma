@@ -165,12 +165,14 @@ pub(crate) enum CommitDiffObjectKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CommitDiffObject<'a> {
     pub oid: &'a str,
+    pub mode: &'a str,
     pub kind: CommitDiffObjectKind,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CommitDiffEntry<'a> {
     pub path: &'a str,
+    pub original_path: Option<&'a str>,
     pub status: StatusCode,
     pub old_object: Option<CommitDiffObject<'a>>,
     pub new_object: Option<CommitDiffObject<'a>>,
@@ -187,11 +189,21 @@ pub(crate) fn parse_git_diff_raw(
             return None;
         }
 
-        let path = match parts.next() {
-            Some(path) => path,
-            None => return Some(Err(anyhow::anyhow!("raw diff is missing the path"))),
-        };
-        Some(parse_git_diff_raw_entry(metadata, path))
+        Some((|| {
+            let path = parts
+                .next()
+                .filter(|path| !path.is_empty())
+                .context("raw diff is missing the path")?;
+            let mut entry = parse_git_diff_raw_entry(metadata, path)?;
+            if matches!(entry.status, StatusCode::Renamed | StatusCode::Copied) {
+                entry.original_path = Some(path);
+                entry.path = parts
+                    .next()
+                    .filter(|path| !path.is_empty())
+                    .context("raw diff is missing the destination")?;
+            }
+            Ok(entry)
+        })())
     })
 }
 
@@ -213,15 +225,31 @@ fn parse_git_diff_raw_entry<'a>(metadata: &'a str, path: &'a str) -> Result<Comm
         Some("T") => StatusCode::TypeChanged,
         Some("A") => StatusCode::Added,
         Some("D") => StatusCode::Deleted,
+        Some(status) if status.starts_with(['R', 'C']) => {
+            let score = &status[1..];
+            anyhow::ensure!(
+                score.len() == 3
+                    && score.bytes().all(|digit| digit.is_ascii_digit())
+                    && score.parse::<u8>().is_ok_and(|score| score <= 100),
+                "invalid similarity score"
+            );
+            if status.starts_with('R') {
+                StatusCode::Renamed
+            } else {
+                StatusCode::Copied
+            }
+        }
         Some(status) => anyhow::bail!("unsupported raw diff status {status}"),
         None => anyhow::bail!("raw diff is missing the status"),
     };
 
     Ok(CommitDiffEntry {
         path,
+        original_path: None,
         status,
         old_object: (!old_oid.bytes().all(|byte| byte == b'0')).then(|| CommitDiffObject {
             oid: old_oid,
+            mode: old_mode,
             kind: if old_mode == GITLINK_MODE {
                 CommitDiffObjectKind::Gitlink
             } else {
@@ -230,6 +258,7 @@ fn parse_git_diff_raw_entry<'a>(metadata: &'a str, path: &'a str) -> Result<Comm
         }),
         new_object: (!new_oid.bytes().all(|byte| byte == b'0')).then(|| CommitDiffObject {
             oid: new_oid,
+            mode: new_mode,
             kind: if new_mode == GITLINK_MODE {
                 CommitDiffObjectKind::Gitlink
             } else {
@@ -290,6 +319,34 @@ mod tests {
             type_change.new_object.map(|object| object.kind),
             Some(CommitDiffObjectKind::Gitlink)
         );
+    }
+
+    #[test]
+    fn test_parse_git_diff_raw_reads_both_paths_and_the_next_record() -> Result<()> {
+        let old = "a".repeat(40);
+        let new = "b".repeat(40);
+        let metadata = format!(":100644 100644 {old} {new}");
+        let data = format!(
+            "{metadata} R097\0before file\0after\nfile\0{metadata} C100\0a\0b\0{metadata} M\0next\0"
+        );
+        let entries = parse_git_diff_raw(&data).collect::<Result<Vec<_>>>()?;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].original_path, Some("before file"));
+        assert_eq!(entries[0].path, "after\nfile");
+        assert_eq!(entries[0].status, StatusCode::Renamed);
+        assert_eq!(entries[1].status, StatusCode::Copied);
+        assert_eq!(entries[1].original_path, Some("a"));
+        assert_eq!(entries[1].path, "b");
+        assert_eq!(entries[2].path, "next");
+        assert_eq!(entries[2].original_path, None);
+        for suffix in ["R100\0a\0", "R101\0a\0b\0", "C---\0a\0b\0", "R100\0\0b\0"] {
+            assert!(
+                parse_git_diff_raw(&format!("{metadata} {suffix}"))
+                    .collect::<Result<Vec<_>>>()
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

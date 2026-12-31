@@ -237,6 +237,92 @@ impl Fixture {
 }
 
 #[gpui::test]
+async fn java_shortcuts_filter_kind_before_resolving_or_editing(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    fixture.server.set_request_handler::<lsp::request::CodeActionRequest, _, _>({
+        let calls=calls.clone();
+        move |params, _| {
+            calls.lock().expect("calls").push(params.context.only);
+            async move {
+                let edit = json!({"changes":{(uri("lib/A.java")):[{"range":{
+                    "start":{"line":0,"character":9},"end":{"line":0,"character":9}
+                },"newText":" int value; "}] }});
+                Ok(Some(serde_json::from_value(json!([
+                    {"title":"Extract Method","kind":"source.organizeImports","edit":edit},
+                    {"title":"Generate","kind":"source.generateUnrelated","edit":edit},
+                    {"title":"Generate","kind":"source.generate.","edit":edit},
+                    {"title":"Unavailable","kind":"source.generate.accessors","disabled":{"reason":"unavailable"}},
+                    {"title":"生成访问器","kind":"source.generate.accessors","edit":edit},
+                    {"title":"Override","kind":"source.overrideMethods","edit":edit},
+                    {"title":"提取方法","kind":"refactor.extract.function","edit":edit},
+                    {"title":"Extract Variable","kind":"refactor.extract.variable","edit":edit}
+                ])).expect("code actions")))
+            }
+        }
+    });
+    let request = |operation, cx: &mut TestAppContext| {
+        fixture.project.update(cx, |project, cx| {
+            let anchor = fixture.buffer.read(cx).anchor_after(6);
+            project.java_refactor(
+                fixture.buffer.clone(),
+                anchor..anchor,
+                None,
+                Invocation::Operation(operation),
+                cx,
+            )
+        })
+    };
+    let Step::Menu(request_source, candidates) = request(JavaOperation::Generate, cx)
+        .await
+        .expect("generation menu")
+    else {
+        panic!("generators require an explicit choice")
+    };
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.title.as_str())
+            .collect::<Vec<_>>(),
+        ["生成访问器", "Override"]
+    );
+    let selected = candidates.into_iter().next().expect("accessors");
+    let preview = cx
+        .update(|cx| request_source.choose(selected, cx))
+        .await
+        .expect("preview generator");
+    assert!(matches!(preview, Step::Preview(_)));
+    let extraction = request(JavaOperation::ExtractMethod, cx)
+        .await
+        .expect("method action");
+    let Step::Preview(preview) = extraction else {
+        panic!("expected a preview")
+    };
+    assert_eq!(preview.title, "提取方法");
+    let missing = request(JavaOperation::IntroduceConstant, cx)
+        .await
+        .expect("no eligible action");
+    assert!(matches!(missing,Step::Menu(_,choices) if choices.is_empty()));
+    let kinds = |kind: JavaOperation| {
+        Some(
+            kind.kinds()
+                .iter()
+                .map(|value| lsp::CodeActionKind::new(value))
+                .collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(
+        *calls.lock().expect("requests"),
+        [
+            kinds(JavaOperation::Generate),
+            kinds(JavaOperation::ExtractMethod),
+            kinds(JavaOperation::IntroduceConstant)
+        ]
+    );
+    fixture.assert_original(cx).await;
+}
+
+#[gpui::test]
 async fn generated_java_rejects_refactoring_into_a_custom_processor_root(cx: &mut TestAppContext) {
     let fixture = fixture_with_processor(cx, true).await;
     let generated = Path::new(path!("/app/derived/Client.java"));
@@ -325,6 +411,221 @@ async fn generated_java_allows_a_handwritten_package_named_generated(cx: &mut Te
         ));
         assert!(request.root.relative(project, output, cx).is_err());
     });
+}
+
+#[gpui::test]
+async fn java_refactoring_rejects_changed_generation_without_an_import(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    let preview = fixture.preview(rename(), cx).await.expect("preview");
+    let tree = preview.root.id;
+    fixture.project.update(cx, |project, cx| {
+        let before = project
+            .java_project(tree)
+            .expect("import")
+            .snapshot()
+            .cloned();
+        project.java_processing_changed(tree, cx);
+        let after = project
+            .java_project(tree)
+            .expect("import")
+            .snapshot()
+            .cloned();
+        assert_eq!(
+            before.map(|model| model.revision),
+            after.map(|model| model.revision)
+        );
+    });
+    let error = fixture
+        .apply(preview, cx)
+        .await
+        .expect_err("obsolete preview");
+    assert!(error.to_string().contains("project changed"), "{error:?}");
+    fixture.assert_original(cx).await;
+}
+
+#[gpui::test]
+async fn java_usages_reject_late_results_and_stale_navigation(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    let caller =
+        lsp::Uri::from_file_path(Path::new(path!("/app/client/Client.java"))).expect("uri");
+    fixture
+        .server
+        .set_request_handler::<lsp::request::References, _, _>(move |_, _| {
+            let caller = caller.clone();
+            async move {
+                Ok(Some(vec![lsp::Location::new(
+                    caller,
+                    lsp::Range::new(lsp::Position::new(0, 15), lsp::Position::new(0, 16)),
+                )]))
+            }
+        });
+    let symbol = fixture.project.update(cx, |project, cx| {
+        let anchor = fixture.buffer.read(cx).anchor_after(6);
+        project
+            .java_symbol(fixture.buffer.clone(), anchor, cx)
+            .expect("class")
+    });
+    let query = |cx: &mut TestAppContext| {
+        fixture.project.update(cx, |project, cx| {
+            project.java_usages(&symbol, crate::java_project::JavaUsageKind::References, cx)
+        })
+    };
+    let usage = query(cx)
+        .await
+        .expect("current")
+        .project
+        .pop()
+        .expect("caller");
+    let snippets = |cx: &mut TestAppContext, rows| {
+        fixture.project.update(cx, |project, cx| {
+            project.java_usage_snippets(&symbol, rows, cx)
+        })
+    };
+    let count = |cx: &mut TestAppContext| {
+        fixture
+            .project
+            .read_with(cx, |project, cx| project.opened_buffers(cx).len())
+    };
+    let opened = count(cx);
+    let page = snippets(cx, vec![usage.clone(), usage.clone()])
+        .await
+        .expect("page");
+    let (text, range) = page.first().and_then(Option::as_ref).expect("source");
+    assert_eq!(text.get(range.clone()), Some("A"));
+    assert_eq!(page.first(), page.last());
+    assert_eq!(opened, count(cx), "preview must not open editor buffers");
+    assert!(snippets(cx, vec![usage.clone(); 33]).await.is_err());
+    let pending = query(cx);
+    fixture.project.update(cx, |project, cx| {
+        project.java_processing_changed(symbol.worktree_id(), cx)
+    });
+    assert!(
+        pending.await.is_err(),
+        "discard response to the old classpath"
+    );
+    assert!(snippets(cx, vec![usage.clone()]).await.is_err());
+    assert!(
+        fixture
+            .project
+            .update(cx, |project, cx| {
+                project.open_java_usage(&symbol, usage, cx)
+            })
+            .await
+            .is_err(),
+        "do not jump using a stale row"
+    );
+    let row = query(cx)
+        .await
+        .expect("requery")
+        .project
+        .pop()
+        .expect("caller");
+    fixture
+        .fs
+        .insert_file(
+            Path::new(path!("/app/client/Client.java")).to_path_buf(),
+            B.replace("A value", "B value").into_bytes(),
+        )
+        .await;
+    cx.run_until_parked();
+    assert!(
+        fixture
+            .project
+            .update(cx, |project, cx| {
+                project.open_java_usage(&symbol, row, cx)
+            })
+            .await
+            .is_err(),
+        "same-length replacement invalidates the location"
+    );
+}
+
+#[gpui::test]
+async fn java_usages_do_not_preview_private_or_aliased_targets(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    fixture
+        .fs
+        .insert_symlink(path!("/app/alias"), path!("/app/client").into())
+        .await;
+    cx.run_until_parked();
+    fixture
+        .server
+        .set_request_handler::<lsp::request::References, _, _>(move |_, _| async move {
+            let mut hits = Vec::new();
+            for folder in ["client", "alias"] {
+                let path = Path::new(path!("/app")).join(folder).join("Client.java");
+                hits.push(lsp::Location::new(
+                    lsp::Uri::from_file_path(path).expect("uri"),
+                    lsp::Range::new(lsp::Position::new(0, 15), lsp::Position::new(0, 16)),
+                ));
+            }
+            Ok(Some(hits))
+        });
+    let symbol = fixture.project.update(cx, |project, cx| {
+        let anchor = fixture.buffer.read(cx).anchor_after(6);
+        project
+            .java_symbol(fixture.buffer.clone(), anchor, cx)
+            .expect("class")
+    });
+    let query = |cx: &mut TestAppContext| {
+        fixture.project.update(cx, |project, cx| {
+            project.java_usages(&symbol, crate::java_project::JavaUsageKind::References, cx)
+        })
+    };
+    let results = query(cx).await.expect("references");
+    assert_eq!(results.project.len(), 1);
+    assert!(results.is_partial());
+    let row = results.project.into_iter().next().expect("visible caller");
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |user| {
+            user.project.worktree.private_files =
+                Some(serde_json::from_value(json!(["**/Client.java"])).expect("settings"));
+        })
+    });
+    assert!(
+        fixture
+            .project
+            .update(cx, |project, cx| project.open_java_usage(&symbol, row, cx))
+            .await
+            .is_err()
+    );
+    let hidden = query(cx).await.expect("restricted references");
+    assert!(hidden.project.is_empty() && hidden.is_partial());
+}
+
+#[gpui::test]
+async fn java_refactoring_rejects_a_pending_build_sync_even_with_a_snapshot(
+    cx: &mut TestAppContext,
+) {
+    let fixture = fixture(cx).await;
+    let preview = fixture.preview(rename(), cx).await.expect("preview");
+    let tree = preview.root.id;
+    fixture
+        .fs
+        .insert_file(
+            Path::new(path!("/app/pom.xml")).to_path_buf(),
+            b"<project/>".to_vec(),
+        )
+        .await;
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    fixture.project.read_with(cx, |project, _| {
+        assert!(
+            project
+                .java_project(tree)
+                .expect("stored import")
+                .snapshot()
+                .is_some()
+        );
+        assert_eq!(
+            project.java_semantic_state(tree, None),
+            JavaSemanticState::AwaitingBuildSync
+        );
+    });
+    assert!(fixture.apply(preview, cx).await.is_err());
+    assert!(fixture.preview(rename(), cx).await.is_err());
+    fixture.assert_original(cx).await;
 }
 
 #[gpui::test]
@@ -833,6 +1134,67 @@ async fn check_maven_sources(cx: &mut TestAppContext) -> Result<()> {
         println!("{name} · matched compiled sources and restored original");
     }
     assert_eq!(count, 21);
+    // The application scans a broader package than the library's test entry.
+    // Combining them would hide the service move that broke MyServiceTest.
+    let app = [String::from("com.example.multimodule")];
+    let tests = [String::from("com.example.multimodule.service")];
+    let contexts = [
+        (Path::new("DemoApplication.java"), app.as_slice()),
+        (Path::new("MyServiceTest.java"), tests.as_slice()),
+    ];
+    for (name, expected) in [
+        ("constructor-edit", Some("String")),
+        ("constructor-signature-edit", Some("boolean")),
+        ("move-edit", Some("MyServiceTest.java")),
+        ("move-child", None),
+    ] {
+        let raw = std::fs::read_to_string(data.join(format!("{name}.json")))?;
+        let base = lsp::Uri::from_file_path(&fixture)
+            .ok()
+            .context("Fixture URI")?;
+        let edit = serde_json::from_str(&raw.replace(
+            "file:///fixture/",
+            &format!("{}/", base.as_str().trim_end_matches('/')),
+        ))?;
+        let plan = Plan::parse(&fixture, edit)?;
+        let mut inputs = BTreeMap::new();
+        for path in plan.paths() {
+            if path.is_file() {
+                inputs.insert(
+                    path.to_owned(),
+                    Input {
+                        text: std::fs::read_to_string(path)?,
+                        version: None,
+                    },
+                );
+            }
+        }
+        let changes = plan.build(&inputs)?;
+        let component = changes
+            .iter()
+            .find(|change| {
+                change.old_path.as_deref().is_some_and(|path| {
+                    path.ends_with("MyService.java") || path.ends_with("ServiceProperties.java")
+                })
+            })
+            .context("Expected component edit")?;
+        let risks = impact::bean_risks(component, &contexts);
+        if let Some(expected) = expected {
+            ensure!(
+                risks.iter().any(|risk| risk.contains(expected)),
+                "Missing {name} risk: {risks:?}"
+            );
+            ensure!(
+                !risks
+                    .iter()
+                    .any(|risk| risk.contains("DemoApplication.java")),
+                "Application scan still covers the component"
+            );
+        } else {
+            ensure!(risks.is_empty(), "Moving to a child package is covered");
+        }
+        println!("{name} · checked component impact against recorded edit");
+    }
     Ok(())
 }
 
@@ -862,6 +1224,72 @@ async fn generic_jdt_quickfix_cannot_smuggle_a_resource_rename(cx: &mut TestAppC
         .await;
     assert!(result.is_err());
     fixture.assert_original(cx).await;
+}
+
+#[gpui::test]
+async fn rollback_cannot_unlink_an_atomic_save_while_checking_the_published_file(
+    cx: &mut TestAppContext,
+) {
+    let fixture = fixture(cx).await;
+    let original = fixture.preview(rename(), cx).await.expect("preview");
+    let (index, change) = original
+        .changes
+        .iter()
+        .enumerate()
+        .find(|(_, change)| change.old_path != change.new_path)
+        .expect("rename");
+    let fs = fixture.fs.clone();
+    let mut journal = disk::Journal::new(fs.clone(), original.root.path.clone());
+    let identity = journal
+        .write(index, change, original.before[index].as_ref(), None)
+        .await
+        .expect("publish")
+        .expect("published file");
+    let target = change.new_path.as_ref().expect("target");
+    let staged = target.with_file_name(".editor-save");
+    fs.insert_file(&staged, change.after.as_bytes().to_vec())
+        .await;
+    let saved = fs
+        .metadata(&staged)
+        .await
+        .expect("metadata")
+        .expect("staged file");
+    assert_ne!(identity.inode, saved.inode);
+    fs.before_load_bytes(
+        target,
+        Box::pin({
+            let fs = fs.clone();
+            let target = target.clone();
+            async move {
+                fs.rename(
+                    &staged,
+                    &target,
+                    fs::RenameOptions {
+                        overwrite: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("another editor saved the same text");
+            }
+        }),
+    );
+    let result = journal.rollback(&original.changes, &original.before).await;
+    assert_eq!(
+        fs.metadata(target)
+            .await
+            .expect("destination")
+            .map(|file| file.inode),
+        Some(saved.inode),
+        "rollback removed a file published by another editor"
+    );
+    assert!(result.is_err(), "a retained external edit must be reported");
+    assert_eq!(
+        fs.load(change.old_path.as_ref().expect("source"))
+            .await
+            .expect("restored"),
+        A
+    );
 }
 
 #[gpui::test]
@@ -933,5 +1361,167 @@ async fn explicit_close_of_the_preview_consumer_does_not_interrupt_publication(
             .update(cx, |project, cx| project.java_undo_preview(cx))
             .await
             .is_ok()
+    );
+}
+
+async fn switch_branch(fixture: &Fixture, name: &str, cx: &mut TestAppContext) {
+    let dot_git = Path::new(path!("/app/.git"));
+    if !fixture.fs.is_dir(dot_git).await {
+        fixture
+            .fs
+            .create_dir(dot_git)
+            .await
+            .expect("test repository");
+    }
+    fixture
+        .fs
+        .insert_file(
+            dot_git.join("HEAD"),
+            format!("ref: refs/heads/{name}\n").into_bytes(),
+        )
+        .await;
+    fixture.fs.set_branch_name(dot_git, Some(name));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    fixture
+        .project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.run_until_parked();
+    fixture.project.read_with(cx, |project, cx| {
+        let repository = project
+            .repositories(cx)
+            .values()
+            .next()
+            .expect("test repository")
+            .read(cx);
+        assert_eq!(
+            repository.branch.as_ref().map(|branch| branch.name()),
+            Some(name)
+        );
+    });
+}
+
+#[gpui::test]
+async fn java_preview_does_not_follow_or_revive_across_branch_changes(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    switch_branch(&fixture, "main", cx).await;
+    let first = fixture.preview(rename(), cx).await.expect("main preview");
+    switch_branch(&fixture, "review", cx).await;
+    assert!(fixture.apply(first.clone(), cx).await.is_err());
+    fixture.assert_original(cx).await;
+    switch_branch(&fixture, "main", cx).await;
+    assert!(fixture.apply(first, cx).await.is_err());
+    fixture.assert_original(cx).await;
+    let refreshed = fixture.preview(rename(), cx).await.expect("fresh preview");
+    fixture
+        .apply(refreshed, cx)
+        .await
+        .expect("apply fresh preview");
+    switch_branch(&fixture, "review", cx).await;
+    assert!(
+        fixture
+            .project
+            .update(cx, |project, cx| project.java_undo_preview(cx))
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .fs
+            .is_file(Path::new(path!("/app/lib/Renamed.java")))
+            .await
+    );
+}
+
+#[gpui::test]
+async fn java_request_rejects_new_source_generation_after_edit_undo(cx: &mut TestAppContext) {
+    let fixture = fixture(cx).await;
+    let consumer = fixture
+        .project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/app/client/Client.java"), cx)
+        })
+        .await
+        .expect("consumer");
+    let request = fixture
+        .project
+        .update(cx, |project, cx| {
+            let anchor = fixture.buffer.read(cx).anchor_after(6);
+            JavaRequest::new(project, fixture.buffer.clone(), anchor..anchor, None, cx)
+        })
+        .expect("initial request");
+    consumer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "\n")], None, cx);
+        buffer.finalize_last_transaction();
+        assert!(buffer.undo(cx).is_some());
+        assert!(!buffer.is_dirty());
+    });
+    cx.run_until_parked();
+    assert!(request.current(&mut cx.to_async()).is_err());
+    fixture.assert_original(cx).await;
+}
+
+#[gpui::test]
+async fn java_refactoring_rolls_back_when_another_source_changes_during_publication(
+    cx: &mut TestAppContext,
+) {
+    use futures::{channel::oneshot, future};
+    let fixture = fixture(cx).await;
+    let path = Path::new(path!("/app/client/Other.java"));
+    fixture
+        .fs
+        .insert_file(path, b"class Other {}\n".to_vec())
+        .await;
+    let peer = fixture
+        .project
+        .update(cx, |project, cx| project.open_local_buffer(path, cx))
+        .await
+        .expect("another source");
+    cx.run_until_parked();
+    let preview = fixture.preview(rename(), cx).await.expect("preview");
+    let (paused, waiting) = oneshot::channel();
+    let (allow, resume) = oneshot::channel();
+    let destination = Path::new(path!("/app/lib/Renamed.java"));
+    fixture.fs.before_load_bytes(
+        destination,
+        Box::pin(async move {
+            paused.send(()).expect("new name published");
+            resume.await.expect("resume publication");
+        }),
+    );
+    let request = fixture.project.update(cx, |project, cx| {
+        project.apply_java_refactoring(preview, cx)
+    });
+    let request = match future::select(waiting, request).await {
+        future::Either::Left((result, request)) => {
+            result.expect("observe rename");
+            request
+        }
+        future::Either::Right((result, _)) => panic!("transaction completed early: {result:?}"),
+    };
+    assert!(fixture.fs.is_file(destination).await);
+    peer.update(cx, |buffer, cx| {
+        buffer.edit([(13..13, " A reference; ")], None, cx);
+        buffer.finalize_last_transaction();
+    });
+    cx.run_until_parked();
+    allow.send(()).expect("release");
+    assert!(
+        request.await.is_err(),
+        "a new caller was added to an unplanned file"
+    );
+    cx.run_until_parked();
+    fixture.assert_original(cx).await;
+    peer.read_with(cx, |buffer, _| {
+        assert!(buffer.is_dirty());
+        assert_eq!(buffer.text(), "class Other { A reference; }\n");
+    });
+    assert!(
+        fixture
+            .project
+            .update(cx, |project, cx| project.java_undo_preview(cx))
+            .await
+            .is_err()
     );
 }

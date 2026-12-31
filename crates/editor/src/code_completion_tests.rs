@@ -521,6 +521,7 @@ impl CompletionBuilder {
             label: CodeLabel::plain(label.to_string(), filter_text),
             documentation: None,
             source: CompletionSource::Lsp {
+                origin: None,
                 insert_range: None,
                 server_id: LanguageServerId(0),
                 lsp_completion: Box::new(CompletionItem {
@@ -576,4 +577,685 @@ async fn filter_matches(
         background_executor,
     )
     .await
+}
+
+async fn java_completion_editor(
+    cx: &mut TestAppContext,
+    with_grammar: bool,
+) -> crate::test::editor_lsp_test_context::EditorLspTestContext {
+    use language::FakeLspAdapter;
+    crate::test::editor_lsp_test_context::EditorLspTestContext::new_with_adapter(
+        crate::test::editor_lsp_test_context::java_test_language(with_grammar),
+        FakeLspAdapter {
+            name: "jdtls",
+            capabilities: lsp::ServerCapabilities {
+                completion_provider: Some(lsp::CompletionOptions {
+                    resolve_provider: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            initializer: Some(Box::new(|server| {
+                server.set_request_handler::<lsp::request::ExecuteCommand, _, _>(|_, _| async {
+                    Ok(None)
+                });
+            })),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await
+}
+
+fn displayed_java_completions(
+    cx: &mut crate::test::editor_lsp_test_context::EditorLspTestContext,
+) -> Vec<CompletionItem> {
+    cx.update_editor(|editor, _, _| {
+        let menu = editor.context_menu.borrow();
+        let Some(crate::code_context_menus::CodeContextMenu::Completions(menu)) = menu.as_ref()
+        else {
+            return Vec::new();
+        };
+        let completions = menu.completions.borrow();
+        menu.entries
+            .borrow()
+            .iter()
+            .filter_map(|entry| {
+                completions
+                    .get(entry.as_match()?.candidate_id)?
+                    .source
+                    .lsp_completion(true)
+                    .map(|item| item.into_owned())
+            })
+            .collect()
+    })
+}
+
+#[gpui::test]
+async fn smart_completion_uses_expected_type_and_restores_the_ordinary_list(
+    cx: &mut TestAppContext,
+) {
+    use crate::actions::{ConfirmCompletion, ShowCompletions, Undo};
+    let mut cx = java_completion_editor(cx, true).await;
+    cx.set_state("class Example { String value() { return getˇ; } }");
+    cx.update(|_, cx| {
+        let bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            settings::DEFAULT_KEYMAP_PATH,
+            cx,
+        )
+        .expect("native shortcuts");
+        cx.bind_keys(bindings);
+    });
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(|_, _| async {
+            let items = [
+                ("getCount", "int", true),
+                ("getTitle", "String", false),
+                ("getNone", "void", false),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (label, ty, preselect))| CompletionItem {
+                kind: Some(CompletionItemKind::METHOD),
+                label: label.into(),
+                detail: Some(format!("Example.{label}() : {ty}")),
+                label_details: Some(lsp::CompletionItemLabelDetails {
+                    detail: Some("()".into()),
+                    description: Some(ty.into()),
+                }),
+                sort_text: Some(index.to_string()),
+                preselect: Some(preselect),
+                insert_text: Some(format!("{label}()")),
+                ..Default::default()
+            })
+            .collect();
+            Ok(Some(lsp::CompletionResponse::Array(items)))
+        });
+    cx.lsp
+        .set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(|item, _| async move {
+            Ok(item)
+        });
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor
+            .buffer()
+            .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        editor.show_completions(&ShowCompletions, window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(displayed_java_completions(&mut cx).len(), 3);
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    let smart = displayed_java_completions(&mut cx);
+    assert_eq!(
+        smart
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        ["getTitle"]
+    );
+    cx.update_editor(|editor, window, cx| editor.show_completions(&ShowCompletions, window, cx));
+    cx.run_until_parked();
+    assert_eq!(displayed_java_completions(&mut cx).len(), 3);
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+    })
+    .expect("completion")
+    .await
+    .expect("apply");
+    cx.run_until_parked();
+    cx.assert_editor_state("class Example { String value() { return getTitle()ˇ; } }");
+    cx.dispatch_action(Undo);
+    cx.run_until_parked();
+    cx.assert_editor_state("class Example { String value() { return getˇ; } }");
+}
+
+#[gpui::test]
+async fn java_completion_resolved_import_is_undone_with_the_insertion(cx: &mut TestAppContext) {
+    use crate::actions::{ConfirmCompletion, ShowCompletions, Undo};
+    let mut cx = java_completion_editor(cx, false).await;
+    cx.set_state("package shop;\n\nclass Order {\n    BigDecˇ amount;\n}\n");
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(|_, _| async {
+            let item = CompletionItem {
+                kind: Some(CompletionItemKind::CLASS),
+                label: "BigDecimal".into(),
+                detail: Some("java.math.BigDecimal".into()),
+                sort_text: Some("999999180".into()),
+                text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit::new(
+                    lsp::Range::new(lsp::Position::new(3, 4), lsp::Position::new(3, 10)),
+                    "BigDecimal".into(),
+                ))),
+                ..Default::default()
+            };
+            Ok(Some(lsp::CompletionResponse::Array(vec![item])))
+        });
+    cx.lsp
+        .set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(
+            |mut item, _| async move {
+                item.additional_text_edits = Some(vec![lsp::TextEdit::new(
+                    lsp::Range::new(lsp::Position::new(0, 13), lsp::Position::new(2, 0)),
+                    "\n\nimport java.math.BigDecimal;\n\n".into(),
+                )]);
+                Ok(item)
+            },
+        );
+    cx.update_editor(|editor, window, cx| {
+        editor.disable_word_completions();
+        editor
+            .buffer()
+            .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+    })
+    .expect("BigDecimal completion")
+    .await
+    .expect("additional import");
+    cx.run_until_parked();
+    cx.assert_editor_state("package shop;\n\nimport java.math.BigDecimal;\n\nclass Order {\n    BigDecimalˇ amount;\n}\n");
+    cx.dispatch_action(Undo);
+    cx.assert_editor_state("package shop;\n\nclass Order {\n    BigDecˇ amount;\n}\n");
+}
+
+#[gpui::test]
+async fn java_completion_existing_list_arguments_rank_the_matching_overload(
+    cx: &mut TestAppContext,
+) {
+    use crate::actions::{ConfirmCompletionReplace, ShowCompletions, Undo};
+    let mut cx =
+        java_completion_editor(cx, std::env::var_os("LUMA_JDT_COMPLETION_REPLAY").is_some()).await;
+    let initial = "class Order { Object names() { return List.oˇ(\"Jan\", \"Feb\", \"Mar\", \"Apr\", \"May\", \"Jun\", \"Jul\", \"Aug\", \"Sep\"); } }";
+    cx.set_state(initial);
+    let start = initial.find("oˇ").expect("prefix") as u32;
+    cx.lsp
+        .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+            let mut items = Vec::new();
+            for signature in [
+                "()",
+                "(E... elements)",
+                "(E e1)",
+                "(E e1, E e2)",
+                "(E e1, E e2, E e3)",
+                "(E e1, E e2, E e3, E e4)",
+                "(E e1, E e2, E e3, E e4, E e5)",
+                "(E e1, E e2, E e3, E e4, E e5, E e6)",
+                "(E e1, E e2, E e3, E e4, E e5, E e6, E e7)",
+                "(E e1, E e2, E e3, E e4, E e5, E e6, E e7, E e8)",
+                "(E e1, E e2, E e3, E e4, E e5, E e6, E e7, E e8, E e9)",
+                "(E e1, E e2, E e3, E e4, E e5, E e6, E e7, E e8, E e9, E e10)",
+            ] {
+                items.push(CompletionItem {
+                    label: "of".into(),
+                    kind: Some(CompletionItemKind::METHOD),
+                    detail: Some(format!("List.of{signature} : List<E>")),
+                    filter_text: Some(format!("of{signature} : List<E>")),
+                    sort_text: Some("999998699".into()),
+                    label_details: Some(lsp::CompletionItemLabelDetails {
+                        detail: Some(signature.into()),
+                        description: Some("List<E>".into()),
+                    }),
+                    text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit::new(
+                        lsp::Range::new(
+                            lsp::Position::new(0, start),
+                            lsp::Position::new(0, start + 1),
+                        ),
+                        "of".into(),
+                    ))),
+                    ..Default::default()
+                });
+            }
+            Ok(Some(lsp::CompletionResponse::Array(items)))
+        });
+    cx.lsp
+        .set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(|item, _| async move {
+            Ok(item)
+        });
+    cx.update_editor(|editor, window, cx| {
+        editor.disable_word_completions();
+        editor
+            .buffer()
+            .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.run_until_parked();
+    let ranked = displayed_java_completions(&mut cx);
+    assert_eq!(ranked.len(), 12, "all overloads remain selectable");
+    assert_eq!(
+        ranked.first().and_then(|item| item.detail.as_deref()),
+        Some("List.of(E e1, E e2, E e3, E e4, E e5, E e6, E e7, E e8, E e9) : List<E>")
+    );
+    cx.update_editor(|editor, window, cx| {
+        editor.confirm_completion_replace(&ConfirmCompletionReplace, window, cx)
+    })
+    .expect("completion")
+    .await
+    .expect("apply");
+    cx.assert_editor_state(&initial.replace("oˇ(", "ofˇ("));
+    cx.dispatch_action(Undo);
+    cx.assert_editor_state(initial);
+    if let Some(path) = std::env::var_os("LUMA_JDT_COMPLETION_REPLAY") {
+        replay_java_completions(&mut cx, &std::path::PathBuf::from(path)).await;
+    }
+}
+
+// Optional local captures add full protocol and compiler checks without shipping
+// private workspaces or requiring an installed JDK on every editor test host.
+async fn replay_java_completions(
+    cx: &mut crate::test::editor_lsp_test_context::EditorLspTestContext,
+    path: &std::path::Path,
+) {
+    use crate::actions::{ConfirmCompletionReplace, ShowCompletions, Undo};
+    #[derive(serde::Deserialize)]
+    struct Capture {
+        name: String,
+        initial: String,
+        target: String,
+        expected: String,
+        response: lsp::CompletionResponse,
+        resolved: Vec<CompletionItem>,
+    }
+    #[cfg(unix)]
+    if let Some(directory) = std::env::var_os("LUMA_VALUE_FLOW_CORPUS") {
+        let directory = std::path::PathBuf::from(directory);
+        assert!(directory.is_absolute() && directory.ends_with("luma-native-fixtures/corpus"));
+        assert_eq!(
+            directory.canonicalize().expect("isolated source snapshot"),
+            directory
+        );
+        let fake = cx.update_editor(|editor, _, cx| {
+            editor.project().expect("project").read(cx).fs().as_fake()
+        });
+        let root = crate::test::editor_lsp_test_context::EditorLspTestContext::root_path();
+        fake.insert_tree_from_real_fs(root.join("background"), directory)
+            .await;
+        cx.run_until_parked();
+        let files = cx.editor(|editor, _, cx| {
+            editor
+                .project()
+                .expect("project")
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .expect("visible corpus")
+                .read(cx)
+                .snapshot()
+                .visible_file_count()
+        });
+        assert!(files >= 16212, "incomplete corpus: {files}");
+        eprintln!("JAVA_COMPLETION_CORPUS visible={files}");
+    }
+    let cases: Vec<Capture> =
+        serde_json::from_slice(&std::fs::read(path).expect("completion fixture"))
+            .expect("JDT capture");
+    let mut top_five = 0;
+    let mut first = 0;
+    for case in &cases {
+        cx.set_state(&case.initial);
+        let response = case.response.clone();
+        let resolved = case.resolved.clone();
+        cx.lsp
+            .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| {
+                let response = response.clone();
+                async move { Ok(Some(response)) }
+            });
+        cx.lsp
+            .set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(move |item, _| {
+                let resolution = resolved
+                    .iter()
+                    .find(|reply| {
+                        reply.command == item.command
+                            && reply.label == item.label
+                            && reply.detail == item.detail
+                    })
+                    .cloned()
+                    .unwrap_or(item);
+                async move { Ok(resolution) }
+            });
+        cx.run_until_parked();
+        let started = std::time::Instant::now();
+        cx.update_editor(|editor, window, cx| {
+            editor
+                .buffer()
+                .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+            editor.show_completions(&ShowCompletions, window, cx);
+        });
+        cx.run_until_parked();
+        let menu_us = started.elapsed().as_micros();
+        let ranked = displayed_java_completions(cx);
+        let index = ranked
+            .iter()
+            .position(|item| item.detail.as_ref() == Some(&case.target))
+            .unwrap_or_else(|| panic!("missing JDT signature: {}", case.target));
+        first += usize::from(index == 0);
+        top_five += usize::from(index < 5);
+        println!("JDT {} rank {} {}", case.name, index + 1, case.target);
+        cx.dispatch_action(menu::SelectFirst);
+        for _ in 0..index {
+            cx.dispatch_action(menu::SelectNext);
+        }
+        // Multiple overloads can produce identical source text. Assert the
+        // actual selection and its resolve route, not just the final buffer.
+        cx.update_editor(|editor, _, _| {
+            let context_menu = editor.context_menu.borrow();
+            let Some(crate::code_context_menus::CodeContextMenu::Completions(menu)) =
+                context_menu.as_ref()
+            else {
+                panic!("missing completion menu for {}", case.name);
+            };
+            let entries = menu.entries.borrow();
+            let selected = entries
+                .get(menu.selected_item)
+                .and_then(|entry| entry.as_match())
+                .expect("selected completion");
+            let completions = menu.completions.borrow();
+            let item = completions
+                .get(selected.candidate_id)
+                .and_then(|item| item.source.lsp_completion(true))
+                .expect("JDT completion");
+            assert_eq!(item.detail.as_ref(), Some(&case.target), "{}", case.name);
+            assert!(
+                case.resolved.iter().any(|reply| {
+                    reply.command == item.command
+                        && reply.detail == item.detail
+                        && reply.label == item.label
+                }),
+                "wrong resolve route for {}",
+                case.name
+            );
+        });
+        let committing = std::time::Instant::now();
+        cx.update_editor(|editor, window, cx| {
+            editor.confirm_completion_replace(&ConfirmCompletionReplace, window, cx)
+        })
+        .expect("completion")
+        .await
+        .expect("apply JDT edit");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.buffer_text(),
+            case.expected,
+            "JDT edit for {}",
+            case.name
+        );
+        let commit_us = committing.elapsed().as_micros();
+        cx.dispatch_action(Undo);
+        cx.assert_editor_state(&case.initial);
+        eprintln!(
+            "JDT_TIMING case={} menu_us={menu_us} commit_us={commit_us}",
+            case.name
+        );
+    }
+    println!(
+        "JDT first {first}, top five {top_five}, insert and undo {}",
+        cases.len()
+    );
+    assert!(!cases.is_empty() && top_five == cases.len());
+}
+
+#[gpui::test]
+async fn java_completion_uses_arguments_before_the_grammar_is_ready(cx: &mut TestAppContext) {
+    use crate::actions::ShowCompletions;
+
+    let mut cx = java_completion_editor(cx, false).await;
+    cx.lsp
+        .set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(|item, _| async move {
+            Ok(item)
+        });
+    let mut failures = Vec::new();
+    for (expression, signatures, expected) in [
+        ("(12L)", ["(boolean flag)", "(long value)"], "(long value)"),
+        ("(names)", ["(E first)", "(E... values)"], "(E... values)"),
+        (
+            "(new int[]{2, 4})",
+            ["(float[] data)", "(int[] data)"],
+            "(int[] data)",
+        ),
+        (
+            "(combine(3, 4), 'x')",
+            ["(int n, boolean flag)", "(int n, char unit)"],
+            "(int n, char unit)",
+        ),
+        (
+            "(\"x,y\", ",
+            ["(int n)", "(String key, int n)"],
+            "(String key, int n)",
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(expression, [left, right], expected)| {
+        [
+            (expression, [left, right], expected),
+            (expression, [right, left], expected),
+        ]
+    }) {
+        let initial = format!(
+            "class Orders {{ Object find(String[] names) {{ return Choices.chˇ{expression}; }} }}"
+        );
+        cx.set_state(&initial);
+        let start = initial.find("chˇ").expect("method prefix") as u32;
+        cx.lsp
+            .set_request_handler::<lsp::request::Completion, _, _>(move |_, _| async move {
+                let items = signatures.map(|signature| CompletionItem {
+                    label: "choose".into(),
+                    kind: Some(CompletionItemKind::METHOD),
+                    sort_text: Some("999998555".into()),
+                    label_details: Some(lsp::CompletionItemLabelDetails {
+                        detail: Some(signature.into()),
+                        description: Some("Object".into()),
+                    }),
+                    text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit::new(
+                        lsp::Range::new(
+                            lsp::Position::new(0, start),
+                            lsp::Position::new(0, start + 2),
+                        ),
+                        "choose".into(),
+                    ))),
+                    ..Default::default()
+                });
+                Ok(Some(lsp::CompletionResponse::Array(items.into())))
+            });
+        cx.update_editor(|editor, window, cx| {
+            editor.disable_word_completions();
+            editor.show_completions(&ShowCompletions, window, cx);
+        });
+        cx.run_until_parked();
+        let ranked = displayed_java_completions(&mut cx);
+        assert_eq!(ranked.len(), signatures.len(), "{expression}");
+        let first = ranked
+            .first()
+            .and_then(|item| item.label_details.as_ref()?.detail.as_deref());
+        if first != Some(expected) {
+            failures.push(format!("{expression} expected {expected}, got {first:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[gpui::test]
+async fn java_completion_ranks_java_syntax_in_the_current_scope(cx: &mut TestAppContext) {
+    use gpui::AppContext as _;
+    use language::Buffer;
+
+    if std::env::var_os("LUMA_JAVA_TEST_GRAMMAR").is_none() {
+        return;
+    }
+    let language = Arc::new(crate::test::editor_lsp_test_context::java_test_language(
+        true,
+    ));
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    let mut failures = Vec::new();
+    let cases = [
+        ("(names)", ["(E first)", "(E... values)"], 1),
+        (
+            "(entries)",
+            ["(int index)", "(Map<String,List<Long>> items)"],
+            1,
+        ),
+        ("(values)", ["(Object value)", "(long[] values)"], 1),
+        ("(new int[]{1, 2})", ["(E value)", "(E... values)"], 0),
+        ("((float) amount)", ["(double amount)", "(float amount)"], 1),
+        (
+            "(combine(1, 2), -1L",
+            ["(int n, int value)", "(int n, long value)"],
+            1,
+        ),
+        ("(names, ", ["(String[] a)", "(String[] a, int b)"], 1),
+        ("(32L", ["(int n)", "(long n)"], 1),
+        (
+            "(Map.<K, V>of(), 3, 4.5d)",
+            [
+                "(Map<K,V> m, int a, int b)",
+                "(Map<K,V> m, double a, double b)",
+            ],
+            1,
+        ),
+        ("(unknown())", ["(long amount)", "(boolean flag)"], 0),
+        ("(null)", ["(String name)", "(Object value)"], 0),
+    ];
+    for ((arguments, signatures, expected), suffix) in cases.into_iter().flat_map(|case| {
+        std::iter::once((case, "; } }")).chain((!case.0.ends_with(')')).then_some((case, "")))
+    }) {
+        let source = format!(
+            "class X {{ Object find(String[] names, Map<String, List<Long>> entries) {{ long[] values = null; return A.ch{arguments}{suffix}"
+        );
+        let start = source.find("ch(").expect("method prefix");
+        let end = start + 2;
+        let buffer = cx.new(|cx| Buffer::local(source, cx).with_language(language.clone(), cx));
+        cx.condition(&buffer, |buffer, _| !buffer.is_parsing())
+            .await;
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        assert!(snapshot.syntax_ancestor(end..end + 1).is_some());
+        let completions = signatures.map(|signature| {
+            let mut completion = CompletionBuilder::method("choose", None, "100");
+            completion.replace_range = snapshot.anchor_before(start)..snapshot.anchor_after(end);
+            if let CompletionSource::Lsp { lsp_completion, .. } = &mut completion.source {
+                lsp_completion.label_details = Some(lsp::CompletionItemLabelDetails {
+                    detail: Some(signature.into()),
+                    description: None,
+                });
+            }
+            completion
+        });
+        let mut matches = [0, 1].map(|candidate_id| StringMatch {
+            candidate_id,
+            positions: vec![0, 1],
+            score: 1.0,
+            string: "choose".into(),
+        });
+        crate::completions::java::rank(
+            &mut matches,
+            &completions,
+            &snapshot,
+            |_| "ch",
+            LanguageServerId(0),
+        );
+        if matches.map(|item| item.candidate_id) != [expected, 1 - expected] {
+            failures.push(format!("{arguments}{suffix}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[gpui::test]
+fn java_completion_crosses_relevance_only_for_proven_overloads(cx: &mut TestAppContext) {
+    use gpui::AppContext as _;
+    use language::Buffer;
+
+    cx.update(|cx| {
+        let store = settings::SettingsStore::test(cx);
+        cx.set_global(store);
+    });
+    #[derive(Debug)]
+    enum Boundary {
+        SameMethod,
+        Selected,
+        Group,
+        OtherServer,
+        Replacement,
+        Insert,
+        Snippet,
+    }
+    for (expression, boundary, expected) in [
+        ("(\"sku\")", Boundary::SameMethod, [2, 1, 0]),
+        ("(\"sku\")", Boundary::Selected, [0, 1, 2]),
+        ("(\"sku\")", Boundary::Group, [0, 1, 2]),
+        ("(\"sku\")", Boundary::OtherServer, [0, 1, 2]),
+        ("(\"sku\")", Boundary::Replacement, [0, 1, 2]),
+        ("(\"sku\")", Boundary::Insert, [0, 1, 2]),
+        ("(\"sku\")", Boundary::Snippet, [0, 1, 2]),
+        ("(unknown())", Boundary::SameMethod, [0, 1, 2]),
+        ("(42)", Boundary::SameMethod, [0, 1, 2]),
+    ] {
+        let source = format!("class X {{ void call() {{ items.cho{expression}; }} }}");
+        let start = source.find("cho(").expect("method prefix");
+        let buffer = cx.new(|cx| Buffer::local(source, cx));
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.snapshot());
+        let completions = [
+            ("choose", "(int index)", "100"),
+            ("chooseAll", "()", "120"),
+            ("choose", "(Object item)", "140"),
+        ]
+        .map(|(name, signature, relevance)| {
+            let mut completion = CompletionBuilder::method(name, None, relevance);
+            completion.replace_range =
+                snapshot.anchor_before(start)..snapshot.anchor_after(start + 3);
+            if let CompletionSource::Lsp {
+                lsp_completion,
+                server_id,
+                insert_range,
+                ..
+            } = &mut completion.source
+            {
+                lsp_completion.label_details = Some(lsp::CompletionItemLabelDetails {
+                    detail: Some(signature.into()),
+                    description: None,
+                });
+                if relevance == "100" {
+                    match boundary {
+                        Boundary::SameMethod => {}
+                        Boundary::Selected => lsp_completion.preselect = Some(true),
+                        Boundary::Group => {
+                            completion.group = Some(project::CompletionGroup {
+                                key: "other".into(),
+                                label: None,
+                            })
+                        }
+                        Boundary::OtherServer => *server_id = LanguageServerId(1),
+                        Boundary::Replacement => {
+                            completion.replace_range.start = snapshot.anchor_before(start + 1)
+                        }
+                        Boundary::Insert => *insert_range = Some(completion.replace_range.clone()),
+                        Boundary::Snippet => completion.new_text = "choose($1)".into(),
+                    }
+                }
+            }
+            completion
+        });
+        let mut matches = [0, 1, 2].map(|candidate_id| StringMatch {
+            candidate_id,
+            positions: vec![0, 1, 2],
+            score: 1.0,
+            string: "choose".into(),
+        });
+        crate::completions::java::rank(
+            &mut matches,
+            &completions,
+            &snapshot,
+            |_| "cho",
+            LanguageServerId(0),
+        );
+        assert_eq!(
+            matches.map(|item| item.candidate_id),
+            expected,
+            "{expression} {boundary:?}"
+        );
+    }
 }

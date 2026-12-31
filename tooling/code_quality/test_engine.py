@@ -17,7 +17,7 @@ def save(path, text):
 
 
 class Engine:
-    def __init__(self, bundle, directory, bridge):
+    def __init__(self, bundle, directory, bridge, *, trace_plugins=False):
         self.project = directory / "项目 with spaces"
         self.project.mkdir()
         work = directory / "work"
@@ -31,8 +31,10 @@ class Engine:
         env["PATH"] = os.pathsep.join((str(node.parent), str(java.parent)))
         classpath = os.pathsep.join((str(bridge), str(bundle / "server/sonarlint-ls.jar")))
         self.started = time.monotonic()
+        self.classes = work / "classes.log"
+        trace = ["-Xlog:class+load=info:file=classes.log"] if trace_plugins else []
         self.process = subprocess.Popen([
-            java, "-Xmx512m", "-XX:ActiveProcessorCount=2", "-Dfile.encoding=UTF-8",
+            java, *trace, "-Xmx512m", "-XX:ActiveProcessorCount=2", "-Dfile.encoding=UTF-8",
             "-Djava.awt.headless=true", "-Dsonarlint.telemetry.disabled=true",
             "-Dsonarlint.monitoring.enabled=false", f"-Duser.home={work}", f"-Djava.io.tmpdir={work}",
             "-cp", classpath, "LumaAnalyzer", bundle / "analyzers", work, node,
@@ -114,6 +116,31 @@ def check_java_review(engine):
         assert findings[key]["range"]
     muted = engine.scan("java", name, source, rules={key: {"enabled": False} for key in rules})
     assert rules.isdisjoint(issue["rule"] for issue in muted["issues"])
+
+
+def check_first_language(bundle, bridge, first):
+    java = {"org.sonar.plugins.java.JavaPlugin", "org.sonar.java.se.plugin.JavaSEPlugin"}
+    python = {"org.sonar.plugins.python.PythonPlugin"}
+    unrelated = {"org.sonar.plugins.javascript.JavaScriptPlugin", "org.sonarsource.kotlin.plugin.KotlinPlugin"}
+    initial, later = (java, python) if first == "java" else (python, java)
+    check_first, check_later = (check_java_review, check_python) if first == "java" else (check_python, check_java_review)
+    with tempfile.TemporaryDirectory() as tmp:
+        engine = Engine(bundle, Path(tmp).resolve(), bridge, trace_plugins=True)
+        try:
+            check_first(engine)
+            loaded = engine.classes.read_text(encoding="utf-8", errors="replace")
+            assert all(f" {name} source:" in loaded for name in initial)
+            assert not any(f" {name} source:" in loaded for name in later | unrelated), first
+            check_later(engine)
+            switched = engine.classes.read_text(encoding="utf-8", errors="replace")
+            assert all(f" {name} source:" in switched for name in later)
+            check_first(engine)
+            again = engine.classes.read_text(encoding="utf-8", errors="replace")
+            for name in initial | later:
+                assert again.count(f" {name} source:") == switched.count(f" {name} source:")
+        finally:
+            engine.close()
+    print(f"Passed {engine.serial} requests starting with {first}")
 
 
 def check_java(engine):
@@ -274,8 +301,11 @@ def main():
     parser.add_argument("--bridge", type=Path, help="Override bridge.jar with compiled development classes")
     options = parser.parse_args()
     bundle = options.bundle.resolve()
+    bridge = (options.bridge or bundle / "bridge.jar").resolve()
+    for language in ("java", "py"):
+        check_first_language(bundle, bridge, language)
     with tempfile.TemporaryDirectory() as tmp:
-        engine = Engine(bundle, Path(tmp).resolve(), (options.bridge or bundle / "bridge.jar").resolve())
+        engine = Engine(bundle, Path(tmp).resolve(), bridge)
         try:
             check_python(engine)
             check_java_review(engine)

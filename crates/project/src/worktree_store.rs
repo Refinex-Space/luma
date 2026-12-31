@@ -1047,7 +1047,11 @@ impl WorktreeStore {
 
             if visible {
                 cx.update(|cx| {
-                    cx.add_recent_document(abs_path.as_path());
+                    // A visible worktree may belong to a headless macOS host.
+                    // AppKit's recent-documents service is a global desktop side effect.
+                    if !cfg!(target_os = "macos") || cx.graphical_environment().is_some() {
+                        cx.add_recent_document(abs_path.as_path());
+                    }
                 });
             }
 
@@ -1332,6 +1336,10 @@ impl WorktreeStore {
                 }
             })
             .collect()
+    }
+
+    pub(crate) fn is_shared(&self) -> bool {
+        self.downstream_client.is_some()
     }
 
     pub fn shared(

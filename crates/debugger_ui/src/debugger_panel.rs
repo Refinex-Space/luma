@@ -6,9 +6,9 @@ use crate::session::running::breakpoint_list::BreakpointList;
 use crate::{
     ClearAllBreakpoints, Continue, ContinueThread, CopyDebugAdapterArguments, Detach,
     FocusBreakpointList, FocusConsole, FocusFrames, FocusLoadedSources, FocusModules,
-    FocusTerminal, FocusVariables, NewProcessModal, NewProcessMode, Pause, RerunSession, StepInto,
-    StepOut, StepOver, Stop, ToggleExpandItem, ToggleSessionPicker, ToggleThreadPicker,
-    persistence, spawn_task_or_modal,
+    FocusTerminal, FocusVariables, NewProcessModal, NewProcessMode, Pause, RerunSession,
+    ShowExecutionPoint, SmartStepInto, StepInto, StepOut, StepOver, Stop, ToggleExpandItem,
+    ToggleSessionPicker, ToggleThreadPicker, persistence, spawn_task_or_modal,
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::IndexMap;
@@ -25,30 +25,98 @@ use gpui::{
 
 use itertools::Itertools as _;
 use language::Buffer;
-use project::debugger::session::{Session, SessionQuirks, SessionState, SessionStateEvent};
+use project::debugger::session::{
+    Session, SessionEndReason, SessionQuirks, SessionState, SessionStateEvent, ThreadId,
+};
+use project::java_context::TestRelation;
 use project::{DebugScenarioContext, Fs, ProjectPath, TaskSourceKind, WorktreeId};
 use project::{Project, debugger::session::ThreadStatus};
 use rpc::proto::{self};
 use settings::Settings;
 use std::sync::Arc;
 use task::{DebugScenario, SharedTaskContext};
+use tasks_ui::TaskSelection;
 
 use ui::{
     ButtonLike, ContextMenu, Divider, ElevationIndex, PopoverMenu, PopoverMenuHandle, SplitButton,
     Tab, TintColor, Tooltip, prelude::*,
 };
 use util::redact::redact_command;
-use util::rel_path::RelPath;
+use util::rel_path::{RelPath, RelPathBuf};
 use util::{ResultExt, debug_panic, maybe};
 use workspace::SplitDirection;
 use workspace::item::SaveOptions;
+use workspace::tasks::TaskSourceSnapshot;
 use workspace::{
-    Item, Pane, Workspace,
+    DockData, Item, Pane, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
 };
 use zed_actions::debug_panel::ToggleFocus;
 
 pub struct DebuggerHistoryFeatureFlag;
+
+#[derive(Clone)]
+pub(crate) struct DebugLaunch {
+    workspace: WeakEntity<Workspace>,
+    pub(crate) tree: WorktreeId,
+    source: TaskSourceSnapshot,
+    selection: Option<(TaskSelection, TaskSourceKind)>,
+    test_relation: Option<TestRelation>,
+    uses_editor: bool,
+}
+
+impl DebugLaunch {
+    pub(crate) fn uses_editor(scenario: &DebugScenario) -> bool {
+        fn has_variable(value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::Array(values) => values.iter().any(has_variable),
+                serde_json::Value::Object(values) => values.values().any(has_variable),
+                serde_json::Value::String(value) => value.split('$').skip(1).any(|suffix| {
+                    let name = suffix
+                        .strip_prefix('{')
+                        .unwrap_or(suffix)
+                        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                        .next()
+                        .unwrap_or_default();
+                    name.parse::<task::VariableName>()
+                        .is_ok_and(|variable| TaskSelection::editor_variable(&variable))
+                }),
+                _ => false,
+            }
+        }
+
+        // A named build can resolve against the current document's task provider.
+        scenario.build.is_some() || has_variable(&scenario.config)
+    }
+
+    pub(crate) fn current(&self, project: &Project, cx: &App) -> bool {
+        let Some(owner) = self.workspace.upgrade() else {
+            return false;
+        };
+        let workspace = owner.read(cx);
+        !workspace.persistence_suspended()
+            && workspace.multi_workspace().is_none_or(|multi| {
+                multi
+                    .upgrade()
+                    .is_some_and(|multi| multi.read(cx).workspace() == &owner)
+            })
+            && self.source.current(project, Some(self.tree), cx)
+            && self
+                .test_relation
+                .as_ref()
+                .is_none_or(|relation| relation.is_current(project, cx))
+            && self.selection.as_ref().is_none_or(|(selection, kind)| {
+                selection.current(
+                    workspace,
+                    project,
+                    Some(self.tree),
+                    kind,
+                    self.uses_editor,
+                    cx,
+                )
+            })
+    }
+}
 
 impl FeatureFlag for DebuggerHistoryFeatureFlag {
     const NAME: &'static str = "debugger-history";
@@ -58,13 +126,139 @@ register_feature_flag!(DebuggerHistoryFeatureFlag);
 
 const DEBUG_PANEL_KEY: &str = "DebugPanel";
 
+struct DebugLayout {
+    position: DockPosition,
+    previous: DockData,
+    automatic: DockData,
+    focus: Option<gpui::WeakFocusHandle>,
+    _watch: Subscription,
+}
+
+impl DebugLayout {
+    fn unchanged(&self, workspace: &Workspace, cx: &App) -> bool {
+        !workspace.is_agent_mode() && workspace.dock_state(self.position, cx) == self.automatic
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DebugTarget {
+    state: EntityId,
+    session: SessionId,
+    pause: u64,
+    thread: Option<ThreadId>,
+    status: Option<ThreadStatus>,
+    frame: Option<dap::StackFrameId>,
+    building: bool,
+    terminated: bool,
+}
+
+impl DebugTarget {
+    pub(crate) fn new(state: &Entity<RunningState>, cx: &App) -> Self {
+        let running = state.read(cx);
+        let session = running.session().read(cx);
+        Self {
+            state: state.entity_id(),
+            session: running.session_id(),
+            pause: session.pause_generation(),
+            thread: running.thread_id(),
+            status: running.thread_status(cx),
+            frame: running.selected_stack_frame_id(cx),
+            building: session.is_building(),
+            terminated: session.is_terminated(),
+        }
+    }
+
+    pub(crate) fn current(
+        self,
+        panel: &WeakEntity<DebugPanel>,
+        cx: &App,
+    ) -> Option<Entity<RunningState>> {
+        let session = panel.upgrade()?.read(cx).active_session()?;
+        let state = session.read(cx).running_state();
+        (Self::new(state, cx) == self).then(|| state.clone())
+    }
+
+    // GPUI keeps a pending mouse press by element ID across redraws. A newly
+    // selected target must never inherit the release of a previous target.
+    pub(crate) fn button_id(self, id: &'static str) -> ElementId {
+        (ElementId::from(id), format!("{self:?}")).into()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DebugControl {
+    id: &'static str,
+    icon: IconName,
+    label: &'static str,
+    action: &'static dyn Action,
+    disabled: Option<&'static str>,
+    invoke: fn(&mut RunningState, &mut Window, &mut Context<RunningState>),
+}
+
+impl DebugControl {
+    fn handler(
+        self,
+        panel: WeakEntity<DebugPanel>,
+        target: DebugTarget,
+    ) -> impl Fn(&mut Window, &mut App) {
+        move |window, cx| {
+            if let Some(current) = target.current(&panel, cx) {
+                current.update(cx, |state, cx| (self.invoke)(state, window, cx));
+            }
+        }
+    }
+
+    fn button(
+        self,
+        target: DebugTarget,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &Context<DebugPanel>,
+    ) -> IconButton {
+        let invoke = self.handler(cx.weak_entity(), target);
+        let focus = focus.clone();
+        let shortcut = ui::KeyBinding::for_action_in(self.action, &focus, cx)
+            .keyboard_shortcut_text(window, cx);
+        IconButton::toolbar(target.button_id(self.id), self.icon, self.label)
+            .when(self.icon == IconName::Stop, |button| {
+                button.icon_color(Color::Error)
+            })
+            .when_some(shortcut, |button, shortcut| {
+                button.aria_keyshortcuts(shortcut)
+            })
+            .when_some(self.disabled, |button, reason| {
+                button.disabled(true).aria_description(reason)
+            })
+            .tooltip(move |_, cx| {
+                if let Some(reason) = self.disabled {
+                    Tooltip::with_meta_in(self.label, Some(self.action), reason, &focus, cx)
+                } else {
+                    Tooltip::for_action_in(self.label, self.action, &focus, cx)
+                }
+            })
+            .on_click(move |_, window, cx| invoke(window, cx))
+    }
+
+    fn entry(self, panel: WeakEntity<DebugPanel>, target: DebugTarget) -> ui::ContextMenuEntry {
+        ui::ContextMenuEntry::new(self.label)
+            .icon(self.icon)
+            .handler_for_action(self.action.boxed_clone(), self.handler(panel, target))
+            .when_some(self.disabled, |entry, reason| {
+                entry.disabled_with_reason(reason)
+            })
+    }
+}
+
 pub struct DebugPanel {
+    layout: Option<DebugLayout>,
     active_session: Option<Entity<DebugSession>>,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
+    toolbar_focus: FocusHandle,
     context_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     debug_scenario_scheduled_last: bool,
+    last_reviewed_test: Option<(DebugScenario, WorktreeId, TestRelation)>,
     pub(crate) sessions_with_children:
         IndexMap<Entity<DebugSession>, Vec<WeakEntity<DebugSession>>>,
     pub(crate) thread_picker_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -101,9 +295,11 @@ impl DebugPanel {
                 });
 
             Self {
+                layout: None,
                 sessions_with_children: Default::default(),
                 active_session: None,
                 focus_handle,
+                toolbar_focus: cx.focus_handle(),
                 breakpoint_list: BreakpointList::new(
                     None,
                     workspace.weak_handle(),
@@ -120,6 +316,7 @@ impl DebugPanel {
                 is_zoomed: false,
                 _subscriptions: [focus_subscription, breakpoint_subscription],
                 debug_scenario_scheduled_last: true,
+                last_reviewed_test: None,
             }
         })
     }
@@ -174,7 +371,17 @@ impl DebugPanel {
                     )
                 });
 
-                workspace.set_debugger_provider(DebuggerProvider(debug_panel.clone()));
+                workspace.register_action(|workspace, _: &FocusBreakpointList, window, cx| {
+                    if let Some(panel) = workspace.focus_panel::<DebugPanel>(window, cx) {
+                        panel.update(cx, |panel, cx| {
+                            panel.activate_item(DebuggerPaneItem::BreakpointList, window, cx);
+                        });
+                    }
+                });
+
+                let toolbar = crate::run_toolbar::RunToolbar::install(workspace, &debug_panel, cx);
+                workspace.set_debugger_provider(DebuggerProvider(debug_panel.clone(), toolbar));
+                cx.notify();
 
                 debug_panel
             })
@@ -190,33 +397,133 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_selected_session(
+            scenario,
+            DebugScenarioContext {
+                task_context,
+                worktree_id,
+                active_buffer: active_buffer.as_ref().map(Entity::downgrade),
+            },
+            None,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn start_selected_session(
+        &mut self,
+        scenario: DebugScenario,
+        context: DebugScenarioContext,
+        selection: Option<(TaskSelection, TaskSourceKind)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_session_with_review(scenario, context, selection, None, window, cx);
+    }
+
+    pub(crate) fn start_reviewed_java_test(
+        &mut self,
+        scenario: DebugScenario,
+        tree: WorktreeId,
+        relation: TestRelation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_session_with_review(
+            scenario,
+            DebugScenarioContext {
+                worktree_id: Some(tree),
+                ..Default::default()
+            },
+            None,
+            Some(relation),
+            window,
+            cx,
+        );
+    }
+
+    fn start_session_with_review(
+        &mut self,
+        scenario: DebugScenario,
+        context: DebugScenarioContext,
+        selection: Option<(TaskSelection, TaskSourceKind)>,
+        test_relation: Option<TestRelation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if test_relation.as_ref().is_some_and(|relation| {
+            scenario.adapter.as_ref() != dap::JAVA_JDT
+                || !relation.is_current(self.project.read(cx), cx)
+        }) {
+            Self::target_changed(window, cx);
+            return;
+        }
+        if selection
+            .as_ref()
+            .is_some_and(|(_, source)| !source.is_supported())
+        {
+            Self::target_changed(window, cx);
+            return;
+        }
+        let DebugScenarioContext {
+            task_context,
+            active_buffer,
+            worktree_id,
+        } = context;
+        let active_buffer = match active_buffer {
+            Some(buffer) => {
+                let Some(buffer) = buffer.upgrade() else {
+                    Self::target_changed(window, cx);
+                    return;
+                };
+                Some(buffer)
+            }
+            None => None,
+        };
+        let project = self.project.read(cx);
+        let source = TaskSourceSnapshot::capture(project, cx);
+        let tree = worktree_id
+            .or_else(|| {
+                active_buffer
+                    .as_ref()?
+                    .read(cx)
+                    .file()
+                    .map(|file| file.worktree_id(cx))
+            })
+            .or_else(|| {
+                let mut trees = project.visible_worktrees(cx);
+                let tree = trees.next()?.read(cx).id();
+                trees.next().is_none().then_some(tree)
+            });
+        let Some(tree) = tree.filter(|tree| source.current(project, Some(*tree), cx)) else {
+            Self::target_changed(window, cx);
+            return;
+        };
+        if matches!(&selection, Some((_, TaskSourceKind::Worktree { id, .. })) if *id != tree) {
+            Self::target_changed(window, cx);
+            return;
+        }
+        let launch = DebugLaunch {
+            workspace: self.workspace.clone(),
+            tree,
+            source,
+            uses_editor: active_buffer.is_some()
+                || matches!(&selection, Some((_, TaskSourceKind::UserInput))),
+            selection,
+            test_relation,
+        };
         if scenario.adapter.as_ref() == dap::JAVA_JDT {
-            let tree = worktree_id
-                .or_else(|| {
-                    active_buffer
-                        .as_ref()?
-                        .read(cx)
-                        .file()
-                        .map(|file| file.worktree_id(cx))
-                })
-                .or_else(|| {
-                    let mut trees = self.project.read(cx).visible_worktrees(cx);
-                    let tree = trees.next()?.read(cx).id();
-                    trees.next().is_none().then_some(tree)
-                });
             let validated =
                 project::debugger::java::validate_scenario(&scenario).and_then(|port| {
-                    let tree = tree.context("Choose a Java worktree before starting a session")?;
-                    let project = self.project.read(cx);
                     anyhow::ensure!(
                         project.is_local()
                             && !project.is_shared()
                             && project.worktree_for_id(tree, cx).is_some(),
                         "Java debugging requires an unshared local worktree"
                     );
-                    Ok((tree, port))
+                    Ok(port)
                 });
-            let (tree, port) = match validated {
+            let port = match validated {
                 Ok(value) => value,
                 Err(error) => {
                     drop(window.prompt(
@@ -247,11 +554,15 @@ impl DebugPanel {
                     if answer.await == Ok(0) {
                         panel
                             .update_in(cx, |panel, window, cx| {
+                                if !launch.current(panel.project.read(cx), cx) {
+                                    Self::target_changed(window, cx);
+                                    return;
+                                }
                                 panel.start_approved_session(
                                     scenario,
                                     task_context,
                                     active_buffer,
-                                    Some(tree),
+                                    launch,
                                     window,
                                     cx,
                                 )
@@ -260,26 +571,20 @@ impl DebugPanel {
                     }
                 })
                 .detach();
-            } else {
-                self.start_approved_session(
-                    scenario,
-                    task_context,
-                    active_buffer,
-                    Some(tree),
-                    window,
-                    cx,
-                );
+                return;
             }
-            return;
         }
-        self.start_approved_session(
-            scenario,
-            task_context,
-            active_buffer,
-            worktree_id,
-            window,
+        self.start_approved_session(scenario, task_context, active_buffer, launch, window, cx);
+    }
+
+    fn target_changed(window: &mut Window, cx: &mut App) {
+        drop(window.prompt(
+            gpui::PromptLevel::Warning,
+            ui::t("Task configuration or workspace access changed"),
+            None,
+            &[ui::t("OK")],
             cx,
-        );
+        ));
     }
 
     fn start_approved_session(
@@ -287,7 +592,7 @@ impl DebugPanel {
         scenario: DebugScenario,
         task_context: SharedTaskContext,
         active_buffer: Option<Entity<Buffer>>,
-        worktree_id: Option<WorktreeId>,
+        launch: DebugLaunch,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -295,20 +600,11 @@ impl DebugPanel {
         let Some(adapter) = DapRegistry::global(cx).adapter(&scenario.adapter) else {
             return;
         };
-        if scenario.adapter.as_ref() == dap::JAVA_JDT
-            && worktree_id
-                .and_then(|id| self.project.read(cx).worktree_for_id(id, cx))
-                .is_none()
-        {
-            drop(window.prompt(
-                gpui::PromptLevel::Warning,
-                ui::t("Java project changed. Refresh to continue."),
-                None,
-                &[ui::t("OK")],
-                cx,
-            ));
+        let worktree_id = Some(launch.tree);
+        let Some(worktree) = self.project.read(cx).worktree_for_id(launch.tree, cx) else {
+            Self::target_changed(window, cx);
             return;
-        }
+        };
         let quirks = SessionQuirks {
             compact: adapter.compact_child_session(),
             prefer_thread_name: adapter.prefer_thread_name(),
@@ -324,64 +620,48 @@ impl DebugPanel {
                 cx,
             )
         });
-        let worktree = worktree_id.or_else(|| {
-            active_buffer
-                .as_ref()
-                .and_then(|buffer| buffer.read(cx).file())
-                .map(|f| f.worktree_id(cx))
-        });
 
-        let Some(worktree) = worktree
-            .and_then(|id| self.project.read(cx).worktree_for_id(id, cx))
-            .or_else(|| self.project.read(cx).visible_worktrees(cx).next())
-        else {
-            log::debug!("Could not find a worktree to spawn the debug session in");
-            return;
-        };
-
-        self.debug_scenario_scheduled_last = true;
-        if let Some(inventory) = self
-            .project
-            .read(cx)
-            .task_store()
-            .read(cx)
-            .task_inventory()
-            .cloned()
-        {
-            inventory.update(cx, |inventory, _| {
-                inventory.scenario_scheduled(
-                    scenario.clone(),
-                    task_context.clone(),
-                    worktree_id,
-                    active_buffer.as_ref().map(|buffer| buffer.downgrade()),
-                );
-            })
-        }
         let task = cx.spawn_in(window, {
             let session = session.clone();
+            let project = self.project.downgrade();
             async move |this, cx| {
+                let build_launch = launch.clone();
+                let test_relation = launch.test_relation.clone();
+                let tree = launch.tree;
+                let source = launch.source.clone();
+                let history_source = launch
+                    .selection
+                    .as_ref()
+                    .map(|(_, kind)| kind.clone())
+                    .unwrap_or(TaskSourceKind::UserInput);
+                let current = move |cx: &App| {
+                    project
+                        .upgrade()
+                        .is_some_and(|project| launch.current(project.read(cx), cx))
+                };
+                anyhow::ensure!(
+                    cx.update(|_, cx| current(cx))?,
+                    "Task configuration or workspace access changed"
+                );
                 let debug_session =
                     Self::register_session(this.clone(), session.clone(), true, cx).await?;
+                anyhow::ensure!(
+                    cx.update(|_, cx| current(cx))?,
+                    "Task configuration or workspace access changed"
+                );
+                let context = DebugScenarioContext {
+                    active_buffer: active_buffer.as_ref().map(Entity::downgrade),
+                    task_context,
+                    worktree_id,
+                };
                 let definition = debug_session
                     .update_in(cx, |debug_session, window, cx| {
                         debug_session.running_state().update(cx, |running, cx| {
-                            if scenario.build.is_some()
-                                || scenario.adapter.as_ref() == dap::JAVA_JDT
-                            {
-                                running.scenario = Some(scenario.clone());
-                                running.scenario_context = Some(DebugScenarioContext {
-                                    active_buffer: active_buffer
-                                        .as_ref()
-                                        .map(|entity| entity.downgrade()),
-                                    task_context: task_context.clone(),
-                                    worktree_id,
-                                });
-                            };
                             running.resolve_scenario(
-                                scenario,
-                                task_context,
+                                scenario.clone(),
+                                context.task_context.clone(),
                                 active_buffer,
-                                worktree_id,
+                                build_launch,
                                 window,
                                 cx,
                             )
@@ -390,9 +670,56 @@ impl DebugPanel {
                     .await?;
                 dap_store
                     .update(cx, |dap_store, cx| {
-                        dap_store.boot_session(session.clone(), definition, worktree, cx)
+                        dap_store.boot_session_with_review(
+                            session,
+                            definition,
+                            worktree,
+                            test_relation.clone(),
+                            current,
+                            cx,
+                        )
                     })
-                    .await
+                    .await?;
+                // A pending or failed launch must not replace the last runnable configuration.
+                this.update(cx, |panel, cx| {
+                    let project = panel.project.read(cx);
+                    if !source.current(project, worktree_id, cx)
+                        || test_relation
+                            .as_ref()
+                            .is_some_and(|relation| !relation.is_current(project, cx))
+                    {
+                        return;
+                    }
+                    if scenario.build.is_some() || scenario.adapter.as_ref() == dap::JAVA_JDT {
+                        let running = debug_session.read(cx).running_state().clone();
+                        running.update(cx, |running, _| {
+                            running.scenario = Some(scenario.clone());
+                            running.scenario_context = Some(context.clone());
+                        });
+                    }
+                    panel.debug_scenario_scheduled_last = true;
+                    // A reviewed method has a live project binding that a
+                    // saved or shared debug configuration cannot represent.
+                    panel.last_reviewed_test =
+                        test_relation.map(|relation| (scenario.clone(), tree, relation));
+                    if panel.last_reviewed_test.is_some() {
+                        return;
+                    }
+                    if let Some(inventory) = panel
+                        .project
+                        .read(cx)
+                        .task_store()
+                        .read(cx)
+                        .task_inventory()
+                        .cloned()
+                    {
+                        inventory.update(cx, |inventory, _| {
+                            inventory.scenario_scheduled(history_source, scenario, context);
+                        });
+                    }
+                })
+                .log_err();
+                anyhow::Ok(())
             }
         });
 
@@ -433,13 +760,16 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((scenario, tree, relation)) = self.last_reviewed_test.clone() {
+            self.start_reviewed_java_test(scenario, tree, relation, window, cx);
+            return;
+        }
         let task_store = workspace.project().read(cx).task_store().clone();
         let Some(task_inventory) = task_store.read(cx).task_inventory() else {
             return;
         };
-        let workspace = self.workspace.clone();
-        let Some((scenario, context)) = task_inventory.read(cx).last_scheduled_scenario().cloned()
-        else {
+        let Some(recent) = task_inventory.read(cx).last_scheduled_scenario().cloned() else {
+            let workspace = self.workspace.clone();
             window.defer(cx, move |window, cx| {
                 workspace
                     .update(cx, |workspace, cx| {
@@ -450,19 +780,10 @@ impl DebugPanel {
             return;
         };
 
-        let DebugScenarioContext {
-            task_context,
-            worktree_id,
-            active_buffer,
-        } = context;
-
-        let active_buffer = active_buffer.and_then(|buffer| buffer.upgrade());
-
-        self.start_session(
-            scenario,
-            task_context,
-            active_buffer,
-            worktree_id,
+        self.start_selected_session(
+            recent.scenario,
+            recent.context,
+            Some((TaskSelection::capture(workspace, cx), recent.source)),
             window,
             cx,
         );
@@ -476,17 +797,115 @@ impl DebugPanel {
     ) -> Result<Entity<DebugSession>> {
         let debug_session = register_session_inner(&this, session, cx).await?;
 
-        let workspace = this.update_in(cx, |this, window, cx| {
+        let (workspace, prior) = this.update_in(cx, |this, window, cx| {
+            // Registration prunes terminated sessions. Only the first live session
+            // may capture the layout, immediately before it takes focus.
+            let prior = this.workspace.upgrade().and_then(|workspace| {
+                let workspace = workspace.read(cx);
+                if this.layout.is_some()
+                    || this.sessions_with_children.len() != 1
+                    || workspace.is_agent_mode()
+                {
+                    return None;
+                }
+                let position = this.position(window, cx);
+                let previous = workspace.dock_state(position, cx);
+                let focus = window.focused(cx).map(|focus| focus.downgrade());
+                Some((position, previous, focus))
+            });
             if focus {
                 this.activate_session(debug_session.clone(), window, cx);
             }
 
-            this.workspace.clone()
+            (this.workspace.clone(), prior)
         })?;
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.focus_panel::<Self>(window, cx);
         })?;
+        if let Some((position, previous, focus)) = prior {
+            this.update_in(cx, |this, window, cx| {
+                let Some(workspace) = this.workspace.upgrade() else {
+                    return;
+                };
+                let workspace = workspace.read(cx);
+                if this.position(window, cx) != position
+                    || !workspace.is_panel_visible(cx.entity_id(), cx)
+                {
+                    return;
+                }
+                let automatic = workspace.dock_state(position, cx);
+                let dock = workspace.dock_at_position(position).clone();
+                let watch = cx.observe(&dock, |this, _, cx| {
+                    // A peer can be closed or resized without selecting a different panel.
+                    // Once edited, even reopening the debugger must not replay the snapshot.
+                    let Some(layout) = &this.layout else { return };
+                    if this
+                        .workspace
+                        .upgrade()
+                        .is_none_or(|workspace| !layout.unchanged(workspace.read(cx), cx))
+                    {
+                        this.layout = None;
+                    }
+                });
+                this.layout = Some(DebugLayout {
+                    position,
+                    previous,
+                    automatic,
+                    focus,
+                    _watch: watch,
+                });
+            })?;
+        }
         Ok(debug_session)
+    }
+
+    fn has_live_session(&self, cx: &App) -> bool {
+        self.sessions_with_children
+            .keys()
+            .any(|session| !session.read(cx).session(cx).read(cx).is_terminated())
+    }
+
+    fn restore_debug_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_live_session(cx) {
+            return;
+        }
+        let Some(layout) = self.layout.take() else {
+            return;
+        };
+        if self.is_zoomed || self.position(window, cx) != layout.position {
+            return;
+        }
+        let panel = cx.weak_entity();
+        // Activating a dock calls back into the currently leased panel.
+        window.defer(cx, move |window, cx| {
+            let Some(panel) = panel.upgrade() else { return };
+            let state = panel.read(cx);
+            if state.has_live_session(cx)
+                || state.is_zoomed
+                || state.position(window, cx) != layout.position
+            {
+                return;
+            }
+            let focus = state.focus_handle.clone();
+            let Some(workspace) = state.workspace.upgrade() else {
+                return;
+            };
+            if !layout.unchanged(workspace.read(cx), cx)
+                || !workspace.read(cx).is_panel_visible(panel.entity_id(), cx)
+            {
+                return;
+            }
+            let restore_focus = focus.contains_focused(window, cx);
+            if layout.previous != layout.automatic {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.restore_dock_state(layout.position, layout.previous, window, cx);
+                });
+            }
+            if restore_focus && let Some(previous) = layout.focus.and_then(|focus| focus.upgrade())
+            {
+                previous.focus(window, cx);
+            }
+        });
     }
 
     pub(crate) fn handle_restart_request(
@@ -499,6 +918,9 @@ impl DebugPanel {
             curr_session = parent_session;
         }
 
+        if !curr_session.update(cx, |session, cx| session.can_restart(cx)) {
+            return;
+        }
         let Some(worktree) = curr_session.read(cx).worktree() else {
             log::error!("Attempted to restart a non-running session");
             return;
@@ -510,8 +932,26 @@ impl DebugPanel {
         let adapter = curr_session.read(cx).adapter();
         if adapter.as_ref() == dap::JAVA_JDT {
             let Some(scenario) = curr_session.read(cx).java_scenario().cloned() else {
+                // A service can have several concurrent instances. Only the
+                // dashboard that owns this exact DAP session may replace it.
+                if !crate::spring_dashboard::BootWorkspace::restart_session(
+                    &self.workspace,
+                    &curr_session,
+                    window,
+                    cx,
+                ) {
+                    Self::target_changed(window, cx);
+                }
                 return;
             };
+            let test_relation = curr_session.read(cx).java_test_relation().cloned();
+            if test_relation
+                .as_ref()
+                .is_some_and(|relation| !relation.is_current(self.project.read(cx), cx))
+            {
+                Self::target_changed(window, cx);
+                return;
+            }
             let tree = worktree.read(cx).id();
             let context = curr_session.read(cx).task_context().clone();
             let id = curr_session.read(cx).session_id();
@@ -524,34 +964,48 @@ impl DebugPanel {
             });
             cx.spawn_in(window, async move |panel, cx| {
                 stop.await?;
+                if !curr_session.update(cx, |session, cx| session.can_restart(cx)) {
+                    return Ok(());
+                }
                 panel.update_in(cx, |panel, window, cx| {
-                    panel.start_session(scenario, context, None, Some(tree), window, cx)
+                    if let Some(relation) = test_relation {
+                        panel.start_reviewed_java_test(scenario, tree, relation, window, cx);
+                    } else {
+                        panel.start_session(scenario, context, None, Some(tree), window, cx);
+                    }
                 })?;
                 anyhow::Ok(())
             })
             .detach_and_log_err(cx);
             return;
         }
-        let binary = curr_session.read(cx).binary().cloned().unwrap();
+        let Some(binary) = curr_session.read(cx).binary().cloned() else {
+            return;
+        };
         let task_context = curr_session.read(cx).task_context().clone();
 
         let curr_session_id = curr_session.read(cx).session_id();
         self.sessions_with_children
             .retain(|session, _| session.read(cx).session_id(cx) != curr_session_id);
         let task = dap_store_handle.update(cx, |dap_store, cx| {
-            dap_store.shutdown_session(curr_session_id, cx)
+            if dap_store.session_by_id(curr_session_id).is_some() {
+                dap_store.shutdown_session(curr_session_id, cx)
+            } else {
+                Task::ready(Ok(()))
+            }
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            task.await.log_err();
+            task.await?;
+            if !curr_session.update(cx, |session, cx| session.can_restart(cx)) {
+                return Ok(());
+            }
 
-            let (session, task) = dap_store_handle.update(cx, |dap_store, cx| {
-                let session = dap_store.new_session(label, adapter, task_context, None, quirks, cx);
-
-                let task = session.update(cx, |session, cx| {
-                    session.boot(binary, worktree, dap_store_handle.downgrade(), cx)
-                });
-                (session, task)
+            let session = dap_store_handle.update(cx, |dap_store, cx| {
+                dap_store.new_session(label, adapter, task_context, None, quirks, cx)
+            });
+            let task = session.update(cx, |session, cx| {
+                session.boot(binary, worktree, dap_store_handle.downgrade(), cx)
             });
             Self::register_session(this.clone(), session.clone(), true, cx).await?;
 
@@ -600,20 +1054,23 @@ impl DebugPanel {
         let task_context = parent_session.read(cx).task_context().clone();
         binary.request_args = request.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let (session, task) = dap_store_handle.update(cx, |dap_store, cx| {
-                let session = dap_store.new_session(
+            if !parent_session.update(cx, |session, cx| {
+                !session.is_terminated() && session.can_restart(cx)
+            }) {
+                return Ok(());
+            }
+            let session = dap_store_handle.update(cx, |dap_store, cx| {
+                dap_store.new_session(
                     label,
                     adapter,
                     task_context,
                     Some(parent_session.clone()),
                     quirks,
                     cx,
-                );
-
-                let task = session.update(cx, |session, cx| {
-                    session.boot(binary, worktree, dap_store_handle.downgrade(), cx)
-                });
-                (session, task)
+                )
+            });
+            let task = session.update(cx, |session, cx| {
+                session.boot(binary, worktree, dap_store_handle.downgrade(), cx)
             });
             // Focus child sessions if the parent has never emitted a stopped event;
             // this improves our JavaScript experience, as it always spawns a "main" session that then spawns subsessions.
@@ -755,414 +1212,498 @@ impl DebugPanel {
         }
     }
 
-    pub(crate) fn top_controls_strip(
+    pub(super) fn java_configuration_workspace(&self, cx: &App) -> Option<WeakEntity<Workspace>> {
+        let project = self.project.read(cx);
+        (project.is_local()
+            && !project.is_shared()
+            && project
+                .visible_worktrees(cx)
+                .any(|tree| project.java_project(tree.read(cx).id()).is_some()))
+        .then(|| self.workspace.clone())
+    }
+
+    fn configuration_action(&self, cx: &App) -> (&'static str, Box<dyn gpui::Action>) {
+        if self.java_configuration_workspace(cx).is_some() {
+            (
+                ui::t("Edit Configurations…"),
+                crate::java::EditApplication.boxed_clone(),
+            )
+        } else {
+            (
+                ui::t("Choose Debug Configuration"),
+                crate::ChooseDebugConfiguration.boxed_clone(),
+            )
+        }
+    }
+
+    fn open_debugger_help(cx: &mut App) {
+        cx.open_url("https://github.com/Refinex-Space/luma/blob/develop/docs/src/debugger.md");
+    }
+
+    fn top_controls_strip(
         &mut self,
+        size: gpui::Size<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let active_session = self.active_session.clone();
-        let focus_handle = self.focus_handle.clone();
-        let is_side = self.position(window, cx).axis() == gpui::Axis::Horizontal;
-        let div = h_flex();
+    ) -> impl IntoElement + use<> {
+        let (config_label, config_action) = self.configuration_action(cx);
+        let mut header = ui::tool_window_header(ui::t("Debugger"), cx)
+            .debug_selector(|| "debug-toolbar".into())
+            .track_focus(&self.toolbar_focus)
+            .on_key_down(cx.listener(Self::toolbar_key_down));
+        let state = self.running_state(cx);
+        let mut overflow = Vec::new();
+        let mut hidden_thread = false;
+        let mut hidden_session = false;
+        let mut hidden_history = false;
+        let mut history_disabled = None;
 
-        let new_session_button = || {
-            IconButton::new("debug-new-session", IconName::Plus)
-                .icon_size(IconSize::Small)
-                .on_click({
-                    move |_, window, cx| window.dispatch_action(crate::Start.boxed_clone(), cx)
-                })
-                .tooltip({
-                    let focus_handle = focus_handle.clone();
-                    move |_window, cx| {
-                        Tooltip::for_action_in(
-                            ui::t("Start Debug Session"),
-                            &crate::Start,
-                            &focus_handle,
-                            cx,
-                        )
+        // Reserve More and Hide before fitting session controls. The query measures the
+        // panel itself, including the header's horizontal padding, in the current frame.
+        let gap = rems(0.125) * window.rem_size();
+        let stride = ui::DynamicSpacing::Base24.rems(cx) * window.rem_size() + gap;
+        let available = size.width - rems(0.875) * window.rem_size();
+        let mut slots = ((available / stride).floor() as usize).saturating_sub(2);
+        let mut reserve = |count| {
+            if slots < count {
+                false
+            } else {
+                slots -= count;
+                true
+            }
+        };
+        let show_new;
+        if let Some(state) = &state {
+            let running = state.read(cx);
+            let session = running.session().clone();
+            let status = running.thread_status(cx).unwrap_or(ThreadStatus::Exited);
+            let terminated = session.read(cx).is_terminated();
+            let attached = session.read(cx).is_attached();
+            let capabilities = running.capabilities(cx);
+            let single_thread = capabilities
+                .supports_single_thread_execution_requests
+                .unwrap_or_default()
+                && status != ThreadStatus::Running;
+            let stop_label = if session.read(cx).is_building() {
+                ui::t("Stop Debugging")
+            } else if capabilities
+                .supports_terminate_threads_request
+                .unwrap_or_default()
+            {
+                ui::t("Terminate Thread")
+            } else {
+                ui::t("Terminate All Threads")
+            };
+            let stopped_only = if terminated {
+                Some(ui::t("Debug session ended"))
+            } else {
+                match status {
+                    ThreadStatus::Stopped => None,
+                    ThreadStatus::Running | ThreadStatus::Stepping => {
+                        Some(ui::t("Pause the program first"))
                     }
+                    _ => Some(ui::t("No paused thread")),
+                }
+            };
+            let threads = session
+                .read(cx)
+                .is_started()
+                .then(|| session.update(cx, |session, cx| session.threads(cx)));
+            let has_thread = threads.as_ref().is_some_and(|threads| {
+                threads.iter().any(|(thread, _)| {
+                    state
+                        .read(cx)
+                        .thread_id()
+                        .is_some_and(|id| id.0 == thread.id)
                 })
-        };
+            });
 
-        let edit_debug_json_button = || {
-            IconButton::new("debug-edit-debug-json", IconName::Code)
-                .icon_size(IconSize::Small)
-                .on_click(|_, window, cx| {
-                    window.dispatch_action(zed_actions::OpenProjectDebugTasks.boxed_clone(), cx);
-                })
-                .tooltip(Tooltip::text(ui::t("Edit debug.json")))
-        };
+            let show_stop = reserve(1);
+            let show_resume = reserve(1);
+            let show_restart = reserve(1);
+            let show_steps = reserve(3);
+            let show_session = reserve(2);
+            let show_thread = has_thread && reserve(2);
+            let show_smart_step = show_steps && reserve(1);
+            let show_execution_point = show_steps && reserve(1);
+            let show_continue_thread = single_thread && reserve(1);
+            let show_detach = attached && reserve(1);
+            show_new = reserve(1);
+            let history = cx.has_flag::<DebuggerHistoryFeatureFlag>();
+            let show_history = history && reserve(2);
+            hidden_session = !show_session;
+            hidden_thread = has_thread && !show_thread;
+            hidden_history = history && !show_history;
+            history_disabled = if matches!(status, ThreadStatus::Running | ThreadStatus::Stepping) {
+                Some(ui::t("Pause the program first"))
+            } else if session.read(cx).historic_snapshots().is_empty() {
+                Some(ui::t("No history"))
+            } else {
+                None
+            };
 
-        let documentation_button = || {
-            IconButton::new("debug-open-documentation", IconName::CircleHelp)
-                .icon_size(IconSize::Small)
-                .on_click(move |_, _, cx| cx.open_url("https://zed.dev/docs/debugger"))
-                .tooltip(Tooltip::text(ui::t("Open Documentation")))
-        };
+            let target = DebugTarget::new(state, cx);
+            let mut buttons = Vec::new();
+            let mut add = |show: bool, control: DebugControl| {
+                if show {
+                    buttons.push(control.button(target, &self.focus_handle, window, cx));
+                } else {
+                    overflow.push(control);
+                }
+            };
+            if status == ThreadStatus::Running {
+                add(
+                    show_resume,
+                    DebugControl {
+                        id: "debug-pause",
+                        icon: IconName::DebugPause,
+                        label: ui::t("Pause Program"),
+                        action: &Pause,
+                        disabled: terminated.then(|| ui::t("Debug session ended")),
+                        invoke: |state, _, cx| state.pause_thread(cx),
+                    },
+                );
+            } else {
+                add(
+                    show_resume,
+                    DebugControl {
+                        id: "debug-continue",
+                        icon: IconName::DebugContinue,
+                        label: ui::t("Continue Program"),
+                        action: &Continue,
+                        disabled: stopped_only,
+                        invoke: |state, _, cx| state.continue_program(cx),
+                    },
+                );
+                if single_thread {
+                    add(
+                        show_continue_thread,
+                        DebugControl {
+                            id: "debug-continue-thread",
+                            icon: IconName::DebugContinueThread,
+                            label: ui::t("Continue Thread"),
+                            action: &ContinueThread,
+                            disabled: stopped_only,
+                            invoke: |state, _, cx| state.continue_thread(cx),
+                        },
+                    );
+                }
+            }
+            add(
+                show_execution_point,
+                DebugControl {
+                    id: "show-execution-point",
+                    icon: IconName::Crosshair,
+                    label: ui::t("Show Execution Point"),
+                    action: &ShowExecutionPoint,
+                    disabled: stopped_only.or_else(|| {
+                        session
+                            .read(cx)
+                            .active_snapshot_index()
+                            .map(|_| ui::t("No current execution point"))
+                    }),
+                    invoke: RunningState::show_execution_point,
+                },
+            );
+            add(
+                show_steps,
+                DebugControl {
+                    id: "step-over",
+                    icon: IconName::DebugStepOver,
+                    label: ui::t("Step Over"),
+                    action: &StepOver,
+                    disabled: stopped_only,
+                    invoke: |state, _, cx| state.step_over(cx),
+                },
+            );
+            add(
+                show_steps,
+                DebugControl {
+                    id: "step-into",
+                    icon: IconName::DebugStepInto,
+                    label: ui::t("Step Into"),
+                    action: &StepInto,
+                    disabled: stopped_only,
+                    invoke: RunningState::step_into,
+                },
+            );
+            add(
+                show_smart_step,
+                DebugControl {
+                    id: "smart-step-into",
+                    icon: IconName::DebugSmartStepInto,
+                    label: ui::t("Smart Step Into"),
+                    action: &SmartStepInto,
+                    disabled: stopped_only.or_else(|| {
+                        (capabilities.supports_step_in_targets_request != Some(true))
+                            .then(|| ui::t("This debugger does not support Smart Step Into"))
+                    }),
+                    invoke: RunningState::smart_step_into,
+                },
+            );
+            add(
+                show_steps,
+                DebugControl {
+                    id: "step-out",
+                    icon: IconName::DebugStepOut,
+                    label: ui::t("Step Out"),
+                    action: &StepOut,
+                    disabled: stopped_only,
+                    invoke: |state, _, cx| state.step_out(cx),
+                },
+            );
+            add(
+                show_restart,
+                DebugControl {
+                    id: "debug-restart",
+                    icon: IconName::RotateCcw,
+                    label: ui::t("Rerun Session"),
+                    action: &RerunSession,
+                    disabled: None,
+                    invoke: RunningState::rerun_session,
+                },
+            );
+            add(
+                show_stop,
+                DebugControl {
+                    id: "debug-stop",
+                    icon: IconName::Stop,
+                    label: stop_label,
+                    action: &Stop,
+                    disabled: terminated.then(|| ui::t("Debug session ended")),
+                    invoke: |state, _, cx| {
+                        if state.session().read(cx).is_building() {
+                            state
+                                .session()
+                                .update(cx, |session, cx| session.shutdown(cx).detach());
+                        } else {
+                            state.stop_thread(cx);
+                        }
+                    },
+                },
+            );
+            if attached {
+                add(
+                    show_detach,
+                    DebugControl {
+                        id: "debug-disconnect",
+                        icon: IconName::DebugDetach,
+                        label: ui::t("Detach"),
+                        action: &Detach,
+                        disabled: if status == ThreadStatus::Running {
+                            None
+                        } else {
+                            stopped_only
+                        },
+                        invoke: |state, _, cx| state.detach_client(cx),
+                    },
+                );
+            }
 
-        let logs_button = || {
-            IconButton::new("debug-open-logs", IconName::Notepad)
-                .icon_size(IconSize::Small)
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(debugger_tools::OpenDebugAdapterLogs.boxed_clone(), cx)
-                })
-                .tooltip(Tooltip::text(ui::t("Open Debug Adapter Logs")))
-        };
-
-        let close_bottom_panel_button = {
-            h_flex().pl_0p5().gap_1().child(Divider::vertical()).child(
-                IconButton::new("debug-close-panel", IconName::Close)
-                    .icon_size(IconSize::Small)
-                    .on_click(move |_, window, cx| {
-                        window.dispatch_action(workspace::ToggleBottomDock.boxed_clone(), cx)
-                    })
-                    .tooltip(Tooltip::text(ui::t("Close Panel"))),
-            )
-        };
-
-        let thread_status = active_session
-            .as_ref()
-            .map(|session| session.read(cx).running_state())
-            .and_then(|state| state.read(cx).thread_status(cx))
-            .unwrap_or(project::debugger::session::ThreadStatus::Exited);
-
-        Some(
-            div.w_full()
-                .py_1()
-                .px_1p5()
-                .justify_between()
-                .flex_wrap()
-                .gap_y_1()
-                .border_b_1()
-                .border_color(cx.theme().colors().border)
-                .when(is_side, |this| {
-                    this.gap_1().min_h(Tab::container_height(cx))
-                })
-                .child(
-                    h_flex().justify_between().child(
-                        h_flex().gap_1().w_full().when_some(
-                            active_session
-                                .as_ref()
-                                .map(|session| session.read(cx).running_state()),
-                            |this, running_state| {
-                                let capabilities = running_state.read(cx).capabilities(cx);
-                                let supports_detach =
-                                    running_state.read(cx).session().read(cx).is_attached();
-
-                                this.map(|this| {
-                                    if thread_status == ThreadStatus::Running {
-                                        this.child(
-                                            IconButton::new("debug-pause", IconName::DebugPause)
-                                                .icon_size(IconSize::Small)
-                                                .on_click(window.listener_for(
-                                                    running_state,
-                                                    |this, _, _window, cx| {
-                                                        this.pause_thread(cx);
-                                                    },
-                                                ))
-                                                .tooltip({
-                                                    let focus_handle = focus_handle.clone();
-                                                    move |_window, cx| {
-                                                        Tooltip::for_action_in(
-                                                            ui::t("Pause Program"),
-                                                            &Pause,
-                                                            &focus_handle,
-                                                            cx,
-                                                        )
-                                                    }
-                                                }),
-                                        )
-                                    } else {
-                                        let continue_button = IconButton::new(
-                                            "debug-continue",
-                                            IconName::DebugContinue,
-                                        )
-                                        .icon_size(IconSize::Small)
-                                        .disabled(thread_status != ThreadStatus::Stopped)
-                                        .on_click(window.listener_for(
-                                            running_state,
-                                            |this, _, _window, cx| {
-                                                this.continue_program(cx);
-                                            },
-                                        ))
-                                        .tooltip({
-                                            let focus_handle = focus_handle.clone();
-                                            move |_window, cx| {
-                                                Tooltip::for_action_in(
-                                                    ui::t("Continue Program"),
-                                                    &Continue,
-                                                    &focus_handle,
-                                                    cx,
-                                                )
-                                            }
-                                        });
-
-                                        this.child(continue_button).when(
-                                            capabilities
-                                                .supports_single_thread_execution_requests
-                                                .unwrap_or_default(),
-                                            |this| {
-                                                this.child(
-                                                    IconButton::new(
-                                                        "debug-continue-thread",
-                                                        IconName::DebugContinueThread,
-                                                    )
-                                                    .icon_size(IconSize::Small)
-                                                    .disabled(
-                                                        thread_status != ThreadStatus::Stopped,
-                                                    )
-                                                    .on_click(window.listener_for(
-                                                        running_state,
-                                                        |this, _, _window, cx| {
-                                                            this.continue_thread(cx);
-                                                        },
-                                                    ))
-                                                    .tooltip({
-                                                        let focus_handle = focus_handle.clone();
-                                                        move |_window, cx| {
-                                                            Tooltip::for_action_in(
-                                                                ui::t("Continue Thread"),
-                                                                &ContinueThread,
-                                                                &focus_handle,
-                                                                cx,
-                                                            )
-                                                        }
-                                                    }),
-                                                )
-                                            },
-                                        )
-                                    }
-                                })
-                                .child(
-                                    IconButton::new("step-over", IconName::DebugStepOver)
-                                        .icon_size(IconSize::Small)
-                                        .on_click(window.listener_for(
-                                            running_state,
-                                            |this, _, _window, cx| {
-                                                this.step_over(cx);
-                                            },
-                                        ))
-                                        .disabled(thread_status != ThreadStatus::Stopped)
-                                        .tooltip({
-                                            let focus_handle = focus_handle.clone();
-                                            move |_window, cx| {
-                                                Tooltip::for_action_in(
-                                                    ui::t("Step Over"),
-                                                    &StepOver,
-                                                    &focus_handle,
-                                                    cx,
-                                                )
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    IconButton::new("step-into", IconName::DebugStepInto)
-                                        .icon_size(IconSize::Small)
-                                        .on_click(window.listener_for(
-                                            running_state,
-                                            |this, _, _window, cx| {
-                                                this.step_in(cx);
-                                            },
-                                        ))
-                                        .disabled(thread_status != ThreadStatus::Stopped)
-                                        .tooltip({
-                                            let focus_handle = focus_handle.clone();
-                                            move |_window, cx| {
-                                                Tooltip::for_action_in(
-                                                    ui::t("Step In"),
-                                                    &StepInto,
-                                                    &focus_handle,
-                                                    cx,
-                                                )
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    IconButton::new("step-out", IconName::DebugStepOut)
-                                        .icon_size(IconSize::Small)
-                                        .on_click(window.listener_for(
-                                            running_state,
-                                            |this, _, _window, cx| {
-                                                this.step_out(cx);
-                                            },
-                                        ))
-                                        .disabled(thread_status != ThreadStatus::Stopped)
-                                        .tooltip({
-                                            let focus_handle = focus_handle.clone();
-                                            move |_window, cx| {
-                                                Tooltip::for_action_in(
-                                                    ui::t("Step Out"),
-                                                    &StepOut,
-                                                    &focus_handle,
-                                                    cx,
-                                                )
-                                            }
-                                        }),
-                                )
-                                .child(Divider::vertical())
-                                .child(
-                                    IconButton::new("debug-restart", IconName::RotateCcw)
-                                        .icon_size(IconSize::Small)
-                                        .on_click(window.listener_for(
-                                            running_state,
-                                            |this, _, window, cx| {
-                                                this.rerun_session(window, cx);
-                                            },
-                                        ))
-                                        .tooltip({
-                                            let focus_handle = focus_handle.clone();
-                                            move |_window, cx| {
-                                                Tooltip::for_action_in(
-                                                    ui::t("Rerun Session"),
-                                                    &RerunSession,
-                                                    &focus_handle,
-                                                    cx,
-                                                )
-                                            }
-                                        }),
-                                )
-                                .child(
-                                    IconButton::new("debug-stop", IconName::Power)
-                                        .icon_size(IconSize::Small)
-                                        .on_click(window.listener_for(
-                                            running_state,
-                                            |this, _, _window, cx| {
-                                                if this.session().read(cx).is_building() {
-                                                    this.session().update(cx, |session, cx| {
-                                                        session.shutdown(cx).detach()
-                                                    });
-                                                } else {
-                                                    this.stop_thread(cx);
-                                                }
-                                            },
-                                        ))
-                                        .disabled(active_session.as_ref().is_none_or(|session| {
-                                            session.read(cx).session(cx).read(cx).is_terminated()
-                                        }))
-                                        .tooltip({
-                                            let focus_handle = focus_handle.clone();
-                                            let label = if capabilities
-                                                .supports_terminate_threads_request
-                                                .unwrap_or_default()
-                                            {
-                                                ui::t("Terminate Thread")
-                                            } else {
-                                                ui::t("Terminate All Threads")
-                                            };
-                                            move |_window, cx| {
-                                                Tooltip::for_action_in(
-                                                    label,
-                                                    &Stop,
-                                                    &focus_handle,
-                                                    cx,
-                                                )
-                                            }
-                                        }),
-                                )
-                                .when(supports_detach, |div| {
-                                    div.child(
-                                        IconButton::new("debug-disconnect", IconName::DebugDetach)
-                                            .disabled(
-                                                thread_status != ThreadStatus::Stopped
-                                                    && thread_status != ThreadStatus::Running,
-                                            )
-                                            .icon_size(IconSize::Small)
-                                            .on_click(window.listener_for(
-                                                running_state,
-                                                |this, _, _, cx| {
-                                                    this.detach_client(cx);
-                                                },
-                                            ))
-                                            .tooltip({
-                                                let focus_handle = focus_handle.clone();
-                                                move |_window, cx| {
-                                                    Tooltip::for_action_in(
-                                                        ui::t("Detach"),
-                                                        &Detach,
-                                                        &focus_handle,
-                                                        cx,
-                                                    )
-                                                }
-                                            }),
-                                    )
-                                })
-                                .when(
-                                    cx.has_flag::<DebuggerHistoryFeatureFlag>(),
-                                    |this| {
-                                        this.child(Divider::vertical()).child(
-                                            SplitButton::new(
-                                                self.render_history_button(
-                                                    &running_state,
-                                                    thread_status,
-                                                    window,
-                                                ),
-                                                self.render_history_toggle_button(
-                                                    thread_status,
-                                                    &running_state,
-                                                )
-                                                .into_any_element(),
-                                            )
-                                            .style(ui::SplitButtonStyle::Outlined),
-                                        )
-                                    },
-                                )
-                            },
-                        ),
-                    ),
-                )
-                .child(
-                    h_flex()
-                        .flex_grow(1.0)
-                        .justify_end()
-                        .gap_0p5()
-                        .child(
-                            h_flex().when_some(
-                                active_session
-                                    .as_ref()
-                                    .map(|session| session.read(cx).running_state())
-                                    .cloned(),
-                                |this, running_state| {
-                                    let threads = running_state.update(cx, |running_state, cx| {
-                                        let session = running_state.session();
-                                        session.read(cx).is_started().then(|| {
-                                            session.update(cx, |session, cx| session.threads(cx))
-                                        })
-                                    });
-
-                                    let thread_dropdown = threads.and_then(|threads| {
-                                        self.render_thread_dropdown(
-                                            &running_state,
-                                            threads,
-                                            window,
-                                            cx,
-                                        )
-                                    });
-
-                                    this.when_some(thread_dropdown, |this, dropdown| {
-                                        this.child(dropdown).when(!is_side, |this| {
-                                            this.gap_0p5().child(Divider::vertical())
-                                        })
-                                    })
-                                },
-                            ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_0p5()
-                                .children(self.render_session_menu(
-                                    self.active_session(),
-                                    self.running_state(cx),
-                                    window,
-                                    cx,
-                                ))
-                                .child(new_session_button())
-                                .child(edit_debug_json_button())
-                                .child(documentation_button())
-                                .child(logs_button())
-                                .when(!is_side, |this| this.child(close_bottom_panel_button)),
-                        ),
+            header = header.children(buttons);
+            if show_history {
+                header = header.child(
+                    SplitButton::new(
+                        self.render_history_button(target, history_disabled, cx),
+                        self.render_history_toggle_button(history_disabled, state, cx)
+                            .into_any_element(),
+                    )
+                    .style(ui::SplitButtonStyle::Outlined),
+                );
+            }
+            let extra = stride * slots as f32;
+            let thread_extra = if show_thread {
+                (extra * 0.35).min(rems(8.) * window.rem_size())
+            } else {
+                px(0.)
+            };
+            let compact = stride * 2. - gap;
+            let session_width = show_session
+                .then_some((compact + extra - thread_extra).min(rems(16.) * window.rem_size()));
+            let thread_width = show_thread.then_some(compact + thread_extra);
+            header = header
+                .child(div().flex_1().min_w_0())
+                .children(threads.and_then(|threads| {
+                    self.render_thread_dropdown(state, threads, thread_width, window, cx)
+                }))
+                .children(self.render_session_menu_with_width(
+                    self.active_session(),
+                    Some(state.clone()),
+                    session_width,
+                    window,
+                    cx,
+                ));
+        } else {
+            header = header.child(
+                div().flex_1().min_w_0().overflow_hidden().child(
+                    Label::new(ui::t("Debugger"))
+                        .truncate()
+                        .weight(gpui::FontWeight::MEDIUM),
                 ),
+            );
+            show_new = reserve(1);
+        }
+        if show_new {
+            let label = ui::t("Start Debug Session");
+            header = header.child(
+                IconButton::toolbar("debug-new-session", IconName::Plus, label)
+                    .when_some(
+                        ui::KeyBinding::for_action_in(&crate::Start, &self.focus_handle, cx)
+                            .keyboard_shortcut_text(window, cx),
+                        |button, shortcut| button.aria_keyshortcuts(shortcut),
+                    )
+                    .tooltip(Tooltip::for_action_title_in(
+                        label,
+                        &crate::Start,
+                        &self.focus_handle,
+                    ))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(crate::Start.boxed_clone(), cx)
+                    }),
+            );
+        }
+        let panel = cx.weak_entity();
+        let focus = self.focus_handle.clone();
+        let menu = PopoverMenu::new("debug-overflow")
+            .anchor(Anchor::TopRight)
+            .trigger(IconButton::toolbar(
+                "debug-more-actions",
+                IconName::Ellipsis,
+                ui::t("More actions"),
+            ))
+            .menu(move |window, cx| {
+                Some(ContextMenu::build(window, cx, |menu, _, cx| {
+                    let mut menu = menu.context(focus.clone());
+                    if let Some(state) = &state {
+                        let target = DebugTarget::new(state, cx);
+                        for control in &overflow {
+                            menu = menu.item(control.entry(panel.clone(), target));
+                        }
+                        if hidden_thread {
+                            menu = menu.action_with_icon(
+                                ui::t("Select a Debug Thread"),
+                                IconName::ListTree,
+                                ToggleThreadPicker.boxed_clone(),
+                            );
+                        }
+                        if hidden_session {
+                            menu = menu.action_with_icon(
+                                ui::t("Select a Debug Session"),
+                                IconName::Debug,
+                                ToggleSessionPicker.boxed_clone(),
+                            );
+                        }
+                        if hidden_history {
+                            let history_panel = panel.clone();
+                            menu = menu.item(
+                                ui::ContextMenuEntry::new(ui::t("Step Back in Session History"))
+                                    .icon(IconName::HistoryRerun)
+                                    .when_some(history_disabled, |entry, reason| {
+                                        entry.disabled_with_reason(reason)
+                                    })
+                                    .handler({
+                                        let panel = history_panel.clone();
+                                        move |_, cx| {
+                                            if let Some(state) = target.current(&panel, cx) {
+                                                state.update(cx, Self::back_in_history);
+                                            }
+                                        }
+                                    }),
+                            );
+                            if let Some(reason) = history_disabled {
+                                menu = menu.item(
+                                    ui::ContextMenuEntry::new(ui::t("Show Session History"))
+                                        .disabled_with_reason(reason),
+                                );
+                            } else {
+                                menu = menu.submenu(
+                                    ui::t("Show Session History"),
+                                    move |menu, _, cx| {
+                                        Self::history_menu(menu, history_panel.clone(), target, cx)
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    menu.when(!show_new, |menu| {
+                        menu.action_with_icon(
+                            ui::t("Start Debug Session"),
+                            IconName::Plus,
+                            crate::Start.boxed_clone(),
+                        )
+                    })
+                    .when(
+                        !overflow.is_empty()
+                            || hidden_thread
+                            || hidden_session
+                            || hidden_history
+                            || !show_new,
+                        |menu| menu.separator(),
+                    )
+                    .action_with_icon(
+                        config_label,
+                        IconName::Settings,
+                        config_action.boxed_clone(),
+                    )
+                    .action_with_icon(
+                        ui::t("Open Debug Adapter Logs"),
+                        IconName::Notepad,
+                        debugger_tools::OpenDebugAdapterLogs.boxed_clone(),
+                    )
+                    .item(
+                        ui::ContextMenuEntry::new(ui::t("Open Documentation"))
+                            .icon(IconName::CircleHelp)
+                            .handler(|_, cx| Self::open_debugger_help(cx)),
+                    )
+                }))
+            });
+        let panel = cx.weak_entity();
+        header.child(menu).child(
+            IconButton::toolbar(
+                "debug-hide-panel",
+                IconName::Dash,
+                ui::t("Hide Tool Window"),
+            )
+            .on_click(move |_, window, cx| {
+                let Some(panel) = panel.upgrade() else { return };
+                let focused = panel.focus_handle(cx).contains_focused(window, cx);
+                let workspace = panel.read(cx).workspace.clone();
+                panel.update(cx, |_, cx| cx.emit(PanelEvent::Close));
+                if focused {
+                    workspace
+                        .update(cx, |workspace, cx| workspace.focus_center_pane(window, cx))
+                        .log_err();
+                }
+            }),
         )
+    }
+
+    fn toolbar_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let previous = window.focused(cx);
+        match event.keystroke.key.as_str() {
+            "left" => window.focus_prev(cx),
+            "right" => window.focus_next(cx),
+            "escape" => {
+                self.focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            _ => return,
+        }
+        if !self.toolbar_focus.contains_focused(window, cx)
+            && let Some(previous) = previous
+        {
+            previous.focus(window, cx);
+        }
+        cx.stop_propagation();
     }
 
     pub(crate) fn activate_pane_in_direction(
@@ -1192,6 +1733,8 @@ impl DebugPanel {
                     running.activate_item(item, window, cx);
                 });
             });
+        } else if item == DebuggerPaneItem::BreakpointList {
+            self.breakpoint_list.focus_handle(cx).focus(window, cx);
         }
     }
 
@@ -1217,6 +1760,15 @@ impl DebugPanel {
         cx: &mut Context<Self>,
     ) {
         debug_assert!(self.sessions_with_children.contains_key(&session_item));
+        if let Some(previous) = &self.active_session
+            && previous != &session_item
+        {
+            previous
+                .read(cx)
+                .running_state()
+                .clone()
+                .update(cx, |running, cx| running.cancel_step_into(window, cx));
+        }
         session_item.focus_handle(cx).focus(window, cx);
         session_item.update(cx, |this, cx| {
             this.running_state().update(cx, |this, cx| {
@@ -1225,6 +1777,17 @@ impl DebugPanel {
         });
         self.active_session = Some(session_item);
         cx.notify();
+    }
+
+    pub(super) fn worktree_debug_path(directory: &RelPath) -> Option<RelPathBuf> {
+        if !paths::is_local_settings_directory(directory) {
+            return None;
+        }
+        Some(
+            directory
+                .parent()?
+                .join(paths::local_debug_file_relative_path()),
+        )
     }
 
     pub(crate) fn go_to_scenario_definition(
@@ -1238,6 +1801,20 @@ impl DebugPanel {
         let Some(workspace) = self.workspace.upgrade() else {
             return Task::ready(Ok(()));
         };
+        if project::debugger::java::is_application(&scenario)
+            && matches!(&kind, TaskSourceKind::Worktree { id, directory_in_worktree, .. }
+                if *id == worktree_id && directory_in_worktree.as_unix_str() == paths::local_settings_folder_name())
+        {
+            workspace.update(cx, |workspace, cx| {
+                crate::java::edit_application(
+                    workspace,
+                    Some((worktree_id, crate::java::ApplicationSource::Saved(scenario))),
+                    window,
+                    cx,
+                );
+            });
+            return Task::ready(Ok(()));
+        }
         let project_path = match kind {
             TaskSourceKind::AbsPath { abs_path, .. } => {
                 let Some(project_path) = workspace
@@ -1256,10 +1833,12 @@ impl DebugPanel {
                 directory_in_worktree: dir,
                 ..
             } => {
-                let relative_path = if dir.ends_with(RelPath::from_unix_str(".vscode").unwrap()) {
-                    dir.join(RelPath::from_unix_str("launch.json").unwrap())
-                } else {
-                    dir.join(RelPath::from_unix_str("debug.json").unwrap())
+                let Some(relative_path) =
+                    Self::worktree_debug_path(&dir).filter(|_| id == worktree_id)
+                else {
+                    return Task::ready(Err(anyhow!(ui::t(
+                        "Task configuration or workspace access changed"
+                    ))));
                 };
                 ProjectPath {
                     worktree_id: id,
@@ -1488,99 +2067,138 @@ impl DebugPanel {
         }
     }
 
+    fn back_in_history(state: &mut RunningState, cx: &mut Context<RunningState>) {
+        if matches!(
+            state.thread_status(cx),
+            Some(ThreadStatus::Running | ThreadStatus::Stepping)
+        ) {
+            return;
+        }
+        state.session().update(cx, |session, cx| {
+            let index = session
+                .active_snapshot_index()
+                .unwrap_or_else(|| session.historic_snapshots().len());
+            if let Some(previous) = index.checked_sub(1) {
+                session.select_historic_snapshot(Some(previous), cx);
+            }
+        });
+    }
+
     fn render_history_button(
         &self,
-        running_state: &Entity<RunningState>,
-        thread_status: ThreadStatus,
-        window: &mut Window,
+        target: DebugTarget,
+        disabled: Option<&'static str>,
+        cx: &Context<Self>,
     ) -> ButtonLike {
-        ButtonLike::new_rounded_left("debug-back-in-history")
+        let panel = cx.weak_entity();
+        let label = ui::t("Step Back in Session History");
+        let extent = ui::DynamicSpacing::Base24.rems(cx);
+        ButtonLike::new_rounded_left(target.button_id("debug-back-in-history"))
             .layer(ElevationIndex::ModalSurface)
-            .child(Icon::new(IconName::HistoryRerun).size(IconSize::Small))
-            .disabled(
-                thread_status == ThreadStatus::Running || thread_status == ThreadStatus::Stepping,
+            .width(extent)
+            .height(extent.into())
+            .tab_index(0_isize)
+            .aria_label(label)
+            .child(
+                Icon::new(IconName::HistoryRerun)
+                    .size(IconSize::Medium)
+                    .when(disabled.is_some(), |icon| icon.color(Color::Disabled)),
             )
-            .tooltip(Tooltip::text(ui::t("Step Back in Session History")))
-            .on_click(window.listener_for(running_state, |this, _, _window, cx| {
-                this.session().update(cx, |session, cx| {
-                    let ix = session
-                        .active_snapshot_index()
-                        .unwrap_or_else(|| session.historic_snapshots().len());
-
-                    session.select_historic_snapshot(Some(ix.saturating_sub(1)), cx);
-                })
-            }))
+            .tooltip(Tooltip::text(label))
+            .when_some(disabled, |button, reason| {
+                button
+                    .disabled(true)
+                    .aria_description(reason)
+                    .tooltip(move |_, cx| Tooltip::with_meta(label, None, reason, cx))
+            })
+            .on_click(move |_, _, cx| {
+                if let Some(state) = target.current(&panel, cx) {
+                    state.update(cx, Self::back_in_history);
+                }
+            })
     }
 
     fn render_history_toggle_button(
         &self,
-        thread_status: ThreadStatus,
+        disabled: Option<&'static str>,
         running_state: &Entity<RunningState>,
-    ) -> impl IntoElement {
-        let chevron_button_size = rems_from_px(20_f32);
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let extent = ui::DynamicSpacing::Base24.rems(cx);
+        let label = ui::t("Show Session History");
+        let target = DebugTarget::new(running_state, cx);
+        let panel = cx.weak_entity();
         PopoverMenu::new("debug-back-in-history-menu")
             .trigger(
-                ButtonLike::new_rounded_right("debug-back-in-history-menu-trigger")
-                    .layer(ElevationIndex::ModalSurface)
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .disabled(
-                        thread_status == ThreadStatus::Running
-                            || thread_status == ThreadStatus::Stepping,
-                    )
-                    .width(chevron_button_size)
-                    .height(chevron_button_size.into())
-                    .child(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+                ButtonLike::new_rounded_right(
+                    target.button_id("debug-back-in-history-menu-trigger"),
+                )
+                .layer(ElevationIndex::ModalSurface)
+                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                .tab_index(0_isize)
+                .aria_label(label)
+                .tooltip(Tooltip::text(label))
+                .when_some(disabled, |button, reason| {
+                    button
+                        .disabled(true)
+                        .aria_description(reason)
+                        .tooltip(move |_, cx| Tooltip::with_meta(label, None, reason, cx))
+                })
+                .width(extent)
+                .height(extent.into())
+                .child(
+                    Icon::new(IconName::ChevronDown)
+                        .size(IconSize::XSmall)
+                        .when(disabled.is_some(), |icon| icon.color(Color::Disabled)),
+                ),
             )
             .menu({
-                let running_state = running_state.clone();
                 move |window, cx| {
-                    let handler =
-                        |ix: Option<usize>, running_state: Entity<RunningState>, cx: &mut App| {
-                            running_state.update(cx, |state, cx| {
-                                state.session().update(cx, |session, cx| {
-                                    session.select_historic_snapshot(ix, cx);
-                                })
-                            })
-                        };
-
-                    let running_state = running_state.clone();
-                    Some(ContextMenu::build(
-                        window,
-                        cx,
-                        move |mut context_menu, _window, cx| {
-                            let history = running_state
-                                .read(cx)
-                                .session()
-                                .read(cx)
-                                .historic_snapshots();
-
-                            context_menu = context_menu.entry(ui::t("Current State"), None, {
-                                let running_state = running_state.clone();
-                                move |_window, cx| {
-                                    handler(None, running_state.clone(), cx);
-                                }
-                            });
-
-                            if !history.is_empty() {
-                                context_menu = context_menu.separator();
-                            }
-
-                            for (ix, _) in history.iter().enumerate().rev() {
-                                context_menu =
-                                    context_menu.entry(format!("history-{}", ix + 1), None, {
-                                        let running_state = running_state.clone();
-                                        move |_window, cx| {
-                                            handler(Some(ix), running_state.clone(), cx);
-                                        }
-                                    });
-                            }
-
-                            context_menu
-                        },
-                    ))
+                    Some(ContextMenu::build(window, cx, |menu, _, cx| {
+                        Self::history_menu(menu, panel.clone(), target, cx)
+                    }))
                 }
             })
             .anchor(Anchor::TopRight)
+    }
+
+    fn history_menu(
+        mut menu: ContextMenu,
+        panel: WeakEntity<Self>,
+        target: DebugTarget,
+        cx: &App,
+    ) -> ContextMenu {
+        let Some(state) = target.current(&panel, cx) else {
+            return menu;
+        };
+        let select = |index: Option<usize>| {
+            let panel = panel.clone();
+            move |_: &mut Window, cx: &mut App| {
+                let Some(state) = target.current(&panel, cx) else {
+                    return;
+                };
+                if matches!(
+                    state.read(cx).thread_status(cx),
+                    Some(ThreadStatus::Running | ThreadStatus::Stepping)
+                ) {
+                    return;
+                }
+                state.update(cx, |state, cx| {
+                    state.session().update(cx, |session, cx| {
+                        session.select_historic_snapshot(index, cx);
+                    });
+                });
+            }
+        };
+        let history = state.read(cx).session().read(cx).historic_snapshots();
+        menu = menu.entry(ui::t("Current State"), None, select(None));
+        if !history.is_empty() {
+            menu = menu.separator();
+        }
+        for index in (0..history.len()).rev() {
+            menu = menu.entry(format!("history-{}", index + 1), None, select(Some(index)));
+        }
+        menu
     }
 }
 
@@ -1595,6 +2213,26 @@ async fn register_session_inner(
             &session,
             window,
             move |this, session, event: &SessionStateEvent, window, cx| match event {
+                SessionStateEvent::Shutdown(reason) => {
+                    let failed = *reason == SessionEndReason::AdapterTerminated
+                        && session
+                            .read(cx)
+                            .process_exit_code()
+                            .is_some_and(|code| code != 0);
+                    if failed
+                        && !this.has_live_session(cx)
+                        && this
+                            .active_session
+                            .as_ref()
+                            .is_some_and(|active| active.read(cx).session(cx) == *session)
+                    {
+                        // Leave the failure visible without reopening a hidden dock or
+                        // moving focus away from the editor.
+                        this.layout.take();
+                    } else {
+                        this.restore_debug_layout(window, cx);
+                    }
+                }
                 SessionStateEvent::Restart => {
                     this.handle_restart_request(session.clone(), window, cx);
                 }
@@ -1769,6 +2407,9 @@ impl Panel for DebugPanel {
     }
 
     fn set_zoomed(&mut self, zoomed: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_zoomed != zoomed {
+            self.layout = None;
+        }
         self.is_zoomed = zoomed;
         cx.notify();
     }
@@ -1791,7 +2432,11 @@ impl Render for DebugPanel {
         v_flex()
             .size_full()
             .key_context("DebugPanel")
-            .child(h_flex().children(self.top_controls_strip(window, cx)))
+            .child(
+                gpui::container_query(cx.processor(Self::top_controls_strip))
+                    .h(Tab::container_height(cx))
+                    .flex_none(),
+            )
             .track_focus(&self.focus_handle(cx))
             .on_action({
                 let this = this.clone();
@@ -1843,15 +2488,6 @@ impl Render for DebugPanel {
                 move |_: &FocusVariables, window, cx| {
                     this.update(cx, |this, cx| {
                         this.activate_item(DebuggerPaneItem::Variables, window, cx);
-                    })
-                    .ok();
-                }
-            })
-            .on_action({
-                let this = this.clone();
-                move |_: &FocusBreakpointList, window, cx| {
-                    this.update(cx, |this, cx| {
-                        this.activate_item(DebuggerPaneItem::BreakpointList, window, cx);
                     })
                     .ok();
                 }
@@ -1960,6 +2596,7 @@ impl Render for DebugPanel {
                 } else {
                     let docked_to_bottom = self.position(window, cx) == DockPosition::Bottom;
 
+                    let (config_label, config_action) = self.configuration_action(cx);
                     let welcome_experience = v_flex()
                         .when_else(
                             docked_to_bottom,
@@ -1981,17 +2618,14 @@ impl Render for DebugPanel {
                                 }),
                         )
                         .child(
-                            Button::new("edit-debug-settings", ui::t("Edit debug.json"))
+                            Button::new("edit-debug-settings", config_label)
                                 .start_icon(
-                                    Icon::new(IconName::Code)
+                                    Icon::new(IconName::Settings)
                                         .size(IconSize::Small)
                                         .color(Color::Muted),
                                 )
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(
-                                        zed_actions::OpenProjectDebugTasks.boxed_clone(),
-                                        cx,
-                                    );
+                                .on_click(move |_, window, cx| {
+                                    window.dispatch_action(config_action.boxed_clone(), cx);
                                 }),
                         )
                         .child(
@@ -2001,7 +2635,7 @@ impl Render for DebugPanel {
                                         .size(IconSize::Small)
                                         .color(Color::Muted),
                                 )
-                                .on_click(|_, _, cx| cx.open_url("https://zed.dev/docs/debugger")),
+                                .on_click(|_, _, cx| Self::open_debugger_help(cx)),
                         )
                         .child(
                             Button::new(
@@ -2106,9 +2740,13 @@ impl Render for DebugPanel {
     }
 }
 
-struct DebuggerProvider(Entity<DebugPanel>);
+struct DebuggerProvider(Entity<DebugPanel>, Entity<crate::run_toolbar::RunToolbar>);
 
 impl workspace::DebuggerProvider for DebuggerProvider {
+    fn run_toolbar(&self) -> Option<gpui::AnyView> {
+        Some(self.1.clone().into())
+    }
+
     fn start_session(
         &self,
         definition: DebugScenario,
@@ -2151,9 +2789,24 @@ impl workspace::DebuggerProvider for DebuggerProvider {
         self.0.read(cx).debug_scenario_scheduled_last
     }
 
+    fn has_live_session(&self, cx: &App) -> bool {
+        self.0.read(cx).active_session().is_some_and(|active| {
+            let session = active.read(cx).session(cx).read(cx);
+            !session.is_building() && !session.is_terminated() && !session.process_exited()
+        })
+    }
+
     fn active_thread_state(&self, cx: &App) -> Option<ThreadStatus> {
         let session = self.0.read(cx).active_session()?;
         let thread = session.read(cx).running_state().read(cx).thread_id()?;
-        session.read(cx).session(cx).read(cx).thread_state(thread)
+        let session = session.read(cx).session(cx).read(cx);
+        if session.is_terminated() || session.process_exited() {
+            return None;
+        }
+        // Some adapters enumerate threads before sending any stopped/continued
+        // event. Only a completed launch can imply Running in that interval.
+        session
+            .thread_state(thread)
+            .or_else(|| session.is_started().then_some(ThreadStatus::Running))
     }
 }

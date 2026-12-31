@@ -95,9 +95,17 @@ fn server(data: Value, id: usize, cx: &mut TestAppContext) -> Server {
         let calls = calls.clone();
         move |params, _| {
             calls.lock().push(params.command.clone());
-            let data = data.lock();
+            let mut data = data.lock();
             let response = match params.command.as_str() {
-                "java.project.getAll" if params.arguments.is_empty() => data["projects"].clone(),
+                "java.project.getAll" if params.arguments.is_empty() => {
+                    let current = data["projects"].clone();
+                    if let Some(next) = data.get_mut("nextProjects").map(Value::take)
+                        && !next.is_null()
+                    {
+                        data["projects"] = next;
+                    }
+                    current
+                }
                 "java.project.getAll" => data["all"].clone(),
                 "java.project.listSourcePaths" => data["sourcePaths"].clone(),
                 "java.project.getSettings" => {
@@ -158,6 +166,58 @@ async fn read(server: &Server, root: &Path) -> Result<JavaProjectSnapshot> {
     }
     .run()
     .await
+}
+
+#[gpui::test]
+async fn java_project_affected_sources_follow_dependency_direction_and_test_scope(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = std::env::temp_dir().join("java model");
+    let server = server(fixture(&root), 1, cx);
+    let snapshot = read(&server, &root).await.expect("import");
+    let app = root.join("application/src/main/java/Controller.java");
+    let test = root.join("application/src/test/java/ControllerTest.java");
+    let other = root.join("application/src/test/java/SecondTest.java");
+    let lib = root.join("library/src/main/java/Service.java");
+    let generated = root.join("application/apt/Generated.java");
+    let out = std::env::temp_dir().join("other/src/Service.java");
+    let open = [
+        app.clone(),
+        test.clone(),
+        other.clone(),
+        lib.clone(),
+        generated,
+        out,
+    ];
+    let affected = |path: &Path| {
+        snapshot.affected_java_sources(&BTreeSet::from([path.to_owned()]), open.iter())
+    };
+    assert_eq!(
+        affected(&lib),
+        BTreeSet::from([app.clone(), test.clone(), other.clone()])
+    );
+    assert_eq!(
+        affected(&app),
+        BTreeSet::from([test.clone(), other.clone()])
+    );
+    assert_eq!(affected(&test), BTreeSet::from([other]));
+    let changes = BTreeSet::from([lib.clone()]);
+    let impact = snapshot.java_source_impact(&changes);
+    assert_eq!(impact(&app), JavaSourceImpact::Affected);
+    assert_eq!(impact(&test), JavaSourceImpact::Affected);
+    assert_eq!(impact(&lib), JavaSourceImpact::Independent);
+    assert_eq!(
+        impact(&root.join("unowned/src/App.java")),
+        JavaSourceImpact::Unknown
+    );
+    let unknown = BTreeSet::from([root.join("unowned/Source.java")]);
+    let impact = snapshot.java_source_impact(&unknown);
+    assert_eq!(impact(&app), JavaSourceImpact::Unknown);
+    assert_eq!(
+        impact(&root.join("application/apt/Generated.java")),
+        JavaSourceImpact::Independent
+    );
 }
 
 #[gpui::test]
@@ -241,6 +301,45 @@ async fn java_project_uses_service_names_roots_scopes_and_outputs(cx: &mut TestA
         None
     );
     assert_eq!(snapshot.package_directories(&app, "a.b").len(), 3);
+    for (path, test, generated) in [
+        ("src/main/java/p/C.java", false, false),
+        ("src/test/java/p/C.java", true, false),
+        ("apt/p/C.java", false, true),
+    ] {
+        let (owner, source) = snapshot.source_ownership(&app.join(path)).expect("module");
+        let source = source.expect("source");
+        assert_eq!(owner.directory, app);
+        assert_eq!((source.test, source.generated.is_some()), (test, generated));
+    }
+    assert!(
+        snapshot
+            .source_ownership(&app.join("assets/extra/C.java"))
+            .expect("owner")
+            .1
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .source_ownership(&root.join("external.jar/p/Foo.class"))
+            .is_none()
+    );
+    let mut conflicting = snapshot.clone();
+    let module = Arc::make_mut(conflicting.modules.get_mut(&app).expect("app module"));
+    let mut duplicate = module
+        .roots
+        .iter()
+        .find(|root| root.path.ends_with("src/main/java"))
+        .expect("main source")
+        .clone();
+    duplicate.test = true;
+    module.roots.push(duplicate);
+    assert!(
+        conflicting
+            .source_ownership(&app.join("src/main/java/p/C.java"))
+            .expect("known module")
+            .1
+            .is_none()
+    );
     assert!(snapshot.package_directories(&app, "../outside").is_empty());
     assert!(snapshot.owners(&app.join("../outside")).is_empty());
     assert!(jdt::local_path("file://elsewhere/outside", &root).is_none());
@@ -282,6 +381,184 @@ fn snapshot(
 }
 
 #[gpui::test]
+async fn java_project_bound_navigation_and_unique_imports_are_distinct(cx: &mut TestAppContext) {
+    init(cx);
+    let root = Path::new(util::path!("/workspace"));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(root, json!({"pom.xml":""})).await;
+    let project = Project::test(fs, [root], cx).await;
+    let primary = server(fixture(root), 1, cx);
+    let additional = server(fixture(root), 2, cx);
+    let id = primary.client.server_id();
+    let tree = project.update(cx, |project, cx| {
+        let tree = project
+            .worktrees(cx)
+            .next()
+            .expect("worktree")
+            .read(cx)
+            .id();
+        for instance in [&primary, &additional] {
+            project.attach_java_project(tree, instance.client.clone(), cx);
+        }
+        tree
+    });
+    settle(cx);
+    let before = project.update(cx, |project, _| {
+        assert_eq!(
+            project.java_semantic_state(tree, None),
+            JavaSemanticState::Ambiguous
+        );
+        for instance in [&primary, &additional] {
+            let requested = instance.client.server_id();
+            assert!(matches!(project.java_semantic_state(tree, Some(requested)),
+                JavaSemanticState::Ready(version) if version.server == requested));
+        }
+        project
+            .java_projects
+            .remove_server(additional.client.server_id());
+        let before = project.java_semantic_state(tree, None);
+        assert_eq!(project.java_semantic_state(tree, Some(id)), before);
+        project.java_projects.remove_server(id);
+        assert_eq!(
+            project.java_semantic_state(tree, None),
+            JavaSemanticState::Untracked
+        );
+        before
+    });
+    let replacement = server(fixture(root), 1, cx);
+    project.update(cx, |project, cx| {
+        project.attach_java_project(tree, replacement.client.clone(), cx)
+    });
+    settle(cx);
+    let after = project.read_with(cx, |project, _| project.java_semantic_state(tree, None));
+    let (JavaSemanticState::Ready(previous), JavaSemanticState::Ready(current)) = (before, after)
+    else {
+        panic!("the original and replacement services must both finish importing")
+    };
+    assert_eq!(
+        (previous.server, previous.import),
+        (current.server, current.import)
+    );
+    assert_ne!(previous, current);
+}
+
+#[gpui::test]
+async fn symbol_index_expires_a_replaced_java_session_with_the_same_server_id(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/workspace"));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(root, json!({"pom.xml":""})).await;
+    let project = Project::test(fs, [root], cx).await;
+    let primary = server(fixture(root), 1, cx);
+    let tree = project.update(cx, |project, cx| {
+        let id = project.worktrees(cx).next().expect("root").read(cx).id();
+        project.attach_java_project(id, primary.client.clone(), cx);
+        id
+    });
+    settle(cx);
+    let index = cx.update(|cx| crate::symbol_index::SymbolIndex::shared(project.clone(), cx));
+    settle(cx);
+    let version = index.read_with(cx, |index, _| index.analysis_versions());
+    assert!(project.read_with(cx, |project, cx| version.is_current(tree, project, cx)));
+    let replacement = server(fixture(root), 1, cx);
+    project.update(cx, |project, cx| {
+        project
+            .java_projects
+            .remove_server(primary.client.server_id());
+        project.attach_java_project(tree, replacement.client.clone(), cx);
+    });
+    settle(cx);
+    settle(cx);
+    project.read_with(cx, |project, cx| {
+        assert!(matches!(
+            project.java_semantic_state(tree, None),
+            JavaSemanticState::Ready(_)
+        ));
+        assert!(!version.is_current(tree, project, cx));
+        assert!(
+            index
+                .read(cx)
+                .analysis_versions()
+                .is_current(tree, project, cx)
+        );
+    });
+}
+
+#[gpui::test]
+async fn java_project_recovers_a_partial_generated_delivery(cx: &mut TestAppContext) {
+    init(cx);
+    let root = Path::new(util::path!("/workspace"));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(root, json!({"pom.xml":""})).await;
+    let project = Project::test(fs, [root], cx).await;
+    let server = server(fixture(root), 1, cx);
+    let id = server.client.server_id();
+    let tree = project.update(cx, |project, cx| {
+        let tree = project
+            .worktrees(cx)
+            .next()
+            .expect("worktree")
+            .read(cx)
+            .id();
+        assert_eq!(
+            project.java_semantic_state(tree, None),
+            JavaSemanticState::Untracked
+        );
+        project.attach_java_project(tree, server.client.clone(), cx);
+        tree
+    });
+    settle(cx);
+    let events = (0..513)
+        .map(|index| lsp::FileEvent {
+            uri: lsp::Uri::from_file_path(root.join(format!("application/apt/Type{index}.java")))
+                .expect("file"),
+            typ: lsp::FileChangeType::CHANGED,
+        })
+        .collect::<Vec<_>>();
+    project.update(cx, |project, cx| {
+        let state = project.java_projects.servers.get_mut(&id).expect("state");
+        let mut batches = 0;
+        let mut cache = generated::Cache::default();
+        cache.insert(root.join("application/apt"), Default::default());
+        let result = state.deliver_generated(cache, &events, |_| {
+            batches += 1;
+            ensure!(batches == 1, "second batch interrupted");
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(state.generated_cache.is_empty());
+        assert_eq!(state.generated_retry.len(), 513);
+        assert_eq!(
+            project.java_semantic_state(tree, Some(id)),
+            JavaSemanticState::Failed
+        );
+        project.refresh_java_project(tree, cx);
+    });
+    settle(cx);
+    project.update(cx, |project, _| {
+        assert_eq!(
+            project.java_semantic_state(tree, None),
+            JavaSemanticState::Loading
+        );
+        let state = project.java_projects.servers.get_mut(&id).expect("state");
+        let mut delivered = 0;
+        state
+            .deliver_generated(Default::default(), &events, |params| {
+                delivered += params.changes.len();
+                Ok(())
+            })
+            .expect("retry");
+        assert_eq!(delivered, 513);
+        assert!(matches!(
+            project.java_semantic_state(tree, None),
+            JavaSemanticState::Ready(_)
+        ));
+    });
+}
+
+#[gpui::test]
 async fn java_project_updates_coalesce_and_revoke(cx: &mut TestAppContext) {
     init(cx);
     cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
@@ -309,6 +586,18 @@ async fn java_project_updates_coalesce_and_revoke(cx: &mut TestAppContext) {
     settle(cx);
     assert_eq!(status(&project, tree, cx), JavaImportStatus::Ready);
     let initial = snapshot(&project, tree, cx);
+    let bound = |cx: &mut TestAppContext| {
+        project.read_with(cx, |project, _| {
+            project.java_semantic_state(tree, Some(server.client.server_id()))
+        })
+    };
+    let first = bound(cx);
+    assert!(matches!(first, JavaSemanticState::Ready(_)));
+    assert_eq!(
+        project.read_with(cx, |project, _| project
+            .java_semantic_state(tree, Some(LanguageServerId(77)))),
+        JavaSemanticState::Ambiguous
+    );
     assert_eq!(server.calls.lock().len(), 5);
     let application = root.join("application");
     let library = root.join("library");
@@ -329,6 +618,7 @@ async fn java_project_updates_coalesce_and_revoke(cx: &mut TestAppContext) {
     fs.insert_file(application.join("pom.xml"), b"updated".to_vec())
         .await;
     settle(cx);
+    assert_eq!(bound(cx), JavaSemanticState::AwaitingBuildSync);
     assert_eq!(
         status(&project, tree, cx),
         JavaImportStatus::AwaitingBuildSync
@@ -366,6 +656,7 @@ async fn java_project_updates_coalesce_and_revoke(cx: &mut TestAppContext) {
         next.modules.get(&library).expect("new")
     ));
     assert!(initial.revision < next.revision);
+    assert_ne!(bound(cx), first);
     assert_eq!(server.calls.lock().as_slice(), ["java.project.getSettings"]);
     server.data.lock()["entries"][uri(&library)] = Value::Null;
     server
@@ -377,6 +668,7 @@ async fn java_project_updates_coalesce_and_revoke(cx: &mut TestAppContext) {
         JavaImportStatus::Failed(_)
     ));
     assert!(Arc::ptr_eq(&snapshot(&project, tree, cx), &next));
+    assert_eq!(bound(cx), JavaSemanticState::Failed);
     *server.data.lock() = fixture(root);
     server
         .fake
@@ -389,6 +681,7 @@ async fn java_project_updates_coalesce_and_revoke(cx: &mut TestAppContext) {
     });
     settle(cx);
     assert_eq!(status(&project, tree, cx), JavaImportStatus::Restricted);
+    assert_eq!(bound(cx), JavaSemanticState::Restricted);
     assert!(project.read_with(cx, |project, _| {
         project
             .java_project(tree)
@@ -437,6 +730,207 @@ fn captured() -> Value {
             .replace("\"/sandbox/", "\"C:/sandbox/");
     }
     serde_json::from_str(&text).expect("recorded project responses")
+}
+
+#[gpui::test]
+async fn java_project_value_flow_follows_one_eclipse_project_reference(cx: &mut TestAppContext) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let directories = ["util", "util/base", "util-rt"].map(|path| root.join(path));
+    let projects = directories.each_ref().map(|path| uri(path));
+    let mut sources = Vec::new();
+    let mut settings = json!({});
+    // Eclipse uses workspace names, including when the project is in a nested directory.
+    for ((directory, name), dependency) in directories
+        .iter()
+        .zip(["util", "util-base", "util-rt"])
+        .zip([Some("/util-base"), Some("/util-rt"), None])
+    {
+        let source = directory.join("src");
+        sources.push(json!({"path": source, "projectName": name}));
+        let mut entries = vec![json!({"kind":3,"path":source})];
+        if let Some(path) = dependency {
+            entries.push(json!({"kind":2, "path":path, "attributes":{}}));
+        }
+        settings[uri(directory)] = json!({
+            "org.eclipse.jdt.ls.core.natureIds": ["org.eclipse.jdt.core.javanature"],
+            "org.eclipse.jdt.ls.core.classpathEntries": entries
+        });
+    }
+    let data = json!({
+        "projects": projects, "all": projects,
+        "sourcePaths": {"status": true, "data": sources}, "entries": settings
+    });
+    let server = server(data, 1, cx);
+    let [util, base, runtime] = directories
+        .each_ref()
+        .map(|path| path.join("src/Util.java"));
+    let snapshot = read(&server, root).await.expect("Eclipse import");
+    assert!(snapshot.permits_value_flow(&util, &base));
+    assert!(snapshot.permits_value_flow(&base, &runtime));
+    assert!(!snapshot.permits_value_flow(&util, &runtime));
+    assert!(!snapshot.permits_value_flow(&base, &util));
+    assert!(!snapshot.permits_value_flow(&runtime, &base));
+
+    server.data.lock()["sourcePaths"]["data"][2]["projectName"] = json!("util-base");
+    let duplicate = read(&server, root).await.expect("ambiguous project name");
+    assert!(!duplicate.permits_value_flow(&util, &base));
+    assert!(!duplicate.permits_value_flow(&util, &runtime));
+    assert!(!duplicate.permits_value_flow(&base, &runtime));
+
+    server.data.lock()["sourcePaths"]["data"][2]["projectName"] = json!("renamed");
+    let renamed = read(&server, root).await.expect("unresolved dependency");
+    assert!(renamed.permits_value_flow(&util, &base));
+    assert!(!renamed.permits_value_flow(&base, &runtime));
+}
+
+#[gpui::test]
+async fn java_project_value_flow_checks_classpath_scope_and_test_visibility(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let app = root.join("application");
+    let main = app.join("src/main/java/Main.java");
+    let test = app.join("src/test/java/Check.java");
+    let library = root.join("library/src/main/java/Library.java");
+    let helper = root.join("library/src/test/java/Helper.java");
+    let server = server(captured()["maven"].clone(), 1, cx);
+    let snapshot = read(&server, root).await.expect("Maven import");
+    assert!(snapshot.permits_value_flow(&main, &library));
+    assert!(snapshot.permits_value_flow(&test, &main));
+    assert!(!snapshot.permits_value_flow(&main, &test));
+    assert!(snapshot.permits_value_flow(&test, &library));
+    assert!(!snapshot.permits_value_flow(&test, &helper));
+
+    let key = "org.eclipse.jdt.ls.core.classpathEntries";
+    for (attributes, allow_main, allow_test) in [
+        (json!({}), true, true),
+        (json!({"maven.scope":"compile"}), true, true),
+        (json!({"maven.scope":"provided"}), true, true),
+        (json!({"gradle_scope":"main"}), true, true),
+        (json!({"gradle_scope":"test"}), false, true),
+        (json!({"gradle_scope":"testCompile"}), false, true),
+        (json!({"gradle_scope":"testRuntime"}), false, false),
+        (json!({"maven.scope":"test"}), false, true),
+        (json!({"test":"true"}), false, true),
+        (json!({"maven.scope":"runtime"}), false, false),
+        (json!({"gradle_scope":"unknown"}), false, false),
+    ] {
+        {
+            let mut data = server.data.lock();
+            let reference = data["entries"]
+                .as_object_mut()
+                .expect("project settings")
+                .values_mut()
+                .filter_map(|settings| settings[key].as_array_mut())
+                .flatten()
+                .find(|entry| entry["kind"] == 2)
+                .expect("reference");
+            reference["attributes"] = attributes.clone();
+        }
+        let snapshot = read(&server, root)
+            .await
+            .expect("import dependency attributes");
+        assert_eq!(
+            snapshot.permits_value_flow(&main, &library),
+            allow_main,
+            "{attributes}"
+        );
+        assert_eq!(
+            snapshot.permits_value_flow(&test, &library),
+            allow_test,
+            "{attributes}"
+        );
+        assert_eq!(
+            snapshot.permits_value_flow(&test, &helper),
+            allow_test,
+            "{attributes}"
+        );
+        assert!(!snapshot.permits_value_flow(&main, &helper), "{attributes}");
+    }
+
+    let mut inconsistent = snapshot;
+    let module = Arc::make_mut(inconsistent.modules.get_mut(&app).expect("app"));
+    let mut reference = module
+        .dependencies
+        .first()
+        .expect("project reference")
+        .clone();
+    reference.without_test_code = false;
+    module.dependencies.push(reference);
+    assert!(!inconsistent.permits_value_flow(&main, &library));
+    assert!(!inconsistent.permits_value_flow(&test, &helper));
+    Arc::make_mut(inconsistent.modules.get_mut(&app).expect("app"))
+        .dependencies
+        .clear();
+    assert!(!inconsistent.permits_value_flow(&main, &library));
+}
+
+#[gpui::test]
+async fn java_project_value_flow_requires_unambiguous_handwritten_java(cx: &mut TestAppContext) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let cases = captured();
+    let server = server(cases["gradle"].clone(), 1, cx);
+    let app = root.join("app");
+    let main = app.join("src/main/java/Main.java");
+    let test = app.join("code/tests/Check.java");
+    let library = root.join("library/src/main/java/Library.java");
+    let imported = read(&server, root).await.expect("Gradle import");
+    assert!(!imported.permits_value_flow(&test, &library));
+    let snapshot = imported
+        .with_gradle_source_sets(
+            &serde_json::to_vec(&cases["gradle"]["sourceSets"]).expect("source sets"),
+        )
+        .expect("Gradle source sets");
+    assert!(snapshot.permits_value_flow(&main, &library));
+    assert!(snapshot.permits_value_flow(&test, &library));
+    assert!(snapshot.permits_value_flow(&test, &app.join("src/test/java/Extra.java")));
+    assert!(!snapshot.permits_value_flow(&main, &test));
+    for path in [
+        app.join("src/main/java/Main.class"),
+        app.join("src/main/java/../Other.java"),
+        app.join("build/generated/sources/demo/main/Generated.java"),
+        app.join("src/main/resources/Resource.java"),
+        app.join("assets/extra/Extra.java"),
+        app.join("bin/main/Out.java"),
+        app.join("Unknown.java"),
+        PathBuf::from("app/src/main/java/Main.java"),
+    ] {
+        assert!(!snapshot.permits_value_flow(&main, &path), "{path:?}");
+        assert!(!snapshot.permits_value_flow(&path, &main), "{path:?}");
+    }
+    let mut shared = snapshot.modules.clone();
+    let mut duplicate = snapshot
+        .module(&app)
+        .expect("app")
+        .roots
+        .iter()
+        .find(|source| main.starts_with(&source.path))
+        .expect("main root")
+        .clone();
+    Arc::make_mut(shared.get_mut(&root.join("library")).expect("library"))
+        .roots
+        .push(duplicate.clone());
+    let ambiguous = JavaProjectSnapshot::index(2, root.into(), None, shared);
+    assert!(!ambiguous.permits_value_flow(&main, &library));
+    assert!(!ambiguous.permits_value_flow(&test, &main));
+
+    let mut conflicting = snapshot;
+    Arc::make_mut(conflicting.modules.get_mut(&app).expect("app"))
+        .roots
+        .iter_mut()
+        .find(|source| test.starts_with(&source.path))
+        .expect("test root")
+        .source_set = Some("custom".into());
+    assert!(!conflicting.permits_value_flow(&test, &library));
+    duplicate.test = true;
+    Arc::make_mut(conflicting.modules.get_mut(&app).expect("app"))
+        .roots
+        .push(duplicate);
+    assert!(!conflicting.permits_value_flow(&main, &library));
+    assert!(!conflicting.permits_value_flow(&app.join("src/test/java/Test.java"), &main));
 }
 
 #[gpui::test]
@@ -631,6 +1125,93 @@ async fn java_project_replays_eclipse_and_gradle(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn java_project_recovery_rejects_unchanged_data_without_server_confirmation(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let service = server(fixture(root), 1, cx);
+    let previous = Arc::new(read(&service, root).await.expect("old model"));
+    let request = || jdt::Import {
+        server: service.client.clone(),
+        root: root.into(),
+        revision: previous.revision + 1,
+        previous: Some(previous.clone()),
+        changed: None,
+        deleted: Default::default(),
+        default_sdk: None,
+    };
+    let required = BTreeSet::from([root.join("application"), root.join("library")]);
+    assert!(
+        request().recover(&required, false).await.is_err(),
+        "local generation is not an acknowledgement"
+    );
+    let acknowledged = request()
+        .recover(&required, true)
+        .await
+        .expect("same data after JDT classpath event");
+    assert_eq!(acknowledged.modules, previous.modules);
+    service.data.lock()["entries"][uri(&root.join("library"))]["org.eclipse.jdt.core.compiler.source"] =
+        json!("17");
+    let updated = request()
+        .recover(&required, false)
+        .await
+        .expect("changed model");
+    assert_eq!(
+        updated
+            .module(&root.join("library"))
+            .expect("library")
+            .compiler
+            .source
+            .as_deref(),
+        Some("17")
+    );
+}
+
+#[gpui::test]
+async fn java_project_recovery_requires_all_source_modules_and_stable_membership(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let service = server(fixture(root), 1, cx);
+    let app = root.join("application");
+    let library = root.join("library");
+    let required = BTreeSet::from([app.clone(), library.clone()]);
+    let request = || jdt::Import {
+        server: service.client.clone(),
+        root: root.into(),
+        revision: 1,
+        previous: None,
+        changed: None,
+        deleted: Default::default(),
+        default_sdk: None,
+    };
+    service.data.lock()["projects"] = json!([uri(&library)]);
+    assert!(request().recover(&required, false).await.is_err());
+    service.data.lock()["nextProjects"] = json!([uri(&app), uri(&library)]);
+    assert!(
+        request()
+            .recover(&BTreeSet::from([library.clone()]), false)
+            .await
+            .is_err()
+    );
+    let full = request()
+        .recover(&required, false)
+        .await
+        .expect("both Java modules");
+    assert_eq!(full.modules().len(), 3);
+    assert!(full.module(&app).is_some());
+    assert!(full.module(&library).is_some());
+    assert_eq!(
+        full.module(root).expect("parent").kind,
+        JavaProjectKind::Container
+    );
+    service.data.lock()["nextProjects"] = json!([uri(&app)]);
+    assert!(request().recover(&required, false).await.is_err());
+}
+
+#[gpui::test]
 async fn java_project_import_waits_for_authoritative_removal(cx: &mut TestAppContext) {
     init(cx);
     let root = Path::new(util::path!("/project"));
@@ -699,8 +1280,15 @@ async fn verify_annotation_processing_replaces_gradle_roots_and_preserves_handwr
     let root = Path::new(util::path!("/project"));
     let app = root.join("app");
     let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(root, json!({"app":{"src":{"main":{"java":{}}}}}))
-        .await;
+    fs.insert_tree(
+        root,
+        json!({"app":{
+            "src":{"main":{"java":{}}},
+            "aptA":{"sample":{"Mapper.java":"class Mapper {}"}},
+            "aptB":{"sample":{"Mapper.java":"class Mapper {}"}}
+        }}),
+    )
+    .await;
     let project = Project::test(fs, [root], cx).await;
     let tree = project.read_with(cx, |p, cx| {
         p.worktrees(cx).next().expect("worktree").read(cx).id()
@@ -723,6 +1311,25 @@ async fn verify_annotation_processing_replaces_gradle_roots_and_preserves_handwr
     update("aptA", "full", cx).await?;
     let java = |path: &str| app.join(path).join("sample/Mapper.java");
     assert!(project.read_with(cx, |p, _| p.is_generated_java(&java("aptA"))));
+    let check_scope = |candidate: &str, allowed: bool, cx: &TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            let path = project
+                .project_path_for_absolute_path(&java(candidate), cx)
+                .expect("mapped source");
+            let visible = crate::symbol_index::source_scope(project, tree, cx).expect("local root");
+            assert_eq!(
+                visible(&path),
+                allowed,
+                "background visibility of {candidate}"
+            );
+            assert_eq!(
+                crate::symbol_index::can_inspect_source(project, &path, false, cx),
+                allowed
+            );
+        });
+    };
+    check_scope("aptA", false, cx);
+    check_scope("aptB", true, cx);
     let imported = snapshot(&project, tree, cx);
     assert_eq!(
         imported
@@ -740,6 +1347,8 @@ async fn verify_annotation_processing_replaces_gradle_roots_and_preserves_handwr
     update("aptB", "only", cx).await?;
     assert!(!project.read_with(cx, |p, _| p.is_generated_java(&java("aptA"))));
     assert!(project.read_with(cx, |p, _| p.is_generated_java(&java("aptB"))));
+    check_scope("aptA", true, cx);
+    check_scope("aptB", false, cx);
     update("aptB", "none", cx).await?;
     assert!(!project.read_with(cx, |p, _| p.is_generated_java(&java("aptB"))));
     update("src/main/java/com/generated", "full", cx).await?;
@@ -872,7 +1481,7 @@ async fn verify_annotation_processing_maven_sync_replaces_stale_profiles(
     settle(cx);
     project.update(cx, |p, cx| {
         assert!(p.is_generated_java(&convention));
-        p.suspend_generated_java();
+        p.suspend_generated_java(cx);
         let maven = p.maven.take();
         p.java_processing_changed(tree, cx);
         assert!(

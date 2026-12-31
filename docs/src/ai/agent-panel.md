@@ -5,7 +5,7 @@ description: Start a chat, review tool requests and changes, manage a plan and s
 
 # Agent Panel
 
-Open {#action agent::NewThread} from the [command palette](../command-palette.md) or choose **New Thread** in the Threads Sidebar. Check the project and select the agent that should receive your message.
+Open {#action agent::NewThread} from [Find Action](../command-palette.md) or choose **New Thread** in the Threads Sidebar. Check the project and select the agent that should receive your message.
 
 ## Getting started {#getting-started}
 

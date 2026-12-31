@@ -233,6 +233,7 @@ pub(crate) struct GetHover {
 
 #[derive(Debug)]
 pub(crate) struct GetCompletions {
+    pub origin: Option<Arc<crate::lsp_store::CompletionOrigin>>,
     pub position: Anchor,
     pub context: CompletionContext,
     pub server_id: Option<lsp::LanguageServerId>,
@@ -350,40 +351,156 @@ pub struct PrepareCallHierarchy {
     pub position: PointUtf16,
 }
 
-async fn call_hierarchy_item_from_lsp(
-    item: lsp::CallHierarchyItem,
-    server_id: LanguageServerId,
-    lsp_store: &Entity<LspStore>,
-    cx: &mut AsyncApp,
-) -> Result<CallHierarchyItem> {
-    let buffer = lsp_store
-        .update(cx, |lsp_store, cx| {
-            lsp_store.open_local_buffer_via_lsp(item.uri, server_id, cx)
-        })
-        .await?;
-    let (range, selection_range) = buffer.read_with(cx, |buffer, _| {
-        (
-            anchor_range_from_lsp(item.range, buffer),
-            anchor_range_from_lsp(item.selection_range, buffer),
-        )
-    });
-    Ok(CallHierarchyItem {
-        buffer,
-        server_id,
-        name: item.name,
-        kind: item.kind,
-        detail: item.detail,
-        range,
-        selection_range,
-        data: item.data,
-    })
+#[derive(Debug)]
+pub struct CallHierarchyResponse<T> {
+    pub items: Vec<T>,
+    pub omitted: usize,
 }
 
-fn anchor_range_from_lsp(range: lsp::Range, buffer: &Buffer) -> Range<Anchor> {
-    let range = range_from_lsp(range);
-    let start = buffer.clip_point_utf16(range.start, Bias::Left);
-    let end = buffer.clip_point_utf16(range.end, Bias::Left);
-    buffer.anchor_after(start)..buffer.anchor_before(end)
+impl<T> Default for CallHierarchyResponse<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            omitted: 0,
+        }
+    }
+}
+
+impl<T> CallHierarchyResponse<T> {
+    pub(crate) fn verified(self) -> Result<Vec<T>> {
+        anyhow::ensure!(
+            self.omitted == 0 || !self.items.is_empty(),
+            "No call hierarchy locations could be verified"
+        );
+        Ok(self.items)
+    }
+}
+
+struct CallHierarchyDecoder {
+    store: Entity<LspStore>,
+    server_id: LanguageServerId,
+    buffers: HashMap<lsp::Uri, Option<Entity<Buffer>>>,
+    omitted: usize,
+    failure: Option<anyhow::Error>,
+}
+
+impl CallHierarchyDecoder {
+    fn new(store: Entity<LspStore>, server_id: LanguageServerId) -> Self {
+        Self {
+            store,
+            server_id,
+            buffers: HashMap::default(),
+            omitted: 0,
+            failure: None,
+        }
+    }
+
+    async fn item(
+        &mut self,
+        item: lsp::CallHierarchyItem,
+        cx: &mut AsyncApp,
+    ) -> Option<CallHierarchyItem> {
+        if item.range.start > item.selection_range.start
+            || item.selection_range.start > item.selection_range.end
+            || item.selection_range.end > item.range.end
+        {
+            self.omitted += 1;
+            return None;
+        }
+        let buffer = if let Some(cached) = self.buffers.get(&item.uri) {
+            cached.clone()
+        } else {
+            let buffer = self
+                .store
+                .update(cx, |store, cx| {
+                    store.open_local_symbol_buffer(item.uri.clone(), self.server_id, cx)
+                })
+                .await
+                .unwrap_or_else(|error| {
+                    self.failure.get_or_insert(error);
+                    None
+                });
+            self.buffers.insert(item.uri, buffer.clone());
+            buffer
+        };
+        let decoded = buffer.and_then(|buffer| {
+            let (range, selection_range) = buffer.read_with(cx, |buffer, _| {
+                Some((
+                    verified_anchor_range(item.range, buffer)?,
+                    verified_anchor_range(item.selection_range, buffer)?,
+                ))
+            })?;
+            Some(CallHierarchyItem {
+                buffer,
+                server_id: self.server_id,
+                name: item.name,
+                kind: item.kind,
+                detail: item.detail,
+                range,
+                selection_range,
+                data: item.data,
+            })
+        });
+        if decoded.is_none() {
+            self.omitted += 1;
+        }
+        decoded
+    }
+
+    fn sites(
+        &mut self,
+        caller: &Entity<Buffer>,
+        ranges: Vec<lsp::Range>,
+        cx: &AsyncApp,
+    ) -> Option<Vec<Location>> {
+        let supplied = ranges.len();
+        let sites = caller.read_with(cx, |buffer, _| {
+            ranges
+                .into_iter()
+                .filter_map(|range| {
+                    Some(Location {
+                        buffer: caller.clone(),
+                        range: verified_anchor_range(range, buffer)?,
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        self.omitted += supplied - sites.len();
+        // No ranges can denote an implicit call. A nonempty set of invalid
+        // locations is not evidence of such a call.
+        (supplied == 0 || !sites.is_empty()).then_some(sites)
+    }
+
+    fn finish<T>(self, items: Vec<T>) -> Result<CallHierarchyResponse<T>> {
+        if items.is_empty()
+            && let Some(error) = self.failure
+        {
+            return Err(error);
+        }
+        Ok(CallHierarchyResponse {
+            items,
+            omitted: self.omitted,
+        })
+    }
+}
+
+pub(crate) fn verified_anchor_range(range: lsp::Range, buffer: &Buffer) -> Option<Range<Anchor>> {
+    // range_from_lsp normalizes reversed endpoints. A reversed location must
+    // stay invalid rather than becoming a different piece of the source text.
+    let range = point_from_lsp(range.start)..point_from_lsp(range.end);
+    if range.start.0 > range.end.0
+        || buffer.clip_point_utf16(range.start, Bias::Left) != range.start.0
+        || buffer.clip_point_utf16(range.end, Bias::Right) != range.end.0
+    {
+        return None;
+    }
+    let start = buffer.anchor_after(range.start.0);
+    let end = if range.start.0 == range.end.0 {
+        start
+    } else {
+        buffer.anchor_before(range.end.0)
+    };
+    Some(start..end)
 }
 
 fn call_hierarchy_item_to_lsp(
@@ -493,7 +610,7 @@ async fn call_hierarchy_item_from_proto(
 
 #[async_trait(?Send)]
 impl LspCommand for PrepareCallHierarchy {
-    type Response = Vec<CallHierarchyItem>;
+    type Response = CallHierarchyResponse<CallHierarchyItem>;
     type LspRequest = lsp::request::CallHierarchyPrepare;
     type ProtoRequest = proto::PrepareCallHierarchy;
 
@@ -532,12 +649,15 @@ impl LspCommand for PrepareCallHierarchy {
         _buffer: Entity<Buffer>,
         server_id: LanguageServerId,
         mut cx: AsyncApp,
-    ) -> Result<Vec<CallHierarchyItem>> {
+    ) -> Result<Self::Response> {
+        let mut decoder = CallHierarchyDecoder::new(lsp_store, server_id);
         let mut items = Vec::new();
         for item in message.unwrap_or_default() {
-            items.push(call_hierarchy_item_from_lsp(item, server_id, &lsp_store, &mut cx).await?);
+            if let Some(item) = decoder.item(item, &mut cx).await {
+                items.push(item);
+            }
         }
-        Ok(items)
+        decoder.finish(items)
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::PrepareCallHierarchy {
@@ -570,7 +690,7 @@ impl LspCommand for PrepareCallHierarchy {
     }
 
     fn response_to_proto(
-        response: Vec<CallHierarchyItem>,
+        response: Self::Response,
         lsp_store: &mut LspStore,
         peer_id: PeerId,
         _: &clock::Global,
@@ -578,6 +698,7 @@ impl LspCommand for PrepareCallHierarchy {
     ) -> proto::PrepareCallHierarchyResponse {
         proto::PrepareCallHierarchyResponse {
             items: response
+                .items
                 .iter()
                 .map(|item| call_hierarchy_item_response_to_proto(item, lsp_store, peer_id, cx))
                 .collect(),
@@ -590,12 +711,15 @@ impl LspCommand for PrepareCallHierarchy {
         lsp_store: Entity<LspStore>,
         _: Entity<Buffer>,
         mut cx: AsyncApp,
-    ) -> Result<Vec<CallHierarchyItem>> {
+    ) -> Result<Self::Response> {
         let mut items = Vec::new();
         for item in message.items {
             items.push(call_hierarchy_item_from_proto(item, &lsp_store, &mut cx).await?);
         }
-        Ok(items)
+        Ok(CallHierarchyResponse {
+            items: items,
+            omitted: 0,
+        })
     }
 
     fn buffer_id_from_proto(message: &proto::PrepareCallHierarchy) -> Result<BufferId> {
@@ -669,7 +793,7 @@ async fn location_from_proto(
 
 #[async_trait(?Send)]
 impl LspCommand for GetIncomingCalls {
-    type Response = Vec<IncomingCall>;
+    type Response = CallHierarchyResponse<IncomingCall>;
     type LspRequest = lsp::request::CallHierarchyIncomingCalls;
     type ProtoRequest = proto::GetIncomingCalls;
 
@@ -704,23 +828,17 @@ impl LspCommand for GetIncomingCalls {
         _buffer: Entity<Buffer>,
         server_id: LanguageServerId,
         mut cx: AsyncApp,
-    ) -> Result<Vec<IncomingCall>> {
+    ) -> Result<Self::Response> {
+        let mut decoder = CallHierarchyDecoder::new(lsp_store, server_id);
         let mut calls = Vec::new();
         for call in message.unwrap_or_default() {
-            let from =
-                call_hierarchy_item_from_lsp(call.from, server_id, &lsp_store, &mut cx).await?;
-            let from_ranges = from.buffer.read_with(&cx, |buffer, _| {
-                call.from_ranges
-                    .into_iter()
-                    .map(|range| Location {
-                        buffer: from.buffer.clone(),
-                        range: anchor_range_from_lsp(range, buffer),
-                    })
-                    .collect()
-            });
-            calls.push(IncomingCall { from, from_ranges });
+            if let Some(from) = decoder.item(call.from, &mut cx).await
+                && let Some(from_ranges) = decoder.sites(&from.buffer, call.from_ranges, &cx)
+            {
+                calls.push(IncomingCall { from, from_ranges });
+            }
         }
-        Ok(calls)
+        decoder.finish(calls)
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetIncomingCalls {
@@ -752,7 +870,7 @@ impl LspCommand for GetIncomingCalls {
     }
 
     fn response_to_proto(
-        response: Vec<IncomingCall>,
+        response: Self::Response,
         lsp_store: &mut LspStore,
         peer_id: PeerId,
         _buffer_version: &clock::Global,
@@ -760,6 +878,7 @@ impl LspCommand for GetIncomingCalls {
     ) -> proto::GetIncomingCallsResponse {
         proto::GetIncomingCallsResponse {
             calls: response
+                .items
                 .into_iter()
                 .map(|call| proto::CallHierarchyIncomingCall {
                     from: Some(call_hierarchy_item_response_to_proto(
@@ -781,7 +900,7 @@ impl LspCommand for GetIncomingCalls {
         lsp_store: Entity<LspStore>,
         _buffer: Entity<Buffer>,
         mut cx: AsyncApp,
-    ) -> Result<Vec<IncomingCall>> {
+    ) -> Result<Self::Response> {
         let mut calls = Vec::new();
         for call in message.calls {
             let from = call_hierarchy_item_from_proto(
@@ -796,7 +915,10 @@ impl LspCommand for GetIncomingCalls {
             }
             calls.push(IncomingCall { from, from_ranges });
         }
-        Ok(calls)
+        Ok(CallHierarchyResponse {
+            items: calls,
+            omitted: 0,
+        })
     }
 
     fn buffer_id_from_proto(message: &proto::GetIncomingCalls) -> Result<BufferId> {
@@ -811,7 +933,7 @@ pub struct GetOutgoingCalls {
 
 #[async_trait(?Send)]
 impl LspCommand for GetOutgoingCalls {
-    type Response = Vec<OutgoingCall>;
+    type Response = CallHierarchyResponse<OutgoingCall>;
     type LspRequest = lsp::request::CallHierarchyOutgoingCalls;
     type ProtoRequest = proto::GetOutgoingCalls;
 
@@ -846,22 +968,17 @@ impl LspCommand for GetOutgoingCalls {
         buffer: Entity<Buffer>,
         server_id: LanguageServerId,
         mut cx: AsyncApp,
-    ) -> Result<Vec<OutgoingCall>> {
+    ) -> Result<Self::Response> {
+        let mut decoder = CallHierarchyDecoder::new(lsp_store, server_id);
         let mut calls = Vec::new();
         for call in message.unwrap_or_default() {
-            let to = call_hierarchy_item_from_lsp(call.to, server_id, &lsp_store, &mut cx).await?;
-            let from_ranges = buffer.read_with(&cx, |queried_buffer, _| {
-                call.from_ranges
-                    .into_iter()
-                    .map(|range| Location {
-                        buffer: buffer.clone(),
-                        range: anchor_range_from_lsp(range, queried_buffer),
-                    })
-                    .collect()
-            });
-            calls.push(OutgoingCall { to, from_ranges });
+            if let Some(from_ranges) = decoder.sites(&buffer, call.from_ranges, &cx)
+                && let Some(to) = decoder.item(call.to, &mut cx).await
+            {
+                calls.push(OutgoingCall { to, from_ranges });
+            }
         }
-        Ok(calls)
+        decoder.finish(calls)
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetOutgoingCalls {
@@ -893,7 +1010,7 @@ impl LspCommand for GetOutgoingCalls {
     }
 
     fn response_to_proto(
-        response: Vec<OutgoingCall>,
+        response: Self::Response,
         lsp_store: &mut LspStore,
         peer_id: PeerId,
         _buffer_version: &clock::Global,
@@ -901,6 +1018,7 @@ impl LspCommand for GetOutgoingCalls {
     ) -> proto::GetOutgoingCallsResponse {
         proto::GetOutgoingCallsResponse {
             calls: response
+                .items
                 .into_iter()
                 .map(|call| proto::CallHierarchyOutgoingCall {
                     to: Some(call_hierarchy_item_response_to_proto(
@@ -922,7 +1040,7 @@ impl LspCommand for GetOutgoingCalls {
         lsp_store: Entity<LspStore>,
         _buffer: Entity<Buffer>,
         mut cx: AsyncApp,
-    ) -> Result<Vec<OutgoingCall>> {
+    ) -> Result<Self::Response> {
         let mut calls = Vec::new();
         for call in message.calls {
             let to =
@@ -934,7 +1052,10 @@ impl LspCommand for GetOutgoingCalls {
             }
             calls.push(OutgoingCall { to, from_ranges });
         }
-        Ok(calls)
+        Ok(CallHierarchyResponse {
+            items: calls,
+            omitted: 0,
+        })
     }
 
     fn buffer_id_from_proto(message: &proto::GetOutgoingCalls) -> Result<BufferId> {
@@ -1330,7 +1451,15 @@ impl LspCommand for GetDefinitions {
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> Result<Vec<LocationLink>> {
-        location_links_from_lsp(message, lsp_store, buffer, server_id, cx).await
+        location_links_at(
+            message,
+            lsp_store,
+            buffer,
+            server_id,
+            Some(self.position),
+            cx,
+        )
+        .await
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetDefinition {
@@ -1535,7 +1664,15 @@ impl LspCommand for GetDeclarations {
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> Result<Vec<LocationLink>> {
-        location_links_from_lsp(message, lsp_store, buffer, server_id, cx).await
+        location_links_at(
+            message,
+            lsp_store,
+            buffer,
+            server_id,
+            Some(self.position),
+            cx,
+        )
+        .await
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetDeclaration {
@@ -1638,7 +1775,15 @@ impl LspCommand for GetImplementations {
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> Result<Vec<LocationLink>> {
-        location_links_from_lsp(message, lsp_store, buffer, server_id, cx).await
+        location_links_at(
+            message,
+            lsp_store,
+            buffer,
+            server_id,
+            Some(self.position),
+            cx,
+        )
+        .await
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetImplementation {
@@ -1737,7 +1882,7 @@ impl LspCommand for GetTypeDefinitions {
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> Result<Vec<LocationLink>> {
-        location_links_from_lsp(message, project, buffer, server_id, cx).await
+        location_links_at(message, project, buffer, server_id, Some(self.position), cx).await
     }
 
     fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::GetTypeDefinition {
@@ -1989,6 +2134,17 @@ pub async fn location_links_from_lsp(
     lsp_store: Entity<LspStore>,
     buffer: Entity<Buffer>,
     server_id: LanguageServerId,
+    cx: AsyncApp,
+) -> Result<Vec<LocationLink>> {
+    location_links_at(message, lsp_store, buffer, server_id, None, cx).await
+}
+
+async fn location_links_at(
+    message: Option<lsp::GotoDefinitionResponse>,
+    lsp_store: Entity<LspStore>,
+    buffer: Entity<Buffer>,
+    server_id: LanguageServerId,
+    position: Option<PointUtf16>,
     mut cx: AsyncApp,
 ) -> Result<Vec<LocationLink>> {
     let unresolved_links = definition_locations_from_lsp(message);
@@ -2023,13 +2179,32 @@ pub async fn location_links_from_lsp(
             });
 
             let target_buffer = target_buffer_handle.read(cx);
-            let target_range = range_from_lsp(target_range);
-            let target_start = target_buffer.clip_point_utf16(target_range.start, Bias::Left);
-            let target_end = target_buffer.clip_point_utf16(target_range.end, Bias::Left);
+            let compiled = if target_buffer.file().is_none()
+                && language_server.name() == crate::java_runtime::JDTLS
+            {
+                let word = position.and_then(|point| {
+                    let snapshot = buffer.read(cx).snapshot();
+                    let point = snapshot.clip_point_utf16(Unclipped(point), Bias::Left);
+                    let (range, _) = snapshot.surrounding_word(point, None);
+                    (range.len() <= 512).then(|| snapshot.text_for_range(range).collect::<String>())
+                });
+                lsp_store
+                    .read(cx)
+                    .compiled_java_selection(&target_buffer_handle, word.as_deref())
+            } else {
+                None
+            };
+            let range = if let Some(range) = compiled {
+                target_buffer.anchor_after(range.start)..target_buffer.anchor_before(range.end)
+            } else {
+                let target_range = range_from_lsp(target_range);
+                let target_start = target_buffer.clip_point_utf16(target_range.start, Bias::Left);
+                let target_end = target_buffer.clip_point_utf16(target_range.end, Bias::Left);
+                target_buffer.anchor_after(target_start)..target_buffer.anchor_before(target_end)
+            };
             let target_location = Location {
                 buffer: target_buffer_handle,
-                range: target_buffer.anchor_after(target_start)
-                    ..target_buffer.anchor_before(target_end),
+                range,
             };
 
             definitions.push(LocationLink {
@@ -3381,7 +3556,11 @@ impl LspCommand for GetCompletions {
                     // If the language server provides a range to overwrite, then
                     // check that the range is valid.
                     Some(completion_text_edit) => {
-                        match parse_completion_text_edit(&completion_text_edit, &snapshot) {
+                        let input = self
+                            .origin
+                            .as_deref()
+                            .map_or(&snapshot.text, |origin| origin.snapshot());
+                        match parse_completion_text_edit(&completion_text_edit, input) {
                             Ok(edit) => edit,
                             Err(out_of_range) => {
                                 out_of_range_summary.record(out_of_range);
@@ -3460,6 +3639,7 @@ impl LspCommand for GetCompletions {
                     replace_range: edit.replace_range,
                     new_text: edit.new_text,
                     source: CompletionSource::Lsp {
+                        origin: self.origin.clone(),
                         insert_range: edit.insert_range,
                         server_id,
                         lsp_completion: Box::new(lsp_completion),
@@ -3510,6 +3690,7 @@ impl LspCommand for GetCompletions {
             .update(&mut cx, |buffer, _| buffer.wait_for_anchors([position]))
             .await?;
         Ok(Self {
+            origin: None,
             position,
             context: CompletionContext {
                 trigger_kind: match &message.trigger_character {
@@ -3607,7 +3788,7 @@ impl fmt::Display for OutOfRangeCompletionEdit {
 
 pub(crate) fn parse_completion_text_edit(
     edit: &lsp::CompletionTextEdit,
-    snapshot: &BufferSnapshot,
+    snapshot: &text::BufferSnapshot,
 ) -> std::result::Result<ParsedCompletionEdit, OutOfRangeCompletionEdit> {
     let (replace_range, insert_range, new_text) = match edit {
         lsp::CompletionTextEdit::Edit(edit) => (edit.range, None, &edit.new_text),
@@ -3616,6 +3797,17 @@ pub(crate) fn parse_completion_text_edit(
         }
     };
 
+    if let Some(insert) = insert_range
+        && (insert.start != replace_range.start || insert.end > replace_range.end)
+    {
+        let range = point_from_lsp(insert.start)..point_from_lsp(insert.end);
+        return Err(OutOfRangeCompletionEdit {
+            kind: CompletionEditRangeKind::Insert,
+            start: point_from_lsp(replace_range.start).0,
+            end: point_from_lsp(replace_range.end).0,
+            range,
+        });
+    }
     let replace_range =
         parse_completion_range(replace_range, CompletionEditRangeKind::Replace, snapshot)?;
 
@@ -3680,12 +3872,12 @@ impl OutOfRangeCompletionSummary {
 fn parse_completion_range(
     lsp_range: lsp::Range,
     kind: CompletionEditRangeKind,
-    snapshot: &BufferSnapshot,
+    snapshot: &text::BufferSnapshot,
 ) -> std::result::Result<Range<Anchor>, OutOfRangeCompletionEdit> {
-    let range = range_from_lsp(lsp_range);
+    let range = point_from_lsp(lsp_range.start)..point_from_lsp(lsp_range.end);
     let start = snapshot.clip_point_utf16(range.start, Bias::Left);
     let end = snapshot.clip_point_utf16(range.end, Bias::Left);
-    if start != range.start.0 || end != range.end.0 {
+    if start != range.start.0 || end != range.end.0 || start > end || start.row != end.row {
         return Err(OutOfRangeCompletionEdit {
             kind,
             start,
@@ -3696,7 +3888,7 @@ fn parse_completion_range(
     Ok(snapshot.anchor_before(start)..snapshot.anchor_after(end))
 }
 
-fn completion_text_edit(
+pub(crate) fn completion_text_edit(
     lsp_completion: &lsp::CompletionItem,
     lsp_defaults: Option<&lsp::CompletionListItemDefaults>,
 ) -> Option<lsp::CompletionTextEdit> {

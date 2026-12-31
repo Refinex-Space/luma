@@ -21,7 +21,7 @@ Luma uses Metal for GPU-accelerated rendering, which is available on all support
 Luma includes a command-line tool for opening files and projects from Terminal. To install it:
 
 1. Open Luma
-2. Open the command palette with {#kb command_palette::Toggle}
+2. Press {#kb search::FindAction} to open **Find Action**
 3. Run {#action cli::InstallCliBinary}
 
 The stable channel creates `/usr/local/bin/luma`. Other channels use `luma-dev`, `luma-preview`, or `luma-nightly`. Use the matching command to open files or folders.
@@ -49,7 +49,7 @@ Check the source of the app and rebuild from the [Luma repository](https://githu
 If the `luma` command isn't available after installation:
 
 1. Check that `/usr/local/bin` is in your PATH
-2. Try reinstalling the CLI via {#action cli::InstallCliBinary} in the command palette
+2. Try reinstalling the CLI via {#action cli::InstallCliBinary} in **Find Action**
 3. Open a new terminal window to reload your PATH
 
 ### Can't install CLI {#cant-install-cli}

@@ -7,7 +7,8 @@ use crate::{
     },
     maven::{MavenStatus, test_run::TestStatus},
 };
-use gpui::TestAppContext;
+use gpui::{BorrowAppContext as _, TestAppContext};
+use sha2::{Digest as _, Sha256};
 use std::time::Instant;
 
 macro_rules! rpc {
@@ -25,10 +26,122 @@ rpc!(Stack, "stackTrace");
 rpc!(Evaluate, "evaluate");
 rpc!(Scopes, "scopes");
 
+mod journey;
+mod parameterized;
+
 #[gpui::test]
 #[ignore = "requires the isolated T09, JDT LS, Java Debug Server and Spring Guides fixture"]
 async fn real_boot_session(cx: &mut TestAppContext) {
     exercise(cx).await.expect("real Java Debug Server");
+}
+
+#[gpui::test]
+#[ignore = "requires the isolated T19 dual-module fixture, JDT LS and JDKs 17 and 21"]
+async fn real_dual_session(cx: &mut TestAppContext) {
+    exercise_dual(cx)
+        .await
+        .expect("real dual-module Java Debug Server");
+}
+
+const PROBE: &str = "src/main/java/sample/launch/LaunchProbe.java";
+const PROBE_SHA256: &str = "e88f529e5b6bd80cdc2f9c0a230a79feda98cd8abc2255ebfe24619a4a5c2cef";
+
+async fn exercise_dual(cx: &mut TestAppContext) -> Result<()> {
+    cx.executor().allow_parking();
+    let folder =
+        PathBuf::from(std::env::var_os("LUMA_T19_DUAL").context("Missing explicit T19 fixture")?);
+    ensure!(
+        folder.parent() == Some(Path::new("/private/tmp"))
+            && folder
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("luma-t19-dual-"))
+            && folder.canonicalize()? == folder
+            && std::env::current_dir()? == folder
+            && paths::home_dir() == &folder.join("home")
+            && std::env::temp_dir() == folder.join("tmp"),
+        "Expected an isolated T19 workspace, home and temporary directory"
+    );
+    let root = folder.join("reactor");
+    for module in ["application", "library"] {
+        let file = root.join(module).join(PROBE);
+        ensure!(
+            file.canonicalize()? == file
+                && format!("{:x}", Sha256::digest(std::fs::read(&file)?)) == PROBE_SHA256,
+            "Unexpected {module} probe"
+        );
+    }
+    let spec: Value = serde_json::from_slice(&std::fs::read(folder.join("setup.json"))?)?;
+    let settings: settings::JdkSettingsContent = serde_json::from_value(json!({
+        "projects":{(root.to_str().context("reactor path")?):{
+            "sdk":spec["jdk"],"modules":{"library":{"sdk":spec["other"]}}
+        }}
+    }))?;
+    let (project, tree, server) = isolated_project(&folder, cx).await?;
+    cx.update(|cx| {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |content| content.jdk = Some(settings));
+        });
+    });
+    let result = run_dual(&project, tree, &root, cx).await;
+    if let Some(task) = server.shutdown() {
+        task.await.context("Failed to stop T19 JDT LS")?;
+    }
+    result
+}
+
+async fn run_dual(
+    project: &Entity<Project>,
+    tree: WorktreeId,
+    root: &Path,
+    cx: &mut TestAppContext,
+) -> Result<()> {
+    let catalog = project
+        .update(cx, |project, cx| project.java_catalog(tree, cx))
+        .await?;
+    let probes = catalog
+        .applications
+        .iter()
+        .filter(|entry| entry.main_class == "sample.launch.LaunchProbe")
+        .collect::<Vec<_>>();
+    ensure!(probes.len() == 2, "Expected both module entry points");
+    for (module, version) in [("application", "17"), ("library", "21")] {
+        let directory = root.join(module);
+        let source = directory.join(PROBE);
+        let entry = probes
+            .iter()
+            .find(|entry| entry.path == source)
+            .with_context(|| format!("Missing {module} entry point"))?;
+        let mut launch = project
+            .update(cx, |project, cx| {
+                project.java_main_in_file(tree, source.clone(), cx)
+            })
+            .await?
+            .context("Missing editor launch")?;
+        ensure!(
+            launch.config["mainClass"] == entry.main_class
+                && launch.config["projectName"] == entry.module
+                && launch.config["moduleDirectory"] == module
+        );
+        launch.config["stopOnEntry"] = json!(true);
+        launch.config["vmArgs"] = json!([
+            "-Djava.awt.headless=true",
+            "-XX:ActiveProcessorCount=2",
+            format!("-Duser.home={}", paths::home_dir().display()),
+            format!("-Djava.io.tmpdir={}", std::env::temp_dir().display())
+        ]);
+        launch.config["env"] = json!({"LUMA_JAVA_FIXTURE_TARGET":module});
+        ensure!(is_application(&launch) && validate_scenario(&launch)?.is_none());
+        let expected = ExpectedStop::Probe {
+            directory: &directory,
+            version,
+        };
+        run_session(project, tree, launch, expected, cx)
+            .await
+            .with_context(|| format!("Debug {module} on JDK {version}"))?;
+        println!("Verified DAP {module}/{PROBE}:26, class origin and JDK {version}");
+    }
+    Ok(())
 }
 
 async fn exercise(cx: &mut TestAppContext) -> Result<()> {
@@ -36,8 +149,20 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
     let folder =
         PathBuf::from(std::env::var_os("LUMA_T09_REAL").context("Missing explicit T09 fixture")?);
     let (project, tree_id, server) = isolated_project(&folder, cx).await?;
+    let result = exercise_sessions(project, tree_id, folder.join("reactor"), cx).await;
+    if let Some(task) = server.shutdown() {
+        task.await.context("Failed to stop test JDT LS")?;
+    }
+    result
+}
+
+async fn exercise_sessions(
+    project: Entity<Project>,
+    tree_id: WorktreeId,
+    root: PathBuf,
+    cx: &mut TestAppContext,
+) -> Result<()> {
     let store = project.read_with(cx, |project, _| project.dap_store());
-    let root = folder.join("reactor");
     let catalog = project
         .update(cx, |project, cx| project.java_catalog(tree_id, cx))
         .await?;
@@ -67,7 +192,14 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
         "vmArgs":["-Djava.awt.headless=true","-XX:ActiveProcessorCount=3"],
         "stopOnEntry":true
     });
-    run_session(&project, tree_id, "Boot", config, cx).await?;
+    run_session(
+        &project,
+        tree_id,
+        scenario("Boot".into(), config),
+        ExpectedStop::Boot,
+        cx,
+    )
+    .await?;
     println!("Unexpected DAP disconnect ended the Boot session");
 
     let maven = project.update(cx, |project, cx| project.maven(cx));
@@ -85,6 +217,29 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
         store.get(&root).map(|entry| entry.status.clone())
     });
     ensure!(status == Some(MavenStatus::Ready), "Maven sync: {status:?}");
+    // Maven publishes annotation processing roots after the initial JDT import.
+    // A new test selection must be made against that model, not the pre-sync catalog.
+    let version = project.read_with(cx, |project, _| project.java_semantic_state(tree_id, None));
+    println!(
+        "Before Maven: {:?}, after sync: {version:?}",
+        catalog.binding.version
+    );
+    if version != JavaSemanticState::Ready(catalog.binding.version) {
+        ensure!(
+            !cx.update(|cx| catalog.is_current(cx)),
+            "Pre-sync catalog remained runnable"
+        );
+    }
+    let synchronized = project
+        .update(cx, |project, cx| project.java_catalog(tree_id, cx))
+        .await?;
+    ensure!(
+        synchronized.warnings.is_empty(),
+        "Incomplete post-sync catalog"
+    );
+    assert_eq!(synchronized.applications, catalog.applications);
+    assert_eq!(synchronized.classes, catalog.classes);
+    let catalog = synchronized;
     let class = catalog
         .classes
         .iter()
@@ -124,7 +279,14 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
         "projectName":class.module,
         "test":selection
     });
-    run_session(&project, tree_id, "JUnit", config, cx).await?;
+    run_session(
+        &project,
+        tree_id,
+        scenario("JUnit".into(), config),
+        ExpectedStop::Test,
+        cx,
+    )
+    .await?;
     let start = Instant::now();
     loop {
         let state = project.read_with(cx, |project, _| project.java_tests().clone());
@@ -154,9 +316,6 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
             TestState::Idle => anyhow::bail!("JUnit did not run"),
         }
         tick(cx).await;
-    }
-    if let Some(task) = server.shutdown() {
-        task.await.context("Failed to stop test JDT LS")?;
     }
     Ok(())
 }
@@ -213,11 +372,23 @@ async fn tick(cx: &TestAppContext) {
     cx.executor().advance_clock(interval);
 }
 
+#[derive(Clone, Copy)]
+enum ExpectedStop<'a> {
+    Boot,
+    Test,
+    Journey,
+    Breakpoints,
+    Probe {
+        directory: &'a Path,
+        version: &'static str,
+    },
+}
+
 async fn run_session(
     project: &Entity<Project>,
     tree_id: WorktreeId,
-    label: &str,
-    config: Value,
+    launch: DebugScenario,
+    expected: ExpectedStop<'_>,
     cx: &mut TestAppContext,
 ) -> Result<()> {
     use futures::FutureExt as _;
@@ -225,7 +396,6 @@ async fn run_session(
         (project.worktree_for_id(tree_id, cx), project.dap_store())
     });
     let tree = tree.context("Closed worktree")?;
-    let test = config.get("test").is_some();
     let mut binary = dap::adapters::DebugAdapterBinary {
         command: None,
         arguments: Vec::new(),
@@ -233,27 +403,18 @@ async fn run_session(
         cwd: None,
         connection: None,
         request_args: dap::StartDebuggingRequestArguments {
-            configuration: config,
+            configuration: launch.config.clone(),
             request: dap::StartDebuggingRequestArgumentsRequest::Launch,
         },
     };
-    let session = store.update(cx, |store, cx| {
-        store.new_session(
-            Some(label.into()),
-            dap::JAVA_JDT.into(),
-            task::TaskContext::default().into(),
-            None,
-            SessionQuirks::default(),
-            cx,
-        )
-    });
     let java = {
         let mut context = cx.to_async();
         let begin = prepare(
             project.clone(),
             tree_id,
-            label.into(),
+            launch.label.to_string(),
             &mut binary,
+            None,
             &mut context,
         )
         .fuse();
@@ -266,7 +427,7 @@ async fn run_session(
             }
         }
     };
-    if test {
+    if matches!(expected, ExpectedStop::Test) {
         ensure!(
             binary.request_args.configuration["request"] == "attach",
             "Expected a suspended fork"
@@ -280,6 +441,16 @@ async fn run_session(
                 .len()
         );
     }
+    let session = store.update(cx, |store, cx| {
+        store.new_session(
+            Some(launch.label.clone()),
+            dap::JAVA_JDT.into(),
+            task::TaskContext::default().into(),
+            None,
+            SessionQuirks::default(),
+            cx,
+        )
+    });
     let (stopped, thread) = async_channel::bounded(1);
     let _subscription = cx.update(|cx| {
         cx.subscribe(&session, move |_, event: &SessionEvent, _| {
@@ -297,7 +468,7 @@ async fn run_session(
         })
         .await;
     let result = match started {
-        Ok(()) => validate_stop(&session, test, thread, cx).await,
+        Ok(()) => validate_stop(&session, expected, thread, cx).await,
         Err(error) => Err(error),
     };
     session.update(cx, |session, cx| session.shutdown(cx)).await;
@@ -306,8 +477,8 @@ async fn run_session(
 
 async fn validate_stop(
     session: &Entity<Session>,
-    test: bool,
-    thread: async_channel::Receiver<ThreadId>,
+    expected: ExpectedStop<'_>,
+    stops: async_channel::Receiver<ThreadId>,
     cx: &mut TestAppContext,
 ) -> Result<()> {
     let deadline = Instant::now();
@@ -325,7 +496,7 @@ async fn validate_stop(
     let threads = client.request::<Threads>(json!({})).await?;
     // JDI labels may include the thread group and JVM state. Use the stopped
     // event's identity, just as the debugger's threads view does.
-    let id = thread.try_recv().context("Stopped Java thread ID")?;
+    let id = stops.try_recv().context("Stopped Java thread ID")?;
     let thread = threads["threads"]
         .as_array()
         .context("threads")?
@@ -336,10 +507,24 @@ async fn validate_stop(
         .request::<Stack>(json!({"threadId":thread["id"],"startFrame":0,"levels":20}))
         .await?;
     let frame = &stack["stackFrames"][0];
-    let (method, line) = if test {
-        ("MyServiceTest.contextLoads", 19)
-    } else {
-        ("DemoApplication.main", 25)
+    let (method, line, version) = match expected {
+        ExpectedStop::Test => ("MyServiceTest.contextLoads", 19, "17"),
+        ExpectedStop::Boot => ("DemoApplication.main", 25, "17"),
+        ExpectedStop::Journey => ("DebugJourney.main", 24, "17"),
+        ExpectedStop::Breakpoints => ("BreakpointJourney.main", 22, "17"),
+        ExpectedStop::Probe { directory, version } => {
+            let path = frame["source"]["path"]
+                .as_str()
+                .context("Missing DAP source")?;
+            let source = crate::java_project::parse_java_uri(path)
+                .and_then(|uri| uri.to_file_path().ok())
+                .unwrap_or_else(|| PathBuf::from(path));
+            ensure!(
+                source == directory.join(PROBE),
+                "DAP returned the wrong module's source"
+            );
+            ("LaunchProbe.main", 26, version)
+        }
     };
     ensure!(
         frame["name"]
@@ -361,19 +546,27 @@ async fn validate_stop(
     ensure!(
         result["result"]
             .as_str()
-            .is_some_and(|version| version.contains("17.")),
+            .is_some_and(|value| value.trim_matches('"').starts_with(&format!("{version}."))),
         "Unexpected launch JDK"
     );
-    println!("Stopped at {method}:{line}, local scopes and JDK 17 evaluation passed");
-    if test {
-        ensure!(
-            session.read_with(cx, |session, _| session.is_attached()),
-            "Not attached"
-        );
-        session.update(cx, |session, cx| session.continue_program(id, cx));
-    } else {
-        // Lose the transport while paused. No terminate event or explicit stop.
-        client.kill();
+    println!("Stopped at {method}:{line}, local scopes and JDK {version} evaluation passed");
+    match expected {
+        ExpectedStop::Journey => journey::select_and_continue(session, id, &stops, cx).await?,
+        ExpectedStop::Breakpoints => {
+            journey::check_breakpoint_stops(session, id, &stops, cx).await?
+        }
+        ExpectedStop::Boot => {
+            // Lose the transport while paused. No terminate event or explicit stop.
+            client.kill();
+        }
+        ExpectedStop::Test | ExpectedStop::Probe { .. } => {
+            ensure!(
+                session.read_with(cx, |session, _| session.is_attached())
+                    == matches!(expected, ExpectedStop::Test),
+                "Incorrect Java launch/attach mode"
+            );
+            session.update(cx, |session, cx| session.continue_program(id, cx));
+        }
     }
     let deadline = Instant::now();
     while !session.read_with(cx, |session, _| session.is_terminated()) {
@@ -382,6 +575,46 @@ async fn validate_stop(
             "DAP session did not end"
         );
         tick(cx).await;
+    }
+    if matches!(expected, ExpectedStop::Journey) {
+        journey::check_output(session, cx).await?;
+    } else if matches!(expected, ExpectedStop::Breakpoints) {
+        ensure!(stops.is_empty(), "Unexpected additional Java stop");
+        journey::check_breakpoint_exit(session, cx).await?;
+    }
+    if let ExpectedStop::Probe { directory, version } = expected {
+        let module = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("module")?;
+        let lines = [
+            format!("origin=file:{}/target/classes/", directory.display()),
+            format!("cwd={}", directory.display()),
+            format!("target={module}"),
+            format!("jdk={version}"),
+        ];
+        // Process exit and stdout are delivered by separate executor tasks.
+        let deadline = Instant::now();
+        loop {
+            let output = session.read_with(cx, |session, _| {
+                session
+                    .output(Default::default())
+                    .0
+                    .map(|event| event.output.as_str())
+                    .collect::<String>()
+            });
+            let Some(missing) = lines
+                .iter()
+                .find(|expected| !output.lines().any(|line| line == expected.as_str()))
+            else {
+                break;
+            };
+            ensure!(
+                deadline.elapsed() < Duration::from_secs(5),
+                "Missing debuggee output: {missing}"
+            );
+            tick(cx).await;
+        }
     }
     Ok(())
 }

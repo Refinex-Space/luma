@@ -4,7 +4,7 @@ mod semantic;
 use crate::native::{ide, launch::Trust};
 use acp_thread::AcpThread;
 use anyhow::{Context as _, Result, bail, ensure};
-use gpui::{App, Entity, EntityId, Subscription, Task, WeakEntity};
+use gpui::{App, Entity, EntityId, Subscription, Task, TaskExt as _, WeakEntity};
 use language::Buffer;
 use project::{DisableAiSettings, Project, ProjectPath, WorktreeSettings};
 use regex::Regex;
@@ -252,7 +252,9 @@ fn path_may_be_shared(path: &ProjectPath, cx: &App) -> bool {
         ]
         .iter()
         .all(|settings| {
-            !settings.is_path_private(&path.path) && !settings.is_path_excluded(&path.path)
+            !settings.is_path_private(&path.path)
+                && !settings.is_path_excluded(&path.path)
+                && !settings.is_path_hidden(&path.path)
         })
 }
 
@@ -331,6 +333,17 @@ struct Document {
     disk: language::DiskState,
     metadata: Option<(u64, std::time::SystemTime)>,
 }
+
+// A pending transport reply must not keep a closed document alive.
+#[derive(Clone, PartialEq)]
+struct TargetVersion {
+    buffer: WeakEntity<Buffer>,
+    entry: worktree::ProjectEntryId,
+    clock: clock::Global,
+    disk: language::DiskState,
+    metadata: Option<(u64, std::time::SystemTime)>,
+}
+
 impl Document {
     fn capture(
         project: &Project,
@@ -400,13 +413,24 @@ impl Document {
         Ok(())
     }
 
+    fn target_version(&self) -> TargetVersion {
+        TargetVersion {
+            buffer: self.buffer.downgrade(),
+            entry: self.entry,
+            clock: self.version.clone(),
+            disk: self.disk,
+            metadata: self.metadata,
+        }
+    }
+
     fn location(&self, cx: &App) -> Location {
         let current = self.buffer.read(cx);
         let point = current.offset_to_point(self.range.start);
         Location {
             buffer: self.buffer.clone(),
+            evidence: None,
             path: self.path.clone(),
-            version: self.version.clone(),
+            version: self.target_version(),
             range: self.range.clone(),
             line: point.row + 1,
             column: point.column + 1,
@@ -435,6 +459,7 @@ struct Scope {
     reference: RefCell<String>,
     edits: bool,
     tasks: Cell<bool>,
+    task_generation: Cell<u64>,
     revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     history: RefCell<Vec<Change>>,
     baseline: bool,
@@ -450,6 +475,33 @@ struct Change {
     files: Vec<(Document, text::TransactionId)>,
     preview: String,
 }
+
+// A report or a copied link can outlive its sharing grant. A new grant for
+// the same source must not revive the previous result.
+struct Evidence {
+    task_generation: u64,
+    scope: std::rc::Weak<Scope>,
+    proof: Option<semantic::Proof>,
+}
+
+impl Evidence {
+    fn verify(&self, cx: &mut App) -> Result<Entity<Project>> {
+        let session = Session(self.scope.upgrade().context("revoked")?);
+        let project = session.project(cx)?;
+        if let Some(proof) = &self.proof {
+            if matches!(proof, semantic::Proof::Test(_)) {
+                ensure!(
+                    session.0.tasks.get()
+                        && session.0.task_generation.get() == self.task_generation,
+                    "revoked"
+                );
+            }
+            proof.verify(&project, &session.0.selection.borrow().buffer, cx)?;
+        }
+        Ok(project)
+    }
+}
+
 struct Edit {
     target: Document,
     result_range: Range<usize>,
@@ -494,7 +546,7 @@ impl Session {
                 .read(cx)
                 .project_path_git_status(&selection.path, cx)
                 .is_some();
-        Ok(Self(Rc::new(Scope {
+        let session = Self(Rc::new(Scope {
             project: project.downgrade(),
             trust,
             baseline,
@@ -503,13 +555,16 @@ impl Session {
             reference: RefCell::new(reference),
             edits,
             tasks: Cell::default(),
+            task_generation: Cell::default(),
             revoked: Default::default(),
             history: RefCell::default(),
             diagnostics: RefCell::default(),
             actions: RefCell::default(),
             report: RefCell::new(report),
             busy: Cell::default(),
-        })))
+        }));
+        session.0.report.borrow_mut().bind(&session, None);
+        Ok(session)
     }
 
     fn project(&self, cx: &mut App) -> Result<Entity<Project>> {
@@ -622,6 +677,9 @@ impl Session {
     ) -> Result<Plan> {
         let action = request.action.as_str();
         let project = self.validate(&request, &reference, cx)?;
+        if let Some(proof) = &output.proof {
+            proof.verify(&project, &source.buffer, cx)?;
+        }
         let project = project.read(cx);
         source.validate(project, request.writes(), true, cx)?;
         if matches!(action, "git" | "diff") {
@@ -664,6 +722,7 @@ impl Session {
         }
         let operation = if request.runs() {
             let job = verification::Job::new(project, &source, &request, cx)?;
+            output.proof = job.proof();
             detail.push_str(&job.preview());
             Operation::Task(job)
         } else if action == "undo" {
@@ -830,14 +889,14 @@ impl Plan {
                     "stale"
                 );
             }
+            if let Some(proof) = &proof {
+                proof.verify(&project, &source.buffer, cx)?;
+            }
             let project = project.read(cx);
             if matches!(request.action.as_str(), "git" | "diff") {
                 verification::git_access(project, &source, request.action == "diff", cx)?;
             }
             source.validate(project, request.writes(), true, cx)?;
-            if let Some(proof) = &proof {
-                proof.verify(project, &source.buffer, cx)?;
-            }
             for document in &locations {
                 document.validate(project, false, true, cx)?;
             }
@@ -894,6 +953,15 @@ impl Plan {
                         preview: detail.clone(),
                     };
                     locations.clear();
+                    let snapshots = (!project.read(cx).fs().is_fake()).then(|| {
+                        changes
+                            .iter()
+                            .map(|change| {
+                                let buffer = &change.target.buffer;
+                                (buffer.clone(), buffer.read(cx).text_snapshot())
+                            })
+                            .collect()
+                    });
                     // A foreign outer transaction would absorb our edit and leave
                     // us without an undo ID. Reserve every buffer before writing.
                     let mut reserved = Vec::new();
@@ -970,6 +1038,17 @@ impl Plan {
                         locations.push(document.clone());
                         changed.files.push((document, id));
                     }
+                    if let Some(snapshots) = snapshots {
+                        project
+                            .update(cx, |project, cx| {
+                                project.record_buffer_history(
+                                    project::local_history::HistorySource::Agent,
+                                    snapshots,
+                                    cx,
+                                )
+                            })
+                            .detach_and_log_err(cx);
+                    }
                     let mut history = session.0.history.borrow_mut();
                     if history.len() >= 16 {
                         history.remove(0);
@@ -1041,7 +1120,7 @@ impl Plan {
                 if let Some(proof) = &proof
                     && !request.writes()
                 {
-                    proof.verify(project.read(cx), &source.buffer, cx)?;
+                    proof.verify(&project, &source.buffer, cx)?;
                 }
                 if matches!(request.action.as_str(), "git" | "diff") {
                     verification::git_access(project.read(cx), &source, request.action == "diff", cx)?;
@@ -1058,7 +1137,7 @@ impl Plan {
                 let mut report = session.0.report.borrow_mut();
                 report.locations = links;
                 report.action = request.action.clone();
-                report.proof = if request.writes() { None } else { proof };
+                report.bind(&session, if request.writes() && !request.runs() { None } else { proof });
                 report.summary = summary(&request.action, &data);
                 report.hunks.clear();
                 if request.action == "diff" {
@@ -1124,10 +1203,15 @@ fn summary(action: &str, data: &Value) -> String {
         }
         "test" | "build" => format!(
             "{} · {} {}\n{}",
-            if data["success"] == true {
-                ui::t("Completed")
-            } else {
-                ui::t("Failed")
+            match data["outcome"].as_str() {
+                _ if data["stale"] == true => ui::t("Test results are out of date"),
+                Some("all_skipped") => ui::t("All tests skipped"),
+                Some("no_target") => ui::t("No tests ran"),
+                Some("cancelled") => ui::t("Cancelled"),
+                Some("truncated") => ui::t("Test report truncated"),
+                Some("missing_report") => ui::t("Incomplete test report"),
+                _ if data["success"] == true => ui::t("Completed"),
+                _ => ui::t("Failed"),
             },
             ui::t("Exit code"),
             data["exitCode"],

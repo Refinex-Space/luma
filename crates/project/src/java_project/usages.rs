@@ -1,7 +1,8 @@
-use super::JavaProjectSnapshot;
+use super::generated::Access;
+use super::{JavaProjectSnapshot, JavaSemanticState};
 use crate::{
     Project, ProjectPath, WorktreeId, java_runtime::JDTLS, lsp_store::java::class_title,
-    project_settings::ProjectSettings,
+    navigation::Root, project_settings::ProjectSettings,
 };
 use anyhow::{Context as _, Result, ensure};
 use gpui::{App, AppContext as _, Context, Entity, Task};
@@ -9,11 +10,23 @@ use language::{Buffer, ToPointUtf16, point_to_lsp};
 use lsp::{LanguageServer, LanguageServerId, Uri};
 use settings::Settings as _;
 use std::{
+    collections::BTreeMap,
+    ops::Range,
     path::Path,
     sync::{Arc, Weak},
 };
 use text::Anchor;
 use util::rel_path::RelPath;
+use worktree::WorktreeSettings;
+
+fn visible_source(project: &Project, access: &Access, path: &ProjectPath, cx: &App) -> bool {
+    let settings = WorktreeSettings::get(Some(path.into()), cx);
+    !settings.is_path_private(&path.path)
+        && !settings.is_path_excluded(&path.path)
+        && project
+            .absolute_path(path, cx)
+            .is_some_and(|absolute| access.allows(&absolute))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JavaUsageKind {
@@ -54,13 +67,77 @@ pub struct JavaSymbol {
     server_id: LanguageServerId,
 }
 
+/// A hierarchy is expanded across multiple requests, sometimes after a full
+/// project reimport. Pin the original inputs even when the spelling survives.
+#[derive(Clone)]
+pub struct JavaHierarchyQuery {
+    symbol: JavaSymbol,
+    revision: Arc<UsageRevision>,
+    root: Root,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UsageRevision {
+    tree: WorktreeId,
+    server: LanguageServerId,
+    anchor: Anchor,
+    document: clock::Global,
+    semantics: JavaSemanticState,
+    sources: u64,
+}
+
+impl UsageRevision {
+    fn capture(project: &Project, query: &JavaSymbol, cx: &App) -> Result<Self> {
+        let semantics = project.java_semantic_state(query.tree, Some(query.server_id));
+        ensure!(
+            matches!(
+                semantics,
+                JavaSemanticState::Ready(_) | JavaSemanticState::Untracked
+            ),
+            "Wait for Java project synchronization"
+        );
+        Ok(Self {
+            tree: query.tree,
+            server: query.server_id,
+            anchor: query.anchor,
+            document: query.source.read(cx).version(),
+            semantics,
+            sources: project.java_source_revision(query.tree),
+        })
+    }
+
+    fn validate(&self, project: &Project, query: &JavaSymbol, cx: &mut App) -> Result<()> {
+        query.current_server(project, cx)?;
+        ensure!(
+            *self == Self::capture(project, query, cx)?,
+            "Java source or project changed during search"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JavaUsageScope {
+    Production,
+    Test,
+    Unknown,
+    Library,
+}
+
+/// UTF-8 byte range within the excerpt, independent of the original UTF-16 column.
+pub type JavaUsageSnippet = (String, Range<usize>);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JavaUsage {
     pub module: Option<String>,
+    pub scope: JavaUsageScope,
+    pub generated: bool,
+    pub source_set: Option<String>,
     pub label: String,
     pub range: lsp::Range,
     uri: Uri,
     path: Option<ProjectPath>,
+    revision: Arc<UsageRevision>,
 }
 
 #[derive(Default)]
@@ -68,9 +145,31 @@ pub struct JavaUsages {
     pub project: Vec<JavaUsage>,
     pub libraries: Vec<JavaUsage>,
     pub omitted: usize,
+    partial: bool,
 }
 
 impl Project {
+    pub fn java_hierarchy_query(
+        &self,
+        buffer: Entity<Buffer>,
+        anchor: Anchor,
+        cx: &mut App,
+    ) -> Result<JavaHierarchyQuery> {
+        let symbol = self.java_symbol(buffer, anchor, cx)?;
+        let root = Root::capture(self, symbol.tree, cx).context("Java project is unavailable")?;
+        let revision = Arc::new(UsageRevision::capture(self, &symbol, cx)?);
+        let query = JavaHierarchyQuery {
+            symbol,
+            root,
+            revision,
+        };
+        ensure!(
+            query.visible(self, query.symbol.uri(), cx),
+            "Java hierarchy source is unavailable"
+        );
+        Ok(query)
+    }
+
     pub fn java_symbol(
         &self,
         source: Entity<Buffer>,
@@ -86,6 +185,13 @@ impl Project {
         );
         let store = self.lsp_store();
         let store = store.read(cx);
+        // Locally rendered signatures do not use the line numbers of the
+        // server's virtual source document.
+        ensure!(
+            store.compiled_java_selection(&source, None).is_none(),
+            "{}",
+            i18n::t("Find usages of a compiled declaration from a source reference.")
+        );
         let (server_id, uri, tree) = if let Some(origin) = store.java_class_origin(&source) {
             origin
         } else {
@@ -157,6 +263,10 @@ impl Project {
     ) -> Task<Result<JavaUsages>> {
         let query = query.clone();
         let server = query.current_server(self, cx);
+        let revision = match UsageRevision::capture(self, &query, cx) {
+            Ok(revision) => Arc::new(revision),
+            Err(error) => return Task::ready(Err(error)),
+        };
         let tree = self
             .worktree_for_id(query.tree, cx)
             .map(|tree| tree.read(cx).snapshot());
@@ -206,18 +316,125 @@ impl Project {
             };
             // A JAR may contribute thousands of results. Keep positions opaque until
             // navigation instead of eagerly opening every class and source file.
-            let usages = cx
+            let calculation = revision.clone();
+            let mut usages = cx
                 .background_spawn(async move {
-                    JavaUsages::collect(references, &tree, model.as_deref())
+                    JavaUsages::collect(references, &tree, model.as_deref(), calculation)
                 })
                 .await;
             project.update(cx, |project, cx| {
-                query.current_server(project, cx)?;
-                ensure!(
-                    document.version() == query.source.read(cx).as_text_snapshot().version(),
-                    "Java source changed during search"
-                );
+                revision.validate(project, &query, cx)?;
+                let access =
+                    Access::new(project, query.tree, cx).context("Missing Java worktree")?;
+                let mut last = None;
+                let count = usages.project.len();
+                usages.project.retain(|usage| {
+                    let Some(path) = &usage.path else {
+                        return false;
+                    };
+                    // Usages are sorted by module and file. Check settings once per file.
+                    if let Some((previous, visible)) = &last
+                        && path == previous
+                    {
+                        return *visible;
+                    }
+                    let visible = visible_source(project, &access, path, cx);
+                    last = Some((path.clone(), visible));
+                    visible
+                });
+                usages.omitted += count - usages.project.len();
                 Ok(usages)
+            })?
+        })
+    }
+
+    /// Resolve just the visible page. Reading a preview must not register thousands
+    /// of additional documents with JDT or create buffers in the editor.
+    pub fn java_usage_snippets(
+        &self,
+        query: &JavaSymbol,
+        targets: Vec<JavaUsage>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<Option<JavaUsageSnippet>>>> {
+        let Some(first) = targets.first() else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let revision = first.revision.clone();
+        let inputs = (|| {
+            ensure!(targets.len() <= 32, "Too many Java usage previews");
+            revision.validate(self, query, cx)?;
+            let access = Access::new(self, query.tree, cx).context("Missing Java worktree")?;
+            let mut files = BTreeMap::new();
+            for (index, target) in targets.iter().enumerate() {
+                ensure!(
+                    Arc::ptr_eq(&target.revision, &revision),
+                    "Mixed Java usage queries"
+                );
+                let Some(path) = &target.path else { continue };
+                if !visible_source(self, &access, path, cx) {
+                    continue;
+                }
+                let Some(absolute) = self.absolute_path(path, cx) else {
+                    continue;
+                };
+                if target.uri.to_file_path().ok().as_deref() != Some(absolute.as_path()) {
+                    continue;
+                }
+                let (_, ranges) = files.entry(absolute).or_insert_with(|| {
+                    let current = self
+                        .get_open_buffer(path, cx)
+                        .map(|buffer| buffer.read(cx).as_text_snapshot().as_rope().clone());
+                    (current, Vec::new())
+                });
+                ranges.push((index, target.range));
+            }
+            anyhow::Ok(files)
+        })();
+        let query = query.clone();
+        let fs = self.fs().clone();
+        let count = targets.len();
+        cx.spawn(async move |project, cx| {
+            let inputs = inputs?;
+            let snippets = cx
+                .background_spawn(async move {
+                    let mut snippets = vec![None; count];
+                    for (path, (document, ranges)) in inputs {
+                        let text = match document {
+                            Some(text) => text,
+                            None => match super::source::read_document(&path, &fs).await {
+                                Ok(text) => text,
+                                Err(error) => {
+                                    log::debug!(
+                                        "Skipped an unavailable Java usage preview: {error}"
+                                    );
+                                    continue;
+                                }
+                            },
+                        };
+                        for (index, range) in ranges {
+                            if let Some(target) = snippets.get_mut(index) {
+                                *target = super::source::snippet(&text, range);
+                            }
+                        }
+                    }
+                    snippets
+                })
+                .await;
+            project.update(cx, |project, cx| {
+                revision.validate(project, &query, cx)?;
+                let access =
+                    Access::new(project, query.tree, cx).context("Missing Java worktree")?;
+                Ok(snippets
+                    .into_iter()
+                    .zip(targets)
+                    .map(|(entry, target)| {
+                        entry.filter(|_| {
+                            target
+                                .path
+                                .is_some_and(|path| visible_source(project, &access, &path, cx))
+                        })
+                    })
+                    .collect())
             })?
         })
     }
@@ -230,11 +447,24 @@ impl Project {
     ) -> Task<Result<Entity<Buffer>>> {
         let query = query.clone();
         let fs = self.fs().clone();
+        let revision = usage.revision.clone();
         cx.spawn(async move |project, cx| {
+            let validate = |project: &Project, cx: &mut App| -> Result<()> {
+                revision.validate(project, &query, cx)?;
+                if let Some(path) = &usage.path {
+                    let access =
+                        Access::new(project, query.tree, cx).context("Missing Java worktree")?;
+                    ensure!(
+                        path.worktree_id == query.tree
+                            && visible_source(project, &access, path, cx),
+                        "Java usage target is unavailable"
+                    );
+                }
+                Ok(())
+            };
             if let Some(path) = &usage.path {
                 let root = project.update(cx, |project, cx| {
-                    query.current_server(project, cx)?;
-                    ensure!(path.worktree_id == query.tree, "Java worktree changed");
+                    validate(project, cx)?;
                     Ok::<_, anyhow::Error>(
                         project
                             .worktree_for_id(query.tree, cx)
@@ -250,7 +480,9 @@ impl Project {
                     .context("Invalid Java target")?;
                 let canonical = fs.canonicalize(&absolute).await?;
                 ensure!(
-                    canonical.starts_with(fs.canonicalize(&root).await?),
+                    canonical.starts_with(fs.canonicalize(&root).await?)
+                        && util::paths::SanitizedPath::new(&canonical).as_path() == absolute
+                        && root.join(path.path.as_std_path()) == absolute,
                     "External Java target"
                 );
                 ensure!(
@@ -262,17 +494,96 @@ impl Project {
             }
             let buffer = project
                 .update(cx, |project, cx| {
-                    query.current_server(project, cx)?;
-                    Ok::<_, anyhow::Error>(if let Some(path) = usage.path {
+                    validate(project, cx)?;
+                    Ok::<_, anyhow::Error>(if let Some(path) = usage.path.clone() {
                         project.open_buffer(path, cx)
                     } else {
-                        project.open_local_buffer_via_lsp(usage.uri, query.server_id, cx)
+                        project.open_local_buffer_via_lsp(usage.uri.clone(), query.server_id, cx)
                     })
                 })??
                 .await?;
-            project.update(cx, |project, cx| query.current_server(project, cx))??;
+            project.update(cx, |project, cx| {
+                validate(project, cx)?;
+                if usage.path.is_some() {
+                    let target = buffer
+                        .read(cx)
+                        .file()
+                        .context("Missing Java usage target")?;
+                    ensure!(
+                        !target.is_private()
+                            && target.as_local().is_some_and(
+                                |file| Some(file.abs_path(cx)) == usage.uri.to_file_path().ok()
+                            ),
+                        "Java usage target changed"
+                    );
+                }
+                anyhow::Ok(())
+            })??;
             Ok(buffer)
         })
+    }
+}
+
+impl JavaHierarchyQuery {
+    pub fn symbol(&self) -> &JavaSymbol {
+        &self.symbol
+    }
+
+    pub fn current_server(&self, project: &Project, cx: &mut App) -> Result<Arc<LanguageServer>> {
+        ensure!(
+            Root::capture(project, self.symbol.tree, cx).as_ref() == Some(&self.root)
+                && self.visible(project, self.symbol.uri(), cx)
+                && *self.revision == UsageRevision::capture(project, &self.symbol, cx)?,
+            "Java hierarchy changed"
+        );
+        let server = self.symbol.current_server(project, cx)?;
+        ensure!(server.is_connected(), "JDT LS stopped");
+        Ok(server)
+    }
+
+    fn visible(&self, project: &Project, uri: &Uri, cx: &App) -> bool {
+        if uri.scheme() == "jdt" {
+            return class_title(uri).is_ok();
+        }
+        let Some(file) = uri.to_file_path().ok() else {
+            return false;
+        };
+        let Some(path) = project.find_project_path(&file, cx) else {
+            return false;
+        };
+        path.worktree_id == self.symbol.tree
+            && !WorktreeSettings::get(Some((&path).into()), cx).is_path_hidden(&path.path)
+            && Access::new(project, self.symbol.tree, cx)
+                .is_some_and(|access| visible_source(project, &access, &path, cx))
+            && project.get_open_buffer(&path, cx).is_none_or(|buffer| {
+                let buffer = buffer.read(cx);
+                !buffer.has_conflict() && buffer.file().is_some_and(|file| !file.is_private())
+            })
+    }
+
+    pub fn target(
+        &self,
+        project: &Project,
+        uri: &Uri,
+        range: lsp::Range,
+        cx: &App,
+    ) -> Option<JavaUsage> {
+        if !self.visible(project, uri, cx) {
+            return None;
+        }
+        let tree = project.worktree_for_id(self.symbol.tree, cx)?.read(cx);
+        let model = project
+            .java_project(self.symbol.tree)
+            .and_then(|state| state.snapshot());
+        JavaUsage::from_location(
+            WireLocation {
+                uri: uri.as_str().to_owned(),
+                range,
+            },
+            &tree.snapshot(),
+            model.map(Arc::as_ref),
+            self.revision.clone(),
+        )
     }
 }
 
@@ -306,14 +617,27 @@ impl JavaSymbol {
 }
 
 impl JavaUsages {
+    pub fn is_partial(&self) -> bool {
+        self.partial || self.omitted > 0
+    }
+
     fn collect(
         references: Vec<WireLocation>,
         tree: &worktree::Snapshot,
         model: Option<&JavaProjectSnapshot>,
+        revision: Arc<UsageRevision>,
     ) -> Self {
-        let mut result = Self::default();
+        let mut result = Self {
+            partial: model.is_none_or(|model| {
+                model.modules().any(|module| {
+                    module.unresolved_entries != 0
+                        || !model.unresolved_dependencies(&module.directory).is_empty()
+                })
+            }),
+            ..Self::default()
+        };
         for location in references {
-            match JavaUsage::from_location(location, tree, model) {
+            match JavaUsage::from_location(location, tree, model, revision.clone()) {
                 Some(item) if item.path.is_some() => result.project.push(item),
                 Some(item) => result.libraries.push(item),
                 None => result.omitted += 1,
@@ -343,6 +667,7 @@ impl JavaUsage {
         location: WireLocation,
         tree: &worktree::Snapshot,
         model: Option<&JavaProjectSnapshot>,
+        revision: Arc<UsageRevision>,
     ) -> Option<Self> {
         let WireLocation { uri, range } = location;
         let uri = super::parse_java_uri(&uri)?;
@@ -353,9 +678,13 @@ impl JavaUsage {
             return Some(Self {
                 label: class_title(&uri).ok()?,
                 module: None,
+                scope: JavaUsageScope::Library,
+                generated: false,
+                source_set: None,
                 path: None,
                 uri,
                 range,
+                revision,
             });
         }
         let absolute = uri.to_file_path().ok()?;
@@ -371,25 +700,31 @@ impl JavaUsage {
         {
             return None;
         }
-        let module = model.and_then(|model| {
-            let [owner] = model.owners(&absolute) else {
-                return None;
-            };
-            model
-                .module(&owner.module)?
-                .name
-                .clone()
-                .or_else(|| module_name(&owner.module))
-        });
+        let owner = model.and_then(|model| model.source_ownership(&absolute));
+        let module = owner.map(|(module, _)| module);
+        let root = owner.and_then(|(_, root)| root);
         Some(Self {
             label: relative.as_unix_str().to_owned(),
             path: Some(ProjectPath {
                 worktree_id: tree.id(),
                 path: relative.into(),
             }),
-            module,
+            module: module.and_then(|module| {
+                module
+                    .name
+                    .clone()
+                    .or_else(|| module_name(&module.directory))
+            }),
+            scope: match root {
+                Some(root) if root.test => JavaUsageScope::Test,
+                Some(_) => JavaUsageScope::Production,
+                None => JavaUsageScope::Unknown,
+            },
+            generated: root.is_some_and(|root| root.generated.is_some()),
+            source_set: root.and_then(|root| root.source_set.clone()),
             uri,
             range,
+            revision,
         })
     }
 }

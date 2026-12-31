@@ -35,11 +35,14 @@ mod indent_guides;
 mod inlays;
 mod inline_input;
 pub mod items;
+mod java_braces;
 pub mod java_refactoring;
 mod jsx_tag_auto_close;
 mod linked_editing_ranges;
+pub mod local_history;
 mod lsp_ext;
 mod mouse_context_menu;
+mod move_statement;
 pub mod movement;
 mod persistence;
 mod runnables;
@@ -60,8 +63,10 @@ mod editor_block_comment_tests;
 #[cfg(test)]
 mod editor_tests;
 mod signature_help;
+pub(crate) mod smart_enter;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
+mod toggle_case;
 
 mod clipboard;
 mod code_actions;
@@ -78,10 +83,11 @@ mod markdown_table;
 mod navigation;
 mod rewrap;
 mod selection;
+pub mod semantic_results;
 
 pub(crate) use actions::*;
 pub use clipboard::ClipboardSelection;
-pub use code_actions::CodeActionProvider;
+pub use code_actions::{CodeActionProvider, PresentedCodeActionError};
 use collections::TypeIdHashMap;
 pub use completions::CompletionProvider;
 #[cfg(test)]
@@ -212,13 +218,14 @@ use multi_buffer::{
     ExcerptBoundaryInfo, ExpandExcerptDirection, MultiBufferDiffHunk, MultiBufferPoint,
     MultiBufferRow,
 };
+pub use navigation::{RelatedTables, TableNavigation, TableNavigationProvider};
 use parking_lot::Mutex;
 use persistence::EditorDb;
 use project::{
     BreakpointWithPosition, CodeAction, Completion, CompletionDisplayOptions, CompletionIntent,
     CompletionResponse, CompletionSource, DisableAiSettings, DocumentHighlight, InlayHint, InlayId,
-    InvalidationStrategy, Location, LocationLink, LspAction, PrepareRenameResponse, Project,
-    ProjectItem, ProjectPath, ProjectTransaction,
+    InvalidationStrategy, Location, LocationLink, PrepareRenameResponse, Project, ProjectItem,
+    ProjectPath, ProjectTransaction,
     bookmark_store::BookmarkStore,
     debugger::{
         breakpoint_store::{
@@ -378,6 +385,7 @@ pub fn init(cx: &mut App) {
             workspace.register_action(Editor::cancel_language_server_work);
             workspace.register_action(Editor::toggle_focus);
             workspace.register_action(Editor::view_bookmarks);
+            workspace.register_action(local_history::recent_changes);
             if let Some(window) = window {
                 cx.subscribe_in(
                     workspace.project(),
@@ -932,12 +940,16 @@ enum LspDataKind {
 
 enum CodeActionsForSelection {
     None,
-    Fetching(Shared<Task<Option<ActionFetchReady>>>),
+    Fetching {
+        task: Shared<Task<Option<ActionFetchReady>>>,
+        target: Option<Rc<code_actions::CodeActionTarget>>,
+    },
     Ready(ActionFetchReady),
 }
 
 #[derive(Clone)]
 struct ActionFetchReady {
+    target: Rc<code_actions::CodeActionTarget>,
     location: Location,
     actions: Rc<[AvailableCodeAction]>,
 }
@@ -1058,7 +1070,8 @@ pub struct Editor {
     find_all_references_task_sources: Vec<Anchor>,
     next_completion_id: CompletionId,
     code_actions_for_selection: CodeActionsForSelection,
-    runnables_for_selection_toggle: Task<()>,
+    code_action_generation: u64,
+    pending_code_action_menu: Task<()>,
     quick_selection_highlight_task: Option<(Range<Anchor>, Task<()>)>,
     debounced_selection_highlight_task: Option<(Range<Anchor>, Task<()>)>,
     debounced_selection_highlight_complete: bool,
@@ -1607,6 +1620,13 @@ struct SnippetState {
     ranges: Vec<Vec<Range<Anchor>>>,
     active_index: usize,
     choices: Vec<Option<Vec<String>>>,
+    workspace_transaction: Option<TransactionId>,
+}
+
+struct SnippetTabstop {
+    is_end_tabstop: bool,
+    ranges: Vec<Range<Anchor>>,
+    choices: Option<Vec<String>>,
 }
 
 pub struct RenameTarget {
@@ -1717,13 +1737,31 @@ pub struct RewrapOptions {
 enum GutterButtonIntent {
     SetBookmark,
     SetBreakpoint,
+    SetTemporaryBreakpoint,
 }
 
 impl GutterButtonIntent {
+    fn resolve(
+        primary: Self,
+        secondary: Self,
+        temporary: bool,
+        modifiers: Modifiers,
+        cx: &App,
+    ) -> Self {
+        if modifiers.secondary(cx) {
+            secondary
+        } else if temporary && modifiers.alt && primary == Self::SetBreakpoint {
+            Self::SetTemporaryBreakpoint
+        } else {
+            primary
+        }
+    }
+
     fn as_str(&self) -> &'static str {
         match self {
             Self::SetBookmark => ui::t("Set Bookmark"),
             Self::SetBreakpoint => ui::t("Set Breakpoint"),
+            Self::SetTemporaryBreakpoint => ui::t("Set Temporary Line Breakpoint"),
         }
     }
 
@@ -1731,6 +1769,7 @@ impl GutterButtonIntent {
         match self {
             Self::SetBookmark => ui::IconName::Bookmark,
             Self::SetBreakpoint => ui::IconName::DebugBreakpoint,
+            Self::SetTemporaryBreakpoint => ui::IconName::DebugTemporaryBreakpoint,
         }
     }
 
@@ -1738,6 +1777,7 @@ impl GutterButtonIntent {
         match self {
             Self::SetBookmark => Color::Info,
             Self::SetBreakpoint => Color::Hint,
+            Self::SetTemporaryBreakpoint => Color::Debugger,
         }
     }
 
@@ -1745,6 +1785,7 @@ impl GutterButtonIntent {
         match self {
             Self::SetBookmark => &ToggleBookmark,
             Self::SetBreakpoint => &ToggleBreakpoint,
+            Self::SetTemporaryBreakpoint => &ToggleTemporaryBreakpoint,
         }
     }
 }
@@ -1752,6 +1793,7 @@ impl GutterButtonIntent {
 struct GutterButtonTooltip {
     primary: GutterButtonIntent,
     secondary: GutterButtonIntent,
+    temporary: bool,
     focus_handle: FocusHandle,
     #[cfg(test)]
     on_render: Option<Rc<RefCell<Vec<(String, String)>>>>,
@@ -1759,18 +1801,24 @@ struct GutterButtonTooltip {
 
 impl GutterButtonTooltip {
     fn active_intent(&self, modifiers: Modifiers, cx: &App) -> GutterButtonIntent {
-        if modifiers.secondary(cx) {
-            self.secondary
-        } else {
-            self.primary
-        }
+        GutterButtonIntent::resolve(self.primary, self.secondary, self.temporary, modifiers, cx)
     }
 
     fn meta_text(&self, cx: &App) -> String {
         let right_click_hint = ui::t("right-click for more options");
 
+        let actions = if self.temporary {
+            let hint = if cx.platform_info().is_mac() {
+                ui::t("Option-click to set a temporary breakpoint")
+            } else {
+                ui::t("Alt-click to set a temporary breakpoint")
+            };
+            format!("{hint}\n{right_click_hint}")
+        } else {
+            right_click_hint.to_owned()
+        };
         if self.primary == self.secondary {
-            return right_click_hint.to_string();
+            return actions;
         }
         let modifier_as_text = gpui::Keystroke {
             modifiers: Modifiers::secondary_key(cx),
@@ -1778,16 +1826,18 @@ impl GutterButtonTooltip {
         };
         let secondary = match self.secondary {
             GutterButtonIntent::SetBookmark => ui::t("bookmark"),
-            GutterButtonIntent::SetBreakpoint => ui::t("breakpoint"),
+            GutterButtonIntent::SetBreakpoint | GutterButtonIntent::SetTemporaryBreakpoint => {
+                ui::t("breakpoint")
+            }
         };
         if ui::is_chinese() {
             format!(
-                "按住 {} 点击以添加{secondary}\n{right_click_hint}",
+                "按住 {} 点击以添加{secondary}\n{actions}",
                 modifier_as_text.display(cx.platform_info().os)
             )
         } else {
             format!(
-                "{}-click to add a {secondary}\n{right_click_hint}",
+                "{}-click to add a {secondary}\n{actions}",
                 modifier_as_text.display(cx.platform_info().os)
             )
         }
@@ -2079,6 +2129,9 @@ impl Editor {
             "Providing a display map for a new editor is only intended for the minimap and might have unintended side effects otherwise!"
         );
 
+        if let Some(buffer) = multi_buffer.read(cx).as_singleton() {
+            Buffer::ensure_syntax(&buffer, cx);
+        }
         let full_mode = mode.is_full();
         let is_minimap = mode.is_minimap();
         let diagnostics_max_severity = if full_mode {
@@ -2152,6 +2205,9 @@ impl Editor {
 
         let mut project_subscriptions = Vec::new();
         if full_mode && let Some(project) = project.as_ref() {
+            if let Some(subscription) = Self::observe_code_action_trust(project, cx) {
+                project_subscriptions.push(subscription);
+            }
             project_subscriptions.push(cx.subscribe_in(
                 project,
                 window,
@@ -2164,7 +2220,15 @@ impl Editor {
                         // once it becomes (re)shared.
                         editor.republish_active_selections(window, cx);
                     }
-                    project::Event::RefreshCodeLens { .. } => {
+                    project::Event::RefreshCodeLens { server_id } => {
+                        if EditorSettings::get_global(cx).code_lens.show_in_menu() {
+                            if let Some(server) = server_id {
+                                editor.code_action_server_removed(*server, cx);
+                            } else {
+                                editor.invalidate_code_actions();
+                                cx.notify();
+                            }
+                        }
                         editor.refresh_code_lenses(None, window, cx);
                     }
                     project::Event::RefreshDocumentColors { .. } => {
@@ -2193,7 +2257,9 @@ impl Editor {
                     project::Event::RefreshSemanticTokens { .. } => {
                         editor.refresh_semantic_tokens(None, true, cx);
                     }
-                    project::Event::LanguageServerRemoved(_) => {
+                    project::Event::LanguageServerRemoved(server) => {
+                        editor.code_action_server_removed(*server, cx);
+                        editor.discard_stale_completions(cx);
                         editor.registered_buffers.clear();
                         editor.register_visible_buffers(cx);
                         editor.invalidate_semantic_tokens(None);
@@ -2202,27 +2268,27 @@ impl Editor {
                         editor.refresh_inlay_hints(InlayHintRefreshReason::ServerRemoved, cx);
                         editor.refresh_document_highlights(cx);
                     }
-                    project::Event::SnippetEdit(id, snippet_edits) => {
-                        // todo(lw): Non singletons
-                        if let Some(buffer) = editor.buffer.read(cx).as_singleton() {
-                            let snapshot = buffer.read(cx).snapshot();
-                            let focus_handle = editor.focus_handle(cx);
-                            if snapshot.remote_id() == *id && focus_handle.is_focused(window) {
-                                for (range, snippet) in snippet_edits {
-                                    let buffer_range =
-                                        language::range_from_lsp(*range).to_offset(&snapshot);
-                                    editor
-                                        .insert_snippet(
-                                            &[MultiBufferOffset(buffer_range.start)
-                                                ..MultiBufferOffset(buffer_range.end)],
-                                            snippet.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                        .ok();
-                                }
-                            }
+                    project::Event::Closed
+                    | project::Event::DisconnectedFromHost
+                    | project::Event::DisconnectedFromRemote { .. }
+                    | project::Event::WorktreePathsChanged { .. } => {
+                        editor.invalidate_code_actions();
+                        cx.notify();
+                    }
+                    project::Event::WorktreeRemoved(tree) => {
+                        if editor.code_action_worktree(cx) == Some(*tree) {
+                            editor.invalidate_code_actions();
+                            cx.notify();
                         }
+                    }
+                    project::Event::SnippetEdit(id, transaction, edits) => {
+                        editor.activate_workspace_edit_snippets(
+                            *id,
+                            *transaction,
+                            edits,
+                            window,
+                            cx,
+                        );
                     }
                     project::Event::LanguageServerBufferRegistered { buffer_id, .. } => {
                         let buffer_id = *buffer_id;
@@ -2513,7 +2579,8 @@ impl Editor {
             next_inlay_id: 0,
             code_action_providers,
             code_actions_for_selection: CodeActionsForSelection::None,
-            runnables_for_selection_toggle: Task::ready(()),
+            code_action_generation: 0,
+            pending_code_action_menu: Task::ready(()),
             quick_selection_highlight_task: None,
             debounced_selection_highlight_task: None,
             debounced_selection_highlight_complete: false,
@@ -3062,18 +3129,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::new_in_workspace(workspace, window, cx).detach_and_prompt_err(
-            ui::t("Failed to create buffer"),
-            window,
-            cx,
-            |e, _, _| match e.error_code() {
-                ErrorCode::RemoteUpgradeRequired => Some(format!(
-                "The remote instance of Luma does not support this yet. It must be upgraded to {}",
-                e.error_tag("required").unwrap_or("the latest version")
-            )),
-                _ => None,
-            },
-        );
+        Self::request_new_file(workspace, None, window, cx);
     }
 
     pub fn new_in_workspace(
@@ -3081,7 +3137,18 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Task<Result<Entity<Editor>>> {
+        Self::create_in_pane(workspace, None, window, cx)
+    }
+
+    fn create_in_pane(
+        workspace: &mut Workspace,
+        split: Option<SplitDirection>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Task<Result<Entity<Editor>>> {
         let project = workspace.project().clone();
+        let source = workspace.active_pane().downgrade();
+        let focus = window.focused(cx);
         let create = project.update(cx, |project, cx| project.create_buffer(None, true, cx));
 
         cx.spawn_in(window, async move |workspace, cx| {
@@ -3090,12 +3157,60 @@ impl Editor {
                 buffer.set_content_language_detection_enabled(true);
             });
             workspace.update_in(cx, |workspace, window, cx| {
-                let editor =
-                    cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx));
-                workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
-                editor
-            })
+                // A joined pane can still be alive through a tab, picker or drag.
+                let source = source
+                    .upgrade()
+                    .filter(|pane| workspace.panes().contains(pane))
+                    .context(ui::t("The target pane was closed."))?;
+                let focus_item = workspace.active_pane() == &source
+                    && window.focused(cx) == focus
+                    && !workspace.has_active_modal(window, cx)
+                    && Workspace::for_window(window, cx)
+                        .is_none_or(|current| current.entity_id() == cx.entity_id());
+                let target = match split {
+                    Some(direction) => {
+                        workspace.split_pane_without_focus(source, direction, window, cx)
+                    }
+                    None => source,
+                };
+                let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
+                Self::insert_after_request(
+                    &target,
+                    editor.clone(),
+                    split.is_some(),
+                    focus_item,
+                    window,
+                    cx,
+                );
+                anyhow::Ok(editor)
+            })?
         })
+    }
+
+    fn insert_after_request(
+        pane: &Entity<Pane>,
+        editor: Entity<Self>,
+        split: bool,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        pane.update(cx, |pane, cx| {
+            if focus || pane.items_len() == 0 {
+                pane.add_item(Box::new(editor), split && focus, focus, None, window, cx);
+            } else {
+                // Keep the user's selected document, including at the tab limit.
+                pane.add_item_inner(
+                    Box::new(editor),
+                    false,
+                    false,
+                    false,
+                    Some(pane.items_len()),
+                    window,
+                    cx,
+                );
+            }
+        });
     }
 
     fn new_file_vertical(
@@ -3104,7 +3219,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::new_file_in_direction(workspace, SplitDirection::vertical(cx), window, cx)
+        Self::request_new_file(workspace, Some(SplitDirection::vertical(cx)), window, cx)
     }
 
     fn new_file_horizontal(
@@ -3113,7 +3228,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::new_file_in_direction(workspace, SplitDirection::horizontal(cx), window, cx)
+        Self::request_new_file(workspace, Some(SplitDirection::horizontal(cx)), window, cx)
     }
 
     fn new_file_split(
@@ -3122,41 +3237,22 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        Self::new_file_in_direction(workspace, action.0, window, cx)
+        Self::request_new_file(workspace, Some(action.0), window, cx)
     }
 
-    fn new_file_in_direction(
+    fn request_new_file(
         workspace: &mut Workspace,
-        direction: SplitDirection,
+        split: Option<SplitDirection>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
-        let project = workspace.project().clone();
-        let create = project.update(cx, |project, cx| project.create_buffer(None, true, cx));
-
-        cx.spawn_in(window, async move |workspace, cx| {
-            let buffer = create.await?;
-            buffer.update(cx, |buffer, _| {
-                buffer.set_content_language_detection_enabled(true);
-            });
-            workspace.update_in(cx, move |workspace, window, cx| {
-                workspace.split_item(
-                    direction,
-                    Box::new(
-                        cx.new(|cx| Editor::for_buffer(buffer, Some(project.clone()), window, cx)),
-                    ),
-                    window,
-                    cx,
-                )
-            })?;
-            anyhow::Ok(())
-        })
-        .detach_and_prompt_err(ui::t("Failed to create buffer"), window, cx, |e, _, _| {
-            match e.error_code() {
+        let create = Self::create_in_pane(workspace, split, window, cx);
+        create.detach_and_prompt_err(ui::t("Failed to create buffer"), window, cx, |error, _, _| {
+            match error.error_code() {
                 ErrorCode::RemoteUpgradeRequired => Some(format!(
-                "The remote instance of Luma does not support this yet. It must be upgraded to {}",
-                e.error_tag("required").unwrap_or("the latest version")
-            )),
+                    "The remote instance of Luma does not support this yet. It must be upgraded to {}",
+                    error.error_tag("required").unwrap_or("the latest version")
+                )),
                 _ => None,
             }
         });
@@ -3506,6 +3602,9 @@ impl Editor {
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {
+        if self.read_only != read_only {
+            self.invalidate_code_actions();
+        }
         self.read_only = read_only;
     }
 
@@ -3607,7 +3706,7 @@ impl Editor {
     }
 
     pub fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.markdown_slash_cancel(window, cx) {
+        if semantic_results::cancel(self, cx) || self.markdown_slash_cancel(window, cx) {
             return;
         }
         self.selection_mark_mode = false;
@@ -3660,6 +3759,7 @@ impl Editor {
         dismissed |= self.hide_blame_popover(true, cx);
         dismissed |= hide_hover(self, cx);
         dismissed |= self.hide_signature_help(cx, SignatureHelpHiddenBy::Escape);
+        dismissed |= self.cancel_pending_code_action_menu();
         dismissed |= self.hide_context_menu(window, cx).is_some();
         dismissed |= self.mouse_context_menu.take().is_some();
         dismissed |= is_user_requested
@@ -3735,6 +3835,16 @@ impl Editor {
         title: String,
         cx: &mut AsyncWindowContext,
     ) -> Result<()> {
+        Self::open_transaction_in_workspace(Some(editor), workspace, transaction, title, cx).await
+    }
+
+    async fn open_transaction_in_workspace(
+        editor: Option<&WeakEntity<Editor>>,
+        workspace: WeakEntity<Workspace>,
+        transaction: ProjectTransaction,
+        title: String,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
         let mut entries = transaction.0.into_iter().collect::<Vec<_>>();
         cx.update(|_, cx| {
             entries.sort_unstable_by_key(|(buffer, _)| {
@@ -3748,7 +3858,9 @@ impl Editor {
         // If the project transaction's edits are all contained within this editor, then
         // avoid opening a new editor to display them.
 
-        if let [(buffer, transaction)] = &*entries {
+        if let Some(editor) = editor
+            && let [(buffer, transaction)] = &*entries
+        {
             let cursor_excerpt = editor.update(cx, |editor, cx| {
                 let snapshot = editor.buffer().read(cx).snapshot(cx);
                 let head = editor.selections.newest_anchor().head();
@@ -3805,9 +3917,27 @@ impl Editor {
 
         workspace.update_in(cx, |workspace, window, cx| {
             let project = workspace.project().clone();
-            let editor =
-                cx.new(|cx| Editor::for_multibuffer(excerpt_buffer, Some(project), window, cx));
-            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            // The provider may have finished long after a tab or workspace switch.
+            // Keep the edits accessible without redirecting subsequent keystrokes.
+            let destination = editor
+                .and_then(|editor| workspace.pane_for_item_id(editor.entity_id()))
+                .unwrap_or_else(|| workspace.active_pane().clone());
+            let focus = &destination == workspace.active_pane()
+                && editor
+                    .and_then(WeakEntity::upgrade)
+                    .is_some_and(|source| source.focus_handle(cx).contains_focused(window, cx))
+                && !workspace.has_active_modal(window, cx)
+                && Workspace::for_window(window, cx)
+                    .is_none_or(|active| active.entity_id() == cx.entity_id());
+            let transaction = excerpt_buffer.read(cx).last_transaction_id(cx);
+            let editor = cx.new(|cx| {
+                let mut result = Editor::for_multibuffer(excerpt_buffer, Some(project), window, cx);
+                if let Some(transaction) = transaction {
+                    result.record_initial_transaction(transaction);
+                }
+                result
+            });
+            Self::insert_after_request(&destination, editor.clone(), false, focus, window, cx);
             editor.update(cx, |editor, cx| {
                 editor.highlight_background(
                     HighlightKey::Editor,
@@ -4539,6 +4669,10 @@ impl Editor {
             .breakpoint_at_row(row, &snapshot, cx)
             .map(|(anchor, bp)| (anchor, Arc::from(bp)));
 
+        let is_temporary = breakpoint
+            .as_ref()
+            .is_some_and(|(_, bp)| bp.state.is_temporary());
+        let offer_temporary = breakpoint.is_none() && self.can_toggle_temporary_breakpoint(cx);
         let log_breakpoint_msg = if breakpoint.as_ref().is_some_and(|bp| bp.1.message.is_some()) {
             ui::t("Edit Log Breakpoint")
         } else {
@@ -4563,7 +4697,9 @@ impl Editor {
             ui::t("Set Hit Condition Breakpoint")
         };
 
-        let set_breakpoint_msg = if breakpoint.as_ref().is_some() {
+        let set_breakpoint_msg = if is_temporary {
+            ui::t("Remove Temporary Line Breakpoint")
+        } else if breakpoint.as_ref().is_some() {
             ui::t("Unset Breakpoint")
         } else {
             ui::t("Set Breakpoint")
@@ -4595,17 +4731,19 @@ impl Editor {
 
         let run_to_cursor = window.is_action_available(&RunToCursor, cx);
 
-        let toggle_state_entry: Option<(&str, Box<dyn Action>)> =
-            breakpoint.as_ref().map(|bp| match bp.1.state {
-                BreakpointState::Enabled => (
+        let toggle_state_entry: Option<(&str, Box<dyn Action>)> = breakpoint.as_ref().map(|bp| {
+            if bp.1.is_enabled() {
+                (
                     ui::t("Disable"),
                     crate::actions::DisableBreakpoint.boxed_clone(),
-                ),
-                BreakpointState::Disabled => (
+                )
+            } else {
+                (
                     ui::t("Enable"),
                     crate::actions::EnableBreakpoint.boxed_clone(),
-                ),
-            });
+                )
+            }
+        });
 
         let (anchor, breakpoint) =
             breakpoint.unwrap_or_else(|| (anchor, Arc::new(Breakpoint::new_standard())));
@@ -4675,7 +4813,11 @@ impl Editor {
                 })
                 .entry(
                     set_breakpoint_msg,
-                    Some(crate::actions::ToggleBreakpoint.boxed_clone()),
+                    Some(if is_temporary {
+                        ToggleTemporaryBreakpoint.boxed_clone()
+                    } else {
+                        ToggleBreakpoint.boxed_clone()
+                    }),
                     {
                         let weak_editor = weak_editor.clone();
                         let breakpoint = breakpoint.clone();
@@ -4693,27 +4835,50 @@ impl Editor {
                         }
                     },
                 )
-                .entry(
-                    log_breakpoint_msg,
-                    Some(crate::actions::EditLogBreakpoint.boxed_clone()),
-                    {
-                        let breakpoint = breakpoint.clone();
-                        let weak_editor = weak_editor.clone();
-                        move |window, cx| {
-                            weak_editor
-                                .update(cx, |this, cx| {
-                                    this.add_edit_breakpoint_block(
-                                        anchor,
-                                        breakpoint.as_ref(),
-                                        BreakpointPromptEditAction::Log,
-                                        window,
-                                        cx,
-                                    );
+                .when(offer_temporary, |menu| {
+                    let editor = weak_editor.clone();
+                    menu.entry(
+                        ui::t("Set Temporary Line Breakpoint"),
+                        Some(ToggleTemporaryBreakpoint.boxed_clone()),
+                        move |_, cx| {
+                            editor
+                                .update(cx, |editor, cx| {
+                                    if editor.can_toggle_temporary_breakpoint(cx) {
+                                        editor.edit_breakpoint_at_anchor(
+                                            anchor,
+                                            Breakpoint::new_standard(),
+                                            BreakpointEditAction::ToggleTemporary,
+                                            cx,
+                                        );
+                                    }
                                 })
                                 .log_err();
-                        }
-                    },
-                )
+                        },
+                    )
+                })
+                .when(!is_temporary, |menu| {
+                    menu.entry(
+                        log_breakpoint_msg,
+                        Some(crate::actions::EditLogBreakpoint.boxed_clone()),
+                        {
+                            let breakpoint = breakpoint.clone();
+                            let weak_editor = weak_editor.clone();
+                            move |window, cx| {
+                                weak_editor
+                                    .update(cx, |this, cx| {
+                                        this.add_edit_breakpoint_block(
+                                            anchor,
+                                            breakpoint.as_ref(),
+                                            BreakpointPromptEditAction::Log,
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .log_err();
+                            }
+                        },
+                    )
+                })
                 .entry(condition_breakpoint_msg, None, {
                     let breakpoint = breakpoint.clone();
                     let weak_editor = weak_editor.clone();
@@ -4796,8 +4961,11 @@ impl Editor {
     ) -> IconButton {
         let is_rejected = state.is_some_and(|s| !s.verified);
 
+        let temporary = breakpoint.state.is_temporary();
         let (color, icon) = {
-            let icon = match (&breakpoint.message.is_some(), breakpoint.is_disabled()) {
+            let icon = match (breakpoint.message.is_some(), breakpoint.is_disabled()) {
+                (_, false) if temporary => IconName::DebugTemporaryBreakpoint,
+                (_, true) if temporary => IconName::DebugDisabledTemporaryBreakpoint,
                 (false, false) => ui::IconName::DebugBreakpoint,
                 (true, false) => ui::IconName::DebugLogBreakpoint,
                 (false, true) => ui::IconName::DebugDisabledBreakpoint,
@@ -4815,26 +4983,55 @@ impl Editor {
 
         let breakpoint = Arc::from(breakpoint.clone());
 
-        let alt_as_text = gpui::Keystroke {
+        let secondary = gpui::Keystroke {
             modifiers: Modifiers::secondary_key(cx),
             ..Default::default()
         };
-        let primary_action_text = ui::t("Unset breakpoint");
+        let (primary_action_text, primary_action): (_, &'static dyn Action) =
+            if breakpoint.is_disabled() {
+                (ui::t("Enable Breakpoint"), &EnableBreakpoint)
+            } else if temporary {
+                (
+                    ui::t("Remove Temporary Line Breakpoint"),
+                    &ToggleTemporaryBreakpoint,
+                )
+            } else {
+                (ui::t("Unset breakpoint"), &ToggleBreakpoint)
+            };
         let focus_handle = self.focus_handle.clone();
         let has_context_menu = self.has_mouse_context_menu();
 
         let meta = if is_rejected {
             SharedString::from(ui::t("No executable code is associated with this line."))
-        } else if !breakpoint.is_disabled() {
-            SharedString::from(format!(
-                "{}-click to disable\nright-click for more options",
-                alt_as_text.display(cx.platform_info().os)
-            ))
+        } else if breakpoint.is_enabled() {
+            let modifier = secondary.display(cx.platform_info().os);
+            let options = ui::t("right-click for more options");
+            if ui::is_chinese() {
+                SharedString::from(format!("按住 {modifier} 点击以禁用断点\n{options}"))
+            } else {
+                SharedString::from(format!("{modifier}-click to disable\n{options}"))
+            }
         } else {
             SharedString::from(ui::t("Right-click for more options"))
         };
+        let meta = if temporary {
+            SharedString::from(format!(
+                "{} · {}\n{}",
+                ui::t("Temporary line breakpoint"),
+                ui::t("Remove after hit"),
+                meta
+            ))
+        } else {
+            meta
+        };
         IconButton::new(("breakpoint_indicator", row.0 as usize), icon)
-            .icon_size(IconSize::XSmall)
+            .aria_label(primary_action_text)
+            .aria_description(meta.clone())
+            .icon_size(if temporary {
+                IconSize::Small
+            } else {
+                IconSize::XSmall
+            })
             .size(ui::ButtonSize::None)
             .when(is_rejected, |this| {
                 this.indicator(Indicator::icon(Icon::new(IconName::Warning)).color(Color::Warning))
@@ -4843,7 +5040,15 @@ impl Editor {
             .style(ButtonStyle::Transparent)
             .on_click(cx.listener({
                 move |editor, event: &ClickEvent, window, cx| {
-                    let edit_action = if event.modifiers().platform || breakpoint.is_disabled() {
+                    let modifiers = event.modifiers();
+                    let edit_action = if modifiers.secondary(cx) {
+                        BreakpointEditAction::InvertState
+                    } else if modifiers.alt {
+                        if !temporary {
+                            return;
+                        }
+                        BreakpointEditAction::ToggleTemporary
+                    } else if breakpoint.is_disabled() {
                         BreakpointEditAction::InvertState
                     } else {
                         BreakpointEditAction::Toggle
@@ -4865,7 +5070,7 @@ impl Editor {
                 button.tooltip(move |_window, cx| {
                     Tooltip::with_meta_in(
                         primary_action_text,
-                        Some(&ToggleBreakpoint),
+                        Some(primary_action),
                         meta.clone(),
                         &focus_handle,
                         cx,
@@ -4898,30 +5103,42 @@ impl Editor {
             }
         };
 
-        let intent = if window.modifiers().secondary(cx) {
-            secondary
-        } else {
-            primary
-        };
+        let temporary = show_breakpoints && self.can_toggle_temporary_breakpoint(cx);
+        let intent =
+            GutterButtonIntent::resolve(primary, secondary, temporary, window.modifiers(), cx);
 
         let focus_handle = self.focus_handle.clone();
         let has_context_menu = self.has_mouse_context_menu();
         IconButton::new(("add_breakpoint_button", row.0 as usize), intent.icon())
-            .icon_size(IconSize::XSmall)
+            .aria_label(intent.as_str())
+            .icon_size(if intent == GutterButtonIntent::SetTemporaryBreakpoint {
+                IconSize::Small
+            } else {
+                IconSize::XSmall
+            })
             .size(ui::ButtonSize::None)
             .icon_color(intent.color())
             .style(ButtonStyle::Transparent)
             .on_click(cx.listener({
-                move |editor, _: &ClickEvent, window, cx| {
+                move |editor, event: &ClickEvent, window, cx| {
                     window.focus(&editor.focus_handle(cx), cx);
-                    let intent = if window.modifiers().secondary(cx) {
-                        secondary
-                    } else {
-                        primary
-                    };
+                    let intent = GutterButtonIntent::resolve(
+                        primary,
+                        secondary,
+                        temporary,
+                        event.modifiers(),
+                        cx,
+                    );
 
                     match intent {
                         GutterButtonIntent::SetBookmark => editor.toggle_bookmark_at_row(row, cx),
+                        GutterButtonIntent::SetTemporaryBreakpoint => editor
+                            .edit_breakpoint_at_anchor(
+                                position,
+                                Breakpoint::new_standard(),
+                                BreakpointEditAction::ToggleTemporary,
+                                cx,
+                            ),
                         GutterButtonIntent::SetBreakpoint => editor.edit_breakpoint_at_anchor(
                             position,
                             Breakpoint::new_standard(),
@@ -4939,6 +5156,7 @@ impl Editor {
                     cx.new(|_| GutterButtonTooltip {
                         primary,
                         secondary,
+                        temporary,
                         focus_handle: focus_handle.clone(),
                         #[cfg(test)]
                         on_render: None,
@@ -5110,12 +5328,6 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        struct Tabstop<T> {
-            is_end_tabstop: bool,
-            ranges: Vec<Range<T>>,
-            choices: Option<Vec<String>>,
-        }
-
         let tabstops = self.buffer.update(cx, |buffer, cx| {
             let snippet_text: Arc<str> = snippet.text.clone().into();
             let edits = insertion_ranges
@@ -5124,42 +5336,157 @@ impl Editor {
                 .map(|range| (range, snippet_text.clone()));
             buffer.edit(edits, autoindent_mode, cx);
 
-            let snapshot = &*buffer.read(cx);
-            let snippet = &snippet;
-            snippet
-                .tabstops
-                .iter()
-                .map(|tabstop| {
-                    let is_end_tabstop = tabstop.ranges.first().is_some_and(|tabstop| {
-                        tabstop.is_empty() && tabstop.start == snippet.text.len() as isize
-                    });
-                    let mut tabstop_ranges = tabstop
-                        .ranges
-                        .iter()
-                        .flat_map(|tabstop_range| {
-                            let mut delta = 0_isize;
-                            insertion_ranges.iter().map(move |insertion_range| {
-                                let insertion_start = insertion_range.start + delta;
-                                delta += snippet.text.len() as isize
-                                    - (insertion_range.end - insertion_range.start) as isize;
-
-                                let start =
-                                    (insertion_start + tabstop_range.start).min(snapshot.len());
-                                let end = (insertion_start + tabstop_range.end).min(snapshot.len());
-                                snapshot.anchor_before(start)..snapshot.anchor_after(end)
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    tabstop_ranges.sort_unstable_by(|a, b| a.start.cmp(&b.start, snapshot));
-
-                    Tabstop {
-                        is_end_tabstop,
-                        ranges: tabstop_ranges,
-                        choices: tabstop.choices.clone(),
-                    }
-                })
-                .collect::<Vec<_>>()
+            let snippet_len = snippet.text.len() as isize;
+            let mut delta = 0_isize;
+            let starts = insertion_ranges.iter().map(move |range| {
+                let start = range.start + delta;
+                delta += snippet_len - (range.end - range.start) as isize;
+                start
+            });
+            Self::snippet_tabstops(&buffer.read(cx), &snippet, starts)
         });
+        self.activate_snippet_tabstops(tabstops, None, window, cx);
+        Ok(())
+    }
+
+    fn activate_workspace_edit_snippets(
+        &mut self,
+        buffer_id: BufferId,
+        transaction: Option<TransactionId>,
+        edits: &[(Range<text::Anchor>, Snippet)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.is_window_active() || !self.is_focused(window) || self.read_only(cx) {
+            return;
+        }
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let cursor = self.selections.newest_anchor().head();
+        let Some((buffer, excerpt)) = snapshot.excerpt_containing(cursor..cursor) else {
+            return;
+        };
+        if buffer.remote_id() != buffer_id || !buffer.capability.editable() {
+            return;
+        }
+
+        // The project has already committed the text. If any placement has gone stale,
+        // leave the user's selections and the previous snippet session untouched.
+        let mut placements = Vec::with_capacity(edits.len());
+        for (range, snippet) in edits {
+            if !range.start.is_valid(buffer)
+                || !range.end.is_valid(buffer)
+                || !excerpt.contains(&range.start, buffer)
+                || !excerpt.contains(&range.end, buffer)
+            {
+                return;
+            }
+            let Some(mapped) = snapshot.anchor_range_in_buffer(range.clone()) else {
+                return;
+            };
+            let offsets = mapped.to_offset(&snapshot);
+            // Deleted diff hunks can add bytes between otherwise valid buffer anchors.
+            if offsets.end.0.checked_sub(offsets.start.0) != Some(snippet.text.len())
+                || !snapshot.contains_str_at(offsets.start, &snippet.text)
+                || snippet.tabstops.iter().any(|stop| {
+                    stop.ranges.is_empty()
+                        || stop.ranges.iter().any(|range| {
+                            snippet
+                                .text
+                                .get(range.start as usize..range.end as usize)
+                                .is_none()
+                        })
+                })
+            {
+                return;
+            }
+            placements.push((offsets.start, snippet));
+        }
+        placements.sort_by_key(|(start, _)| *start);
+        let mut tabstops: Vec<SnippetTabstop> = Vec::new();
+        for group in placements.chunk_by(|a, b| a.1 == b.1) {
+            let Some((_, snippet)) = group.first() else {
+                continue;
+            };
+            // Identical insertions share cursors. With different snippets, Tab goes
+            // directly to the next one's first placeholder instead of stopping in between.
+            if tabstops.last().is_some_and(|stop| stop.is_end_tabstop) {
+                tabstops.pop();
+            }
+            tabstops.extend(Self::snippet_tabstops(
+                &snapshot,
+                snippet,
+                group.iter().map(|(start, _)| *start),
+            ));
+        }
+        if tabstops.is_empty() {
+            return;
+        }
+
+        // A multi-buffer owns its own transaction IDs. Only a singleton can directly
+        // associate the project's ID with this editor's selection history.
+        let transaction = transaction.filter(|_| snapshot.is_singleton());
+        if let Some(id) = transaction {
+            if self.buffer.read(cx).last_transaction_id(cx) != Some(id) {
+                return;
+            }
+            if self.selection_history.transaction(id).is_none() {
+                let selections = self.selections.all_anchors(&self.display_snapshot(cx));
+                self.selection_history.insert_transaction(
+                    id,
+                    selections,
+                    self.add_selections_state.clone(),
+                );
+            }
+        }
+        self.activate_snippet_tabstops(tabstops, transaction, window, cx);
+        if let Some(id) = transaction
+            && let Some(history) = self.selection_history.transaction_mut(id)
+        {
+            history.redo = Some(self.selections.disjoint_anchors_arc());
+            history.redo_add_selections_state = self.add_selections_state.clone();
+        }
+    }
+
+    fn snippet_tabstops(
+        snapshot: &MultiBufferSnapshot,
+        snippet: &Snippet,
+        starts: impl Iterator<Item = MultiBufferOffset> + Clone,
+    ) -> Vec<SnippetTabstop> {
+        snippet
+            .tabstops
+            .iter()
+            .map(|tabstop| {
+                let is_end_tabstop = tabstop.ranges.first().is_some_and(|tabstop| {
+                    tabstop.is_empty() && tabstop.start == snippet.text.len() as isize
+                });
+                let mut ranges = tabstop
+                    .ranges
+                    .iter()
+                    .flat_map(|range| {
+                        starts.clone().map(move |start| {
+                            let end = (start + range.end).min(snapshot.len());
+                            let start = (start + range.start).min(snapshot.len());
+                            snapshot.anchor_before(start)..snapshot.anchor_after(end)
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                ranges.sort_unstable_by(|a, b| a.start.cmp(&b.start, snapshot));
+                SnippetTabstop {
+                    is_end_tabstop,
+                    ranges,
+                    choices: tabstop.choices.clone(),
+                }
+            })
+            .collect()
+    }
+
+    fn activate_snippet_tabstops(
+        &mut self,
+        tabstops: Vec<SnippetTabstop>,
+        workspace_transaction: Option<TransactionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(tabstop) = tabstops.first() {
             self.change_selections(Default::default(), window, cx, |s| {
                 // Reverse order so that the first range is the newest created selection.
@@ -5176,20 +5503,16 @@ impl Editor {
             // If we're already at the last tabstop and it's at the end of the snippet,
             // we're done, we don't need to keep the state around.
             if !tabstop.is_end_tabstop {
-                let choices = tabstops
-                    .iter()
-                    .map(|tabstop| tabstop.choices.clone())
-                    .collect();
-
-                let ranges = tabstops
+                let (ranges, choices) = tabstops
                     .into_iter()
-                    .map(|tabstop| tabstop.ranges)
-                    .collect::<Vec<_>>();
+                    .map(|tabstop| (tabstop.ranges, tabstop.choices))
+                    .unzip();
 
                 self.snippet_stack.push(SnippetState {
                     active_index: 0,
                     ranges,
                     choices,
+                    workspace_transaction,
                 });
             }
 
@@ -5252,7 +5575,6 @@ impl Editor {
                 }
             }
         }
-        Ok(())
     }
 
     pub fn move_to_next_snippet_tabstop(
@@ -6534,6 +6856,12 @@ impl Editor {
         }
 
         for (anchor, breakpoint) in self.breakpoints_at_cursors(window, cx) {
+            if breakpoint
+                .as_ref()
+                .is_some_and(|bp| bp.state.is_temporary())
+            {
+                continue;
+            }
             let breakpoint = breakpoint.unwrap_or_else(|| Breakpoint {
                 message: None,
                 state: BreakpointState::Enabled,
@@ -6764,6 +7092,39 @@ impl Editor {
                 anchor,
                 breakpoint,
                 BreakpointEditAction::InvertState,
+                cx,
+            );
+        }
+    }
+
+    fn can_toggle_temporary_breakpoint(&self, cx: &App) -> bool {
+        self.mode.is_full()
+            && !self.read_only(cx)
+            && self.breakpoint_store.as_ref().is_some_and(|store| {
+                self.buffer
+                    .read(cx)
+                    .as_singleton()
+                    .is_some_and(|buffer| store.read(cx).can_set_temporary_breakpoint(&buffer, cx))
+            })
+    }
+
+    fn toggle_temporary_breakpoint(
+        &mut self,
+        _: &ToggleTemporaryBreakpoint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_toggle_temporary_breakpoint(cx) {
+            return;
+        }
+        for (anchor, point) in self.breakpoints_at_cursors(window, cx) {
+            if point.as_ref().is_some_and(|bp| !bp.state.is_temporary()) {
+                continue;
+            }
+            self.edit_breakpoint_at_anchor(
+                anchor,
+                point.unwrap_or_else(Breakpoint::new_standard),
+                BreakpointEditAction::ToggleTemporary,
                 cx,
             );
         }
@@ -7431,17 +7792,6 @@ impl Editor {
         })
     }
 
-    pub fn toggle_case(&mut self, _: &ToggleCase, window: &mut Window, cx: &mut Context<Self>) {
-        self.manipulate_text(window, cx, |text| {
-            let has_upper_case_characters = text.chars().any(|c| c.is_uppercase());
-            if has_upper_case_characters {
-                text.to_lowercase()
-            } else {
-                text.to_uppercase()
-            }
-        })
-    }
-
     pub fn convert_to_rot13(
         &mut self,
         _: &ConvertToRot13,
@@ -7529,9 +7879,24 @@ impl Editor {
 
         let snapshot = self.display_snapshot(cx);
         let buffer = &snapshot.buffer;
+        let changes = self
+            .text_transform_ranges(&snapshot)
+            .into_iter()
+            .map(|selection| {
+                let old_text = buffer.text_for_range(selection.range()).collect::<String>();
+                let replacement = callback(&old_text);
+                (selection, (old_text != replacement).then_some(replacement))
+            });
+        self.apply_text_transform(buffer, changes, window, cx);
+    }
 
+    fn text_transform_ranges(
+        &self,
+        snapshot: &DisplaySnapshot,
+    ) -> Vec<Selection<MultiBufferOffset>> {
+        let buffer = &snapshot.buffer;
         let mut selections = Vec::new();
-        for selection in self.selections.all_adjusted(&snapshot) {
+        for selection in self.selections.all_adjusted(snapshot) {
             let (start, end) = if selection.is_empty() {
                 let (word_range, _) = buffer.surrounding_word(selection.start, None);
                 (word_range.start, word_range.end)
@@ -7565,14 +7930,19 @@ impl Editor {
             }
         }
 
+        merged_selections
+    }
+
+    fn apply_text_transform(
+        &mut self,
+        buffer: &MultiBufferSnapshot,
+        changes: impl IntoIterator<Item = (Selection<MultiBufferOffset>, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut new_selections = Vec::new();
         let mut edits = Vec::new();
-        for selection in merged_selections {
-            let old_text = buffer
-                .text_for_range(selection.start..selection.end)
-                .collect::<String>();
-            let new_text = callback(&old_text);
-
+        for (selection, replacement) in changes {
             new_selections.push(Selection {
                 start: buffer.anchor_before(selection.start),
                 end: buffer.anchor_after(selection.end),
@@ -7581,8 +7951,8 @@ impl Editor {
                 reversed: selection.reversed,
             });
 
-            if new_text != old_text {
-                edits.push((selection.start..selection.end, new_text));
+            if let Some(replacement) = replacement {
+                edits.push((selection.range(), replacement));
             }
         }
 
@@ -8442,7 +8812,7 @@ impl Editor {
 
     fn java_refactor(
         &mut self,
-        _: &actions::Refactor,
+        operation: Option<project::java_refactoring::JavaOperation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -8478,12 +8848,15 @@ impl Editor {
                     buffer,
                     start..end,
                     None,
-                    project::java_refactoring::Invocation::Menu,
+                    operation.map_or(
+                        project::java_refactoring::Invocation::Menu,
+                        project::java_refactoring::Invocation::Operation,
+                    ),
                     cx,
                 )
             })
         };
-        java_refactoring::show(workspace, project, request, window, cx);
+        java_refactoring::show_operation(workspace, project, operation, request, window, cx);
     }
 
     fn undo_java_refactoring(
@@ -10441,6 +10814,8 @@ impl Editor {
                 self.refresh_runnables(None, window, cx);
             }
             multi_buffer::Event::LanguageChanged(buffer_id, is_fresh_language) => {
+                self.discard_stale_completions(cx);
+                self.invalidate_code_actions();
                 if !is_fresh_language {
                     self.registered_buffers.remove(&buffer_id);
                 }
@@ -10475,7 +10850,28 @@ impl Editor {
             }
             multi_buffer::Event::DirtyChanged => cx.emit(EditorEvent::DirtyChanged),
             multi_buffer::Event::Saved => cx.emit(EditorEvent::Saved),
+            multi_buffer::Event::TransactionUndone { transaction_id } => {
+                // Undo can collapse the placeholder onto the original cursor, so
+                // selection movement alone cannot invalidate this snippet session.
+                if let Some(index) = self
+                    .snippet_stack
+                    .iter()
+                    .position(|snippet| snippet.workspace_transaction == Some(*transaction_id))
+                {
+                    self.snippet_stack.truncate(index);
+                    if matches!(
+                        self.context_menu.borrow().as_ref(),
+                        Some(CodeContextMenu::Completions(menu))
+                            if menu.source == CompletionsMenuSource::SnippetChoices
+                    ) {
+                        self.hide_context_menu(window, cx);
+                    }
+                    cx.notify();
+                }
+            }
             multi_buffer::Event::FileHandleChanged(buffer_id) => {
+                self.discard_stale_completions(cx);
+                self.invalidate_code_actions();
                 if let Some(buffer) = self.buffer.read(cx).buffer(*buffer_id) {
                     jsx_tag_auto_close::refresh_enabled_for_buffer(self, &buffer, cx);
                 }
@@ -10484,16 +10880,20 @@ impl Editor {
                 cx.emit(EditorEvent::FileHandleChanged);
             }
             multi_buffer::Event::CapabilityChanged => {
+                self.discard_stale_completions(cx);
+                self.invalidate_code_actions();
                 cx.emit(EditorEvent::CapabilityChanged);
                 cx.notify();
             }
-            multi_buffer::Event::Reloaded | multi_buffer::Event::BufferDiffChanged => {
+            multi_buffer::Event::Reloaded => {
+                self.discard_stale_completions(cx);
+                self.invalidate_code_actions();
                 cx.emit(EditorEvent::TitleChanged)
             }
+            multi_buffer::Event::BufferDiffChanged => cx.emit(EditorEvent::TitleChanged),
             multi_buffer::Event::DiagnosticsUpdated => {
                 self.update_diagnostics_state(window, cx);
             }
-            _ => {}
         };
     }
 
@@ -11253,6 +11653,7 @@ impl Editor {
     }
 
     pub fn handle_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_code_action_menu();
         self.markdown_slash_menu = None;
         self.cursor_animations.clear();
         self.blink_manager.update(cx, BlinkManager::disable);
@@ -11788,16 +12189,17 @@ impl Editor {
     }
 
     fn register_visible_buffers(&mut self, cx: &mut Context<Self>) {
-        if !self.lsp_data_enabled() {
+        let lsp = self.lsp_data_enabled();
+        if !lsp && self.buffer.read(cx).is_singleton() {
             return;
         }
-        let visible_buffers: Vec<_> = self
-            .visible_buffers(cx)
-            .into_iter()
-            .filter(|buffer| self.is_lsp_relevant(buffer.read(cx).file(), cx))
-            .collect();
-        for visible_buffer in visible_buffers {
-            self.register_buffer(visible_buffer.read(cx).remote_id(), cx);
+        for buffer in self.visible_buffers(cx) {
+            // Search excerpts still need highlighting when the language
+            // server is disabled or the file is ineligible for LSP.
+            Buffer::ensure_syntax(&buffer, cx);
+            if lsp && self.is_lsp_relevant(buffer.read(cx).file(), cx) {
+                self.register_buffer(buffer.read(cx).remote_id(), cx);
+            }
         }
     }
 
@@ -11849,6 +12251,18 @@ impl Editor {
         };
         if let Some(text_style_refinement) = &self.text_style_refinement {
             text_style.refine(text_style_refinement)
+        }
+
+        // At two pixels the overview needs one cell per source column. Keep
+        // explicit typography settings and the full editor's ligatures intact.
+        #[cfg(target_os = "macos")]
+        if self.mode.is_minimap()
+            && text_style.font_features.tag_value_list().is_empty()
+            && text_style.font_fallbacks.is_none()
+        {
+            static CELL_FEATURES: std::sync::LazyLock<gpui::FontFeatures> =
+                std::sync::LazyLock::new(gpui::FontFeatures::disable_ligatures);
+            text_style.font_features = CELL_FEATURES.clone();
         }
 
         let background = match self.mode {
@@ -12177,6 +12591,12 @@ impl CollaborationHub for Entity<Project> {
 }
 
 pub trait SemanticsProvider {
+    /// Custom providers may implement a different definition lookup. Only a
+    /// provider backed by this project can use its checked transport directly.
+    fn navigation_project(&self) -> Option<Entity<Project>> {
+        None
+    }
+
     fn hover(
         &self,
         buffer: &Entity<Buffer>,
@@ -12261,6 +12681,10 @@ pub trait SemanticsProvider {
 }
 
 impl SemanticsProvider for WeakEntity<Project> {
+    fn navigation_project(&self) -> Option<Entity<Project>> {
+        self.upgrade()
+    }
+
     fn hover(
         &self,
         buffer: &Entity<Buffer>,

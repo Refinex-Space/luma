@@ -68,6 +68,7 @@ pub struct CommitModal {
     properties: ModalContainerProperties,
     branch_list_handle: PopoverMenuHandle<BranchList>,
     commit_menu_handle: PopoverMenuHandle<ContextMenu>,
+    waiting_for_checks: bool,
 }
 
 impl Focusable for CommitModal {
@@ -217,6 +218,18 @@ impl CommitModal {
         })
         .detach();
 
+        cx.observe(&git_panel, |modal, panel, cx| {
+            if modal.waiting_for_checks
+                && let Some(success) = panel.read(cx).checked_commit_finished()
+            {
+                modal.waiting_for_checks = false;
+                if success {
+                    cx.emit(DismissEvent);
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         let properties = ModalContainerProperties::new(window, 50);
 
         Self {
@@ -226,6 +239,7 @@ impl CommitModal {
             properties,
             branch_list_handle: PopoverMenuHandle::default(),
             commit_menu_handle: PopoverMenuHandle::default(),
+            waiting_for_checks: false,
         }
     }
 
@@ -288,6 +302,7 @@ impl CommitModal {
                     let signoff_enabled = git_panel.signoff_enabled();
                     let skip_hooks_enabled = git_panel.skip_hooks_enabled();
                     let has_previous_commit = git_panel.head_commit(cx).is_some();
+                    let checks_menu = git_panel.checks_menu(cx);
 
                     Some(ContextMenu::build(window, cx, |context_menu, _, _| {
                         context_menu
@@ -337,6 +352,7 @@ impl CommitModal {
                                         Label::new("git commit --no-verify").into_any_element()
                                     }),
                             )
+                            .map(|menu| checks_menu(menu, git_panel_entity.downgrade()))
                     }))
                 }
             })
@@ -464,7 +480,7 @@ impl CommitModal {
                                 });
                                 if started {
                                     telemetry::event!("Git Committed", source = "Git Modal");
-                                    cx.emit(DismissEvent);
+                                    this.finish_commit(cx);
                                 }
                             }))
                             .tooltip({
@@ -515,6 +531,14 @@ impl CommitModal {
         }
     }
 
+    fn finish_commit(&mut self, cx: &mut Context<Self>) {
+        if self.git_panel.read(cx).strict_commit_checks() {
+            self.waiting_for_checks = true;
+        } else {
+            cx.emit(DismissEvent);
+        }
+    }
+
     fn on_commit(&mut self, _: &git::Commit, window: &mut Window, cx: &mut Context<Self>) {
         let is_amend = self.git_panel.read(cx).amend_pending();
         let did_execute = self.git_panel.update(cx, |git_panel, cx| {
@@ -526,7 +550,7 @@ impl CommitModal {
             } else {
                 telemetry::event!("Git Committed", source = "Git Modal");
             }
-            cx.emit(DismissEvent);
+            self.finish_commit(cx);
         }
     }
 
@@ -546,7 +570,7 @@ impl CommitModal {
             git_panel.amend(&self.commit_editor.focus_handle(cx), window, cx)
         }) {
             telemetry::event!("Git Amended", source = "Git Modal");
-            cx.emit(DismissEvent);
+            self.finish_commit(cx);
         }
     }
 
@@ -701,6 +725,7 @@ impl Render for CommitModal {
                                 ),
                         )
                     })
+                    .children(self.git_panel.update(cx, |panel, cx| panel.render_commit_checks(cx)))
                     .child(self.render_footer(cx)),
             )
     }

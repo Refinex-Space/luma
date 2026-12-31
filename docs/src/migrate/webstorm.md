@@ -1,169 +1,85 @@
 ---
-title: How to Migrate from WebStorm to Zed
-description: "Guide for migrating from WebStorm to Zed, including settings and keybindings."
+title: Moving from WebStorm to Luma
+description: Open a JavaScript or TypeScript project in Luma, set up your tools, and run package scripts.
 ---
 
-# How to Migrate from WebStorm to Zed
+# Moving from WebStorm to Luma
 
-This guide covers how to set up Zed if you're coming from WebStorm, including keybindings, settings, and the differences you should expect as a JavaScript/TypeScript developer.
-
-## Install Zed
-
-Zed is available on macOS, Windows, and Linux.
-
-For macOS, you can download it from zed.dev/download, or install via Homebrew:
-
-```sh
-brew install --cask zed
-```
-
-For Windows, download the installer from zed.dev/download, or install via winget:
-
-```sh
-winget install Zed.Zed
-```
-
-For most Linux users, the easiest way to install Zed is through our installation script:
-
-```sh
-curl -f https://zed.dev/install.sh | sh
-```
-
-After installation, you can launch Zed from your Applications folder (macOS), Start menu (Windows), or directly from the terminal using:
-`zed .`
-This opens the current directory in Zed.
-
-## Set Up the JetBrains Keymap
-
-If you're coming from WebStorm, the fastest way to feel at home is to use the JetBrains keymap. During onboarding, you can select it as your base keymap. If you missed that step, you can change it anytime:
-
-1. Open Settings with {#kb zed::OpenSettings}
-2. Search for `Base Keymap`
-3. Select `JetBrains`
-
-This maps familiar shortcuts like {#kb:jetbrains project_symbols::Toggle} for Go to Class and {#kb:jetbrains command_palette::Toggle} for Find Action.
-
-In editors, the JetBrains keymap also makes `Alt+Left` / `Alt+Right` and `Shift+Alt+Left` / `Shift+Alt+Right` move and select by subword, so identifiers like `camelCase` and `snake_case` behave like WebStorm's CamelHumps navigation.
-
-## Set Up Editor Preferences
-
-You can configure most settings in the Settings Editor ({#kb zed::OpenSettings}). For advanced settings, run {#action zed::OpenSettingsFile} from the Command Palette to edit your settings file directly.
-
-Settings WebStorm users typically configure first:
-
-| Zed Setting             | What it does                                                                    |
-| ----------------------- | ------------------------------------------------------------------------------- |
-| `format_on_save`        | Auto-format when saving. Set to `"on"` to enable.                               |
-| `soft_wrap`             | Wrap long lines. Options: `"none"`, `"editor_width"`, `"preferred_line_length"` |
-| `preferred_line_length` | Column width for wrapping and rulers. Default is 80.                            |
-| `inlay_hints`           | Show parameter names and type hints inline, like WebStorm's hints.              |
-| `relative_line_numbers` | Useful if you're coming from IdeaVim.                                           |
-
-Zed also supports per-project settings. Create a `.zed/settings.json` file in your project root to override global settings for that project, similar to how you might use `.idea` folders in WebStorm.
-
-> **Tip:** If you're joining an existing project, check `format_on_save` before making your first commit. Otherwise you might accidentally reformat an entire file when you only meant to change one line.
+[Install Luma](../installation.md#releases-and-updates) and start the desktop app. If Luma restores a previous project, choose **Help → Show Welcome** to return to the [welcome page](../getting-started.md#welcome-page).
 
 ## Open or Create a Project
 
-After setup, use {#kb:jetbrains file_finder::Toggle} to open a folder. This becomes your workspace in Zed. Unlike WebStorm, there's no project configuration wizard, no framework selection dialog, and no project structure setup required.
+Under **Projects**, choose **Open Project** or press {#kb workspace::Open}. The button reads **Open** above the recent projects list.
 
-To start a new project, create a directory using your terminal or file manager, then open it in Zed. The editor will treat that folder as the root of your project. For new projects, you'd typically run `npm init`, `pnpm create`, or your framework's CLI tool first, then open the resulting folder in Zed.
+Choose the folder containing `package.json`. For a monorepo, open the root to work across packages.
 
-You can also launch Zed from the terminal inside any folder with:
-`zed .`
+For a new package, choose **Projects → New Project**, enter a **Name**, select an existing local parent folder in **Location**, and check the path before choosing **Create**. Run `npm init` from the empty folder to create a package manifest. If you already created a folder with `pnpm create` or a framework CLI, open that folder directly.
 
-Once inside a project:
+If Luma cannot create or open the folder, follow the [recovery steps](../getting-started.md#create-a-local-project).
 
-- Use {#kb:jetbrains file_finder::Toggle} to jump between files quickly (like WebStorm's "Recent Files")
-- Use {#kb:jetbrains command_palette::Toggle} to open the Command Palette (like WebStorm's "Search Everywhere")
-- Use {#kb:jetbrains project_symbols::Toggle} to search for symbols (like WebStorm's "Go to Symbol")
+Press {#kb search::SearchEverywhere} to search across files, classes, symbols, and actions. To go straight to one category, use {#kb search::FindClass} for a class, {#kb search::FindFile} for a file, or {#kb search::FindSymbol} for a symbol. Press {#kb project_panel::ToggleFocus} to browse the project tree.
 
-Open buffers appear as tabs across the top. The Project Panel shows your file tree and Git status. Toggle it with {#kb:jetbrains project_panel::ToggleFocus} (just like WebStorm's Project tool window).
+## Set Up Editor Preferences
 
-## Differences in Keybindings
+On the welcome page, choose **Customize → Open Settings** or press {#kb zed::OpenSettings}. To change settings for one project, open the project and choose **File → Project Settings…**.
 
-If you chose the JetBrains keymap during onboarding, most of your shortcuts should already feel familiar. Here's a quick reference of common actions and their keybindings with the JetBrains keymap active.
+| Luma setting            | What it does                                                        |
+| ----------------------- | ------------------------------------------------------------------- |
+| `format_on_save`        | Auto-format when saving. Set to `"on"` to enable.                   |
+| `soft_wrap`             | Wrap long lines. Choose `"none"`, `"editor_width"`, or `"bounded"`. |
+| `preferred_line_length` | Column width for wrapping and rulers. Default is 80.                |
+| `inlay_hints`           | Show parameter names and type hints inline, like WebStorm's hints.  |
+| `relative_line_numbers` | Useful if you're coming from IdeaVim.                               |
 
-### Common Shared Keybindings
+Run {#action zed::OpenSettingsFile} to edit your personal `settings.json`. Run {#action zed::OpenProjectSettingsFile} to edit `.zed/settings.json` in the project root. See [personal and project settings](../getting-started.md#personal-and-project-settings) for platform paths.
 
-| Action                        | Zed Keybinding                                                                                        |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------- |
-| Search Everywhere             | {#kb:jetbrains command_palette::Toggle}                                                               |
-| Find Action / Command Palette | {#kb:jetbrains command_palette::Toggle}                                                               |
-| Go to File                    | {#kb:jetbrains file_finder::Toggle}                                                                   |
-| Go to Symbol                  | {#kb:jetbrains project_symbols::Toggle}                                                               |
-| Recent Files                  | {#kb:jetbrains file_finder::Toggle}                                                                   |
-| Go to Definition              | {#kb:jetbrains editor::GoToDefinition}                                                                |
-| Find Usages                   | {#kb:jetbrains editor::FindAllReferences}                                                             |
-| Rename Symbol                 | {#kb:jetbrains editor::Rename}                                                                        |
-| Reformat Code                 | {#kb:jetbrains editor::Format}                                                                        |
-| Toggle Project Panel          | {#kb:jetbrains project_panel::ToggleFocus}                                                            |
-| Toggle Terminal               | {#kb:jetbrains terminal_panel::Toggle}                                                                |
-| Duplicate Line                | {#kb:jetbrains editor::DuplicateSelection}                                                            |
-| Delete Line                   | {#kb:jetbrains editor::DeleteLine}                                                                    |
-| Move Line Up/Down             | {#kb:jetbrains editor::MoveLineUp} / {#kb:jetbrains editor::MoveLineDown}                             |
-| Expand/Shrink Selection       | {#kb:jetbrains editor::SelectLargerSyntaxNode} / {#kb:jetbrains editor::SelectSmallerSyntaxNode}      |
-| Move by subword               | {#kb:jetbrains editor::MoveToPreviousSubwordStart} / {#kb:jetbrains editor::MoveToNextSubwordEnd}     |
-| Select by subword             | {#kb:jetbrains editor::SelectToPreviousSubwordStart} / {#kb:jetbrains editor::SelectToNextSubwordEnd} |
-| Comment Line                  | {#kb:jetbrains editor::ToggleComments}                                                                |
-| Go Back / Forward             | {#kb:jetbrains pane::GoBack} / {#kb:jetbrains pane::GoForward}                                        |
-| Toggle Breakpoint             | {#kb:jetbrains editor::ToggleBreakpoint}                                                              |
+Check `format_on_save` before editing an existing project to avoid reformatting an entire file when you change one line.
 
-### Different Keybindings (WebStorm → Zed)
+## Keyboard shortcuts {#differences-in-keybindings}
 
-| Action                 | WebStorm    | Zed (JetBrains keymap)   |
-| ---------------------- | ----------- | ------------------------ |
-| File Structure         | `Cmd + F12` | `Cmd + F12` (outline)    |
-| Navigate to Next Error | `F2`        | `F2`                     |
-| Run                    | `Ctrl + R`  | `Ctrl + Alt + R` (tasks) |
-| Debug                  | `Ctrl + D`  | `Alt + Shift + F9`       |
-| Stop                   | `Cmd + F2`  | `Ctrl + F2`              |
+Luma uses JetBrains-style shortcuts for your platform. Press {#kb search::FindAction} to find a command, then choose **Change Keybinding…** or **Add Keybinding…**. To browse or reset individual shortcuts, run {#action zed::OpenKeymap} and open the [Keymap Editor](../key-bindings.md#keymap-editor).
 
-### Unique to Zed
+| Task                                  | Luma shortcut                              |
+| ------------------------------------- | ------------------------------------------ |
+| Show recent files                     | {#kb file_finder::RecentFiles}             |
+| Show recent locations                 | {#kb file_finder::RecentLocations}         |
+| Show the current file's structure     | {#kb outline::Toggle}                      |
+| Go to definition                      | {#kb editor::GoToDefinition}               |
+| Find usages                           | {#kb editor::FindAllReferences}            |
+| Go to the next diagnostic             | {#kb editor::GoToDiagnostic}               |
+| Choose a task to run                  | {#kb debugger::ChooseRunConfiguration}     |
+| Run the selected task                 | {#kb debugger::RunSelectedConfiguration}   |
+| Choose a debug configuration          | {#kb debugger::ChooseDebugConfiguration}   |
+| Debug the selected configuration      | {#kb debugger::DebugSelectedConfiguration} |
+| Stop the active task or debug session | {#kb debugger::StopActiveExecution}        |
+| Toggle all docks                      | {#kb workspace::ToggleAllDocks}            |
 
-| Action            | Keybinding                       | Notes                                                         |
-| ----------------- | -------------------------------- | ------------------------------------------------------------- |
-| Toggle Right Dock | {#kb workspace::ToggleRightDock} | Agent panel, notifications                                    |
-| Split Pane Right  | {#kb pane::SplitRight}           | Use other arrow keys to create splits in different directions |
+To toggle only the right dock, run {#action workspace::ToggleRightDock}. To split an editor, run {#action pane::SplitRight}.
 
-### How to Customize Keybindings
-
-- Open the Command Palette ({#kb:jetbrains command_palette::Toggle})
-- Run {#action zed::OpenKeymap}
-
-This opens a list of all available bindings. You can override individual shortcuts or remove conflicts.
-
-Zed also supports key sequences (multi-key shortcuts).
+For more shortcuts, see [editing](../key-bindings.md#editing-shortcuts), [subword navigation](../key-bindings.md#subword-navigation), and [finding files and symbols](../finding-navigating.md#quick-reference).
 
 ## Differences in User Interfaces
 
-### No Indexing
+### Finding files and symbols
 
-If you've used WebStorm on large projects, you know the wait. Opening a project with many dependencies can mean watching "Indexing..." for anywhere from 30 seconds to several minutes. WebStorm indexes your entire codebase and `node_modules` to power its code intelligence, and re-indexes when dependencies change.
+Luma builds a [local declaration index](../finding-navigating.md) while you work. File lookup works during indexing. A language server can provide additional results for navigation and references once it loads the project.
 
-Zed doesn't index. You open a folder and start coding immediately—no progress bars, no "Indexing paused" banners. File search and navigation stay fast regardless of project size or how many `node_modules` dependencies you have.
-
-WebStorm's index enables features like finding all usages across your entire codebase, tracking import hierarchies, and flagging unused exports project-wide. Zed relies on language servers for this analysis, which may not cover as much ground.
-
-**How to adapt:**
-
-- Search symbols across the project with {#kb:jetbrains project_symbols::Toggle} (powered by the TypeScript language server)
-- Find files by name with {#kb:jetbrains file_finder::Toggle}
-- Use {#kb pane::DeploySearch} for text search—it stays fast even in large monorepos
-- Run `tsc --noEmit` or `eslint .` from the terminal when you need deeper project-wide analysis
+- Find a symbol with {#kb search::FindSymbol}.
+- Search file names with {#kb search::FindFile} or text with {#kb search::FindInFiles}.
+- For project-wide checks, run `tsc --noEmit` or `eslint .` in the terminal.
 
 ### LSP vs. Native Language Intelligence
 
 WebStorm has its own JavaScript and TypeScript analysis engine built by JetBrains. This engine understands your code deeply: it resolves types, tracks data flow, knows about framework-specific patterns, and offers specialized refactorings.
 
-Zed uses the Language Server Protocol (LSP) for code intelligence. For JavaScript and TypeScript, Zed supports:
+Luma uses the Language Server Protocol (LSP) for code intelligence. For JavaScript and TypeScript, Luma supports:
 
 - **vtsls** (default) — Fast TypeScript language server with excellent performance
 - **typescript-language-server** — The standard TypeScript LSP implementation
 - **ESLint** — Linting integration
 - **Prettier** — Code formatting (built-in)
 
-The TypeScript LSP experience is well-supported. You get accurate completions, type checking, go-to-definition, and find-references. The experience is comparable to VS Code, which uses the same underlying TypeScript services.
+The TypeScript LSP experience is well-supported. You get accurate completions, type checking, go-to-definition, and find-references.
 
 Where you might notice differences:
 
@@ -173,27 +89,18 @@ Where you might notice differences:
 
 **How to adapt:**
 
-- Use {#kb:jetbrains editor::ToggleCodeActions} for available code actions—the list will vary by language server
+- Use {#kb editor::ToggleCodeActions} for available code actions—the list will vary by language server
 - Ensure your `tsconfig.json` is properly configured so the language server understands your project structure
 - Use Prettier for consistent formatting (it's enabled by default for JS/TS)
-- For code inspection similar to WebStorm's "Inspect Code," check the Diagnostics panel ({#kb:jetbrains diagnostics::Deploy})—ESLint and TypeScript together catch many of the same issues
+- For code inspection similar to WebStorm's "Inspect Code," check the Problems tool window ({#kb diagnostics::ToggleProblems})—ESLint and TypeScript together catch many of the same issues
 
-### No Project Model
+### Project configuration
 
-WebStorm manages projects through `.idea` folders containing XML configuration files, framework detection, and run configurations. This model lets WebStorm remember your project settings, manage npm scripts through the UI, and persist run/debug setups.
+Keep WebStorm's `.idea` files for that IDE. In Luma, put project preferences in `.zed/settings.json`, reusable commands in [`.zed/tasks.json`](../tasks.md), and debug configurations in [`.zed/debug.json`](../debugger.md).
 
-Zed takes a different approach: a project is just a folder. There's no setup wizard, no framework detection dialog, no project structure to configure.
+Run package scripts such as `npm run dev`, `pnpm build`, or `yarn test` in the terminal. Use your framework's CLI for project setup.
 
-What this means in practice:
-
-- Run configurations aren't a thing. Define reusable commands in `tasks.json` instead. Note that your existing `.idea/` configurations won't carry over—you'll set up the ones you need fresh.
-- npm scripts live in the terminal. Run `npm run dev`, `pnpm build`, or `yarn test` directly—there's no dedicated npm panel.
-- No framework detection. Zed treats React, Angular, Vue, and vanilla JS/TS the same way.
-
-**How to adapt:**
-
-- Create a `.zed/settings.json` in your project root for project-specific settings
-- Define common commands in `tasks.json` (open via Command Palette: {#action zed::OpenTasks}):
+Run {#action zed::OpenProjectTasks} in a trusted local project to edit its tasks. The following examples run commands from the project.
 
 ```json
 [
@@ -216,52 +123,52 @@ What this means in practice:
 ]
 ```
 
-- Use {#kb:jetbrains task::Spawn} to run tasks quickly
-- Lean on your terminal ({#kb:jetbrains terminal_panel::Toggle}) for anything tasks don't cover
+- Press {#kb debugger::ChooseRunConfiguration} to choose a task to run
+- Lean on your terminal ({#kb terminal_panel::Toggle}) for anything tasks don't cover
 
-### No Framework Integration
+### Framework navigation
 
 WebStorm's value for web development comes largely from its framework integration. React components get special treatment. Angular has dedicated tooling. Vue single-file components are fully understood. The npm tool window shows all your scripts.
 
-Zed has none of this built-in. The TypeScript language server sees your code as TypeScript—it doesn't understand that a function is a React component or that a file is an Angular service.
+TypeScript references may miss links between a component and its template. Check your framework's extension and use project search to find references in templates.
 
 **How to adapt:**
 
-- Use grep and file search liberally. {#kb pane::DeploySearch} with a regex can find component definitions, route configurations, or API endpoints.
-- Rely on your language server's "find references" ({#kb:jetbrains editor::FindAllReferences}) for navigation—it works, just without framework context
-- Consider using framework-specific CLI tools (`ng`, `next`, `vite`) from Zed's terminal
+- Use grep and file search liberally. {#kb search::FindInFiles} with a regex can find component definitions, route configurations, or API endpoints.
+- Rely on your language server's "find references" ({#kb editor::FindAllReferences}) for navigation—it works, just without framework context
+- Consider using framework-specific CLI tools (`ng`, `next`, `vite`) from Luma's terminal
 - For React, JSX/TSX syntax and TypeScript types still provide good intelligence
 
-> **Tip:** For projects with complex configurations, keep your framework's documentation handy. Zed's speed comes with less hand-holding for framework-specific features.
+> **Tip:** For projects with complex configurations, keep your framework's documentation handy. Luma's speed comes with less hand-holding for framework-specific features.
 
 ### Tool Windows vs. Docks
 
-WebStorm organizes auxiliary views into numbered tool windows. Zed uses a similar concept called "docks":
+In the Classic layout, open a panel from its toolbar button or use its shortcut.
 
-| WebStorm Tool Window | Zed Equivalent | Zed Keybinding                             |
-| -------------------- | -------------- | ------------------------------------------ |
-| Project              | Project Panel  | {#kb:jetbrains project_panel::ToggleFocus} |
-| Git                  | Git Panel      | {#kb:jetbrains git_panel::ToggleFocus}     |
-| Terminal             | Terminal Panel | {#kb:jetbrains terminal_panel::Toggle}     |
-| Structure            | Outline Panel  | {#kb:jetbrains outline_panel::ToggleFocus} |
-| Problems             | Diagnostics    | {#kb:jetbrains diagnostics::Deploy}        |
-| Debug                | Debug Panel    | {#kb:jetbrains debug_panel::ToggleFocus}   |
+| WebStorm Tool Window | Panel          | Luma shortcut                     |
+| -------------------- | -------------- | --------------------------------- |
+| Project              | Project Panel  | {#kb project_panel::ToggleFocus}  |
+| Git                  | Git Panel      | {#kb git_panel::ToggleFocus}      |
+| Terminal             | Terminal Panel | {#kb terminal_panel::Toggle}      |
+| Structure            | Outline Panel  | {#kb outline_panel::ToggleFocus}  |
+| Problems             | Problems       | {#kb diagnostics::ToggleProblems} |
+| Debug                | Debug Panel    | {#kb debug_panel::ToggleFocus}    |
 
-Zed has three dock positions: left, bottom, and right. Panels can be moved between docks by dragging or through settings.
+To move a panel, right-click its button and choose a dock position. See [panel layout](../getting-started.md#panel-layout).
 
-Note that there's no dedicated npm tool window in Zed. Use the terminal or define tasks for your common npm scripts.
+Note that there's no dedicated npm tool window in Luma. Use the terminal or define tasks for your common npm scripts.
 
 ### Debugging
 
-Both WebStorm and Zed offer integrated debugging for JavaScript and TypeScript:
+Both WebStorm and Luma offer integrated debugging for JavaScript and TypeScript:
 
-- Zed uses `vscode-js-debug` (the same debug adapter that VS Code uses)
-- Set breakpoints with {#kb:jetbrains editor::ToggleBreakpoint}
-- Start debugging with {#kb:jetbrains debugger::Start}
-- Step through code with {#kb:jetbrains debugger::StepInto} (step into), {#kb:jetbrains debugger::StepOver} (step over), {#kb:jetbrains debugger::StepOut} (step out)
-- Continue execution with {#kb:jetbrains debugger::Continue}
+- Luma uses the `vscode-js-debug` adapter
+- Set breakpoints with {#kb editor::ToggleBreakpoint}
+- Press {#kb debugger::ChooseDebugConfiguration} and select a debug target
+- Step through code with {#kb debugger::StepInto} (step into), {#kb debugger::StepOver} (step over), {#kb debugger::StepOut} (step out)
+- Continue execution with {#kb debugger::Continue}
 
-Zed can debug:
+Luma can debug:
 
 - Node.js applications and scripts
 - Chrome/browser JavaScript
@@ -293,17 +200,17 @@ For more control, create a `.zed/debug.json` file:
 ]
 ```
 
-Zed also recognizes `.vscode/launch.json` configurations, so existing VS Code debug setups often work out of the box.
+Press {#kb debugger::ChooseDebugConfiguration} to verify the entry, its module, and the working directory before you start debugging.
 
 ### Running Tests
 
-WebStorm has a dedicated test runner with a visual interface showing pass/fail status for each test. Zed provides test running through:
+WebStorm has a dedicated test runner with a visual interface showing pass/fail status for each test. Luma provides test running through:
 
 - **Gutter icons** — Click the play button next to test functions or describe blocks
 - **Tasks** — Define test commands in `tasks.json`
 - **Terminal** — Run `npm test`, `jest`, `vitest`, etc. directly
 
-Zed supports auto-detection for common test frameworks:
+Luma supports auto-detection for common test frameworks:
 
 - Jest
 - Mocha
@@ -316,15 +223,17 @@ The test output appears in the terminal panel. For Jest, use `--verbose` for det
 
 ### Extensions vs. Plugins
 
+Choose **Plugins** on the welcome page or run {#action zed::Extensions} to [browse extensions](../extensions.md).
+
 WebStorm has a plugin catalog covering additional language support, themes, and tool integrations.
 
-Zed's extension catalog is smaller and more focused:
+In Luma, search for an extension by name or purpose.
 
 - Language support and syntax highlighting
 - Themes
 - Context servers
 
-Several features that require plugins in WebStorm are built into Zed:
+Several features that require plugins in WebStorm are built into Luma:
 
 - Real-time collaboration with voice chat
 - AI coding assistance
@@ -334,31 +243,26 @@ Several features that require plugins in WebStorm are built into Zed:
 - Prettier formatting
 - ESLint integration
 
-### What's Not in Zed
-
-To set expectations clearly, here's what WebStorm offers that Zed doesn't have:
+### Other development tools
 
 - **npm tool window** — Use the terminal or tasks instead
 - **HTTP Client** — Use tools like Postman, Insomnia, or curl
-- **Database tools** — Use DataGrip, DBeaver, or TablePlus
+- **Database tools** — Open the [database workbench](../database.md) in a local project.
 - **Framework-specific tooling** (Angular schematics, React refactorings) — Use CLI tools
 - **Visual package.json editor** — Edit the file directly
 - **Built-in REST client** — Use external tools or extensions
 - **Profiler integration** — Use Chrome DevTools or Node.js profiling tools
 
-## Collaboration in Zed vs. WebStorm
+## Collaboration in Luma
 
-WebStorm offers Code With Me as a separate feature for collaboration. Zed has collaboration built into the core experience.
+[Team collaboration](../collaboration/overview.md) uses Zed services and is off by default. To share a project, enable **Settings → Collaboration → General → Enable Team Collaboration**. Open the Collaboration Panel with {#kb collab_panel::ToggleFocus} and sign in to Zed.
 
-- Open the Collab Panel in the left dock
-- Create a channel and [invite your collaborators](https://zed.dev/docs/collaboration#inviting-a-collaborator) to join
-- [Share your screen or your codebase](https://zed.dev/docs/collaboration#share-a-project) directly
+- Create a channel and [invite collaborators](https://zed.dev/docs/collaboration#inviting-a-collaborator).
+- [Share your screen or project](https://zed.dev/docs/collaboration#share-a-project) with people you trust. Project sharing gives them access to files in that project.
 
-Once connected, you'll see each other's cursors, selections, and edits in real time. Voice chat is included. There's no need for separate tools or third-party logins.
+## Using AI in Luma
 
-## Using AI in Zed
-
-If you're used to AI assistants in WebStorm (like GitHub Copilot, JetBrains AI Assistant, or Junie), Zed offers similar capabilities with more flexibility.
+For a chat, run {#action agent::ToggleFocus} to open the Agent Panel and choose **New Thread**. Select a [native runtime or ACP connection](../ai/agents.md).
 
 ### Configuring GitHub Copilot
 
@@ -367,26 +271,24 @@ If you're used to AI assistants in WebStorm (like GitHub Copilot, JetBrains AI A
 3. Click **Configure** next to "Configure Providers"
 4. Under **GitHub Copilot**, click **Sign in to GitHub**
 
-Once signed in, just start typing. Zed will offer suggestions inline for you to accept.
+After signing in, start typing to see inline suggestions.
 
 ### Additional AI Options
 
-To use other AI models in Zed, you have several options:
+For prompt rewrites, summaries, or commit messages, [choose an AI Assistance model](../ai/agent-settings.md#feature-specific-models) separately. See [model providers](../ai/llm-providers.md) for account and API access options.
 
-- Use Zed's hosted models, with higher rate limits. Requires [authentication](https://zed.dev/docs/authentication) and access through [Zed Pro](https://zed.dev/docs/account/zed-hosted-models.html).
-- Bring your own [API keys](https://zed.dev/docs/ai/use-api-access.html), no authentication needed
-- Use [External Agents like Claude Agent](https://zed.dev/docs/ai/external-agents.html)
+If you use upstream Zed services, see the Zed documentation for [sign-in](https://zed.dev/docs/authentication), [hosted models](https://zed.dev/docs/account/zed-hosted-models.html), [API access](https://zed.dev/docs/ai/use-api-access.html), and [external agents](https://zed.dev/docs/ai/external-agents.html).
 
 ## Advanced Config and Productivity Tweaks
 
-Zed exposes advanced settings for power users who want to fine-tune their environment.
+Run {#action zed::OpenSettingsFile} to edit your personal settings. Merge the options you need into the existing JSON object.
 
-Here are a few useful tweaks for JavaScript/TypeScript developers:
+**Format on save**
 
-**Format on Save:**
-
-```json
-"format_on_save": "on"
+```json [settings]
+{
+  "format_on_save": "on"
+}
 ```
 
 **Configure Prettier as the default formatter** (requires manual JSON editing):
@@ -431,20 +333,20 @@ In your `tsconfig.json`, enable strict mode for better type checking:
 }
 ```
 
-**Enable direnv support (useful for projects using direnv for environment variables):**
+**Enable direnv support**
 
-```json
-"load_direnv": "shell_hook"
+```json [settings]
+{
+  "load_direnv": "shell_hook"
+}
 ```
 
 ## Next Steps
 
-Now that you're set up, here are some resources to help you get the most out of Zed:
-
 - [All Settings](../reference/all-settings.md) — Customize settings, themes, and editor behavior
 - [Key Bindings](../key-bindings.md) — Learn how to customize and extend your keymap
 - [Tasks](../tasks.md) — Set up build and run commands for your projects
-- [AI Features](../ai/overview.md) — Explore Zed's AI capabilities beyond code completion
+- [AI Features](../ai/overview.md) — Explore Luma's AI capabilities beyond code completion
 - [Collaboration](../collaboration/overview.md) — Share your projects and code together in real time
-- [JavaScript in Zed](../languages/javascript.md) — JavaScript-specific setup and configuration
-- [TypeScript in Zed](../languages/typescript.md) — TypeScript-specific setup and configuration
+- [JavaScript in Luma](../languages/javascript.md) — JavaScript-specific setup and configuration
+- [TypeScript in Luma](../languages/typescript.md) — TypeScript-specific setup and configuration

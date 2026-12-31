@@ -14,12 +14,12 @@ use project::{
 };
 use util::{ResultExt, paths::PathExt};
 
-use super::{Hit, SearchEverywhere, Tab, Target};
+use super::{Batch, Hit, SearchEverywhere, Tab, Target};
 use crate::{
     FileSearchQuery, parse_file_search_query, project_path_for_search_match,
     should_hide_root_in_entry_path,
 };
-use project::symbol_index::{IndexedSymbol, SymbolQuery, can_navigate};
+use project::symbol_index::{AnalysisVersions, SymbolMatch, SymbolQuery, can_navigate};
 
 const ALL_LIMIT: usize = 32;
 const TAB_LIMIT: usize = 300;
@@ -27,6 +27,13 @@ const SYMBOL_DELAY: Duration = Duration::from_millis(90);
 const TEXT_DELAY: Duration = Duration::from_millis(150);
 
 impl SearchEverywhere {
+    pub(super) fn symbol_limit(&self) -> usize {
+        if self.tab == Tab::All {
+            ALL_LIMIT
+        } else {
+            TAB_LIMIT
+        }
+    }
     fn limit(&self) -> MaxResults {
         if self.tab == Tab::All {
             MaxResults::limit::<ALL_LIMIT>()
@@ -144,7 +151,7 @@ impl SearchEverywhere {
                             )
                         })
                         .collect();
-                    this.receive(&cancelled, hits, true, window, cx);
+                    this.receive(&cancelled, hits, Batch::Complete, window, cx);
                 })
                 .log_err();
             }));
@@ -200,6 +207,15 @@ impl SearchEverywhere {
                                 .filter_map(|position| position.checked_sub(offset))
                                 .collect();
                             let verb = english.split_once(": ").map_or(english, |(_, verb)| verb);
+                            let rank = if query.is_empty() {
+                                let recent = &this.history.read(cx).actions;
+                                recent
+                                    .iter()
+                                    .position(|name| *name == command.action.name())
+                                    .unwrap_or(recent.len() + index)
+                            } else {
+                                index
+                            };
                             Some(Hit {
                                 tab: Tab::Actions,
                                 title,
@@ -207,22 +223,27 @@ impl SearchEverywhere {
                                 location: command.action.name().into(),
                                 target: Target::Action(matched.candidate_id),
                                 positions,
-                                rank: (3 + match_quality(verb, &query), index),
+                                rank: (3 + match_quality(verb, &query), rank),
+                                symbol_score: 0.,
                             })
                         })
                         .collect();
-                    this.receive(&cancelled, hits, true, window, cx);
+                    this.receive(&cancelled, hits, Batch::Complete, window, cx);
                 })
                 .log_err();
             }));
     }
 
     pub(super) fn search_index(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.check_scope(cx) {
+            return;
+        }
         let enabled = |tab| {
             self.tab == tab || (self.tab == Tab::All && !self.filters.disabled.contains(&tab))
         };
         let all_symbols = self.tab == Tab::Symbols;
-        let types = enabled(Tab::Classes) || all_symbols;
+        let classes = enabled(Tab::Classes);
+        let types = classes || all_symbols;
         let members = enabled(Tab::Symbols);
         let query = self.query.trim().to_owned();
         if (!types && !members)
@@ -231,114 +252,56 @@ impl SearchEverywhere {
             return;
         }
 
+        // A metadata change can invalidate LSP-only results while the
+        // search UI remains open. Resubmit once on the new root snapshot,
+        // never once per segment or on an ordinary editor repaint.
+        if self
+            .search
+            .server_versions
+            .as_ref()
+            .is_none_or(|versions| !versions.matches(self.index.read(cx)))
+        {
+            self.search_servers(&query, classes, members, window, cx);
+        }
         let index = self.index.read(cx);
-        let snapshot = index.snapshot();
-        let building = index.progress().building;
-        let include_ignored = self.filters.include_external;
-        let project = self.project.read(cx);
-        // A dirty document masks its entire on-disk version, including when the
-        // last declaration was removed. A clean open file is useful during warmup.
-        let mut excluded = collections::HashSet::default();
-        let overlays = self
-            .buffers
-            .iter()
-            .filter_map(|buffer| {
-                let path = buffer_path(buffer, cx)?;
-                excluded.insert(path.clone());
-                if !can_navigate(project, &path, include_ignored, cx)
-                    || buffer
-                        .read(cx)
-                        .file()
-                        .is_some_and(|file| file.disk_state().is_deleted() || file.is_private())
-                {
-                    return None;
-                }
-                Some((path, buffer.read(cx).snapshot()))
-            })
-            .collect::<Vec<_>>();
+        let snapshot = index.snapshot_with_documents(
+            self.documents
+                .values()
+                .filter_map(|(buffer, _)| buffer.upgrade()),
+            cx,
+        );
+        let versions = index.analysis_versions();
+        let building = self.symbol_progress(cx).building;
+        let include_ignored = self.include_external();
+        let scope = self.scope().cloned();
+        let allowed =
+            project::symbol_index::navigation_scope(self.project.read(cx), include_ignored, cx);
         let cancelled = self.search.cancelled.clone();
-        let max_results = self.limit();
-        let limit = if self.tab == Tab::All {
-            ALL_LIMIT
-        } else {
-            TAB_LIMIT
-        };
+        let limit = self.symbol_limit();
+        self.search.index_changed = false;
         self.search.index_generation += 1;
         let generation = self.search.index_generation;
         self.search.index_pending = true;
         self.search.index_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let (matches, live) = cx
+            let matches = cx
                 .background_spawn({
                     let cancelled = cancelled.clone();
                     let query = query.clone();
                     async move {
-                        let matches = snapshot.search(
+                        snapshot.search(
                             SymbolQuery {
                                 text: &query,
                                 types,
                                 members,
                                 include_ignored,
                                 limit,
-                                excluded: &excluded,
+                                excluded: &Default::default(),
                             },
                             &cancelled,
-                        );
-                        let (qualifier, leaf) = SymbolQuery::parts(&query);
-                        let mut live = Vec::new();
-                        for (path, snapshot) in overlays {
-                            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
-                                break;
-                            }
-                            let Some(declarations) =
-                                language::buffer_declarations(&snapshot, path.path.as_std_path())
-                                    .log_err()
-                            else {
-                                continue;
-                            };
-                            let source = snapshot.text();
-                            for declaration in declarations {
-                                let is_type = language::is_type_declaration(declaration.kind);
-                                if (is_type && !types)
-                                    || (!is_type && !members)
-                                    || !SymbolQuery::matches_container(
-                                        qualifier,
-                                        &declaration.container,
-                                        &path.path,
-                                    )
-                                {
-                                    continue;
-                                }
-                                let symbol = IndexedSymbol {
-                                    path: path.clone(),
-                                    point: snapshot.offset_to_point_utf16(declaration.range.start),
-                                    name: declaration.name.into(),
-                                    container: declaration.container.into(),
-                                    kind: declaration.kind,
-                                    signature: project::symbol_index::signature(
-                                        &source,
-                                        &declaration.range,
-                                        declaration.kind,
-                                    ),
-                                    range: declaration.range,
-                                };
-                                live.push(Hit {
-                                    tab: if is_type && !all_symbols {
-                                        Tab::Classes
-                                    } else {
-                                        Tab::Symbols
-                                    },
-                                    title: symbol.name.clone(),
-                                    location: SharedString::default(),
-                                    detail: SharedString::default(),
-                                    positions: vec![],
-                                    target: Target::Indexed(symbol),
-                                    rank: (0, 0),
-                                });
-                            }
-                        }
-                        (
-                            matches,
-                            match_symbol_hits(live, leaf, max_results, &cancelled),
+                            |path| {
+                                scope.as_ref().is_none_or(|scope| scope.contains(path))
+                                    && allowed(path)
+                            },
                         )
                     }
                 })
@@ -347,40 +310,50 @@ impl SearchEverywhere {
                 .update_in(cx, |this, window, cx| {
                     if !Arc::ptr_eq(&this.search.cancelled, &cancelled)
                         || this.search.index_generation != generation
+                        || !this.check_scope(cx)
                     {
                         return;
                     }
                     let project = this.project.read(cx);
+                    // A query can finish under different settings. Capture the
+                    // current rules once for this synchronous update, instead of
+                    // repeatedly walking the same settings for every ancestor.
+                    let allowed =
+                        project::symbol_index::navigation_scope(project, include_ignored, cx);
                     let (_, leaf) = SymbolQuery::parts(&query);
-                    let live = live.into_iter().filter_map(|hit| {
-                        let Target::Indexed(symbol) = hit.target else {
-                            return None;
-                        };
-                        indexed_hit(project, symbol, hit.positions, hit.rank, hit.tab, cx)
-                    });
-                    let indexed =
-                        matches
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(ordinal, matched)| {
-                                let symbol = matched.symbol;
-                                let tab =
-                                    if !all_symbols && language::is_type_declaration(symbol.kind) {
-                                        Tab::Classes
-                                    } else {
-                                        Tab::Symbols
-                                    };
-                                if !can_navigate(project, &symbol.path, include_ignored, cx) {
-                                    return None;
-                                }
-                                let rank = (2 + match_quality(&symbol.name, leaf), ordinal);
-                                indexed_hit(project, symbol, matched.positions, rank, tab, cx)
-                            });
-                    let mut hits = live.chain(indexed).collect::<Vec<_>>();
-                    hits.sort_by_key(|hit| hit.rank);
-                    hits.truncate(limit);
-                    this.search.index_pending = building;
-                    this.merge(hits, true, window, cx);
+                    let hits = matches
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(ordinal, matched)| {
+                            if !matched.is_current(project, cx)
+                                || this
+                                    .scope()
+                                    .is_some_and(|scope| !scope.contains(&matched.symbol.path))
+                                || !allowed(&matched.symbol.path)
+                            {
+                                return None;
+                            }
+                            let tab = if !all_symbols
+                                && language::is_type_declaration(matched.symbol.kind)
+                            {
+                                Tab::Classes
+                            } else {
+                                Tab::Symbols
+                            };
+                            let rank = (
+                                2 + SymbolQuery::name_quality(&matched.symbol.name, leaf),
+                                ordinal,
+                            );
+                            indexed_hit(project, &versions, matched, rank, tab, cx)
+                        })
+                        .collect();
+                    this.search.index_task.take();
+                    let changed = std::mem::take(&mut this.search.index_changed);
+                    this.search.index_pending = building || changed;
+                    this.merge(hits, Batch::Index, window, cx);
+                    if changed && Arc::ptr_eq(&this.search.cancelled, &cancelled) {
+                        this.search_index(window, cx);
+                    }
                 })
                 .is_err()
             {
@@ -390,7 +363,7 @@ impl SearchEverywhere {
         cx.notify();
     }
 
-    pub(super) fn search_symbols(
+    fn search_servers(
         &mut self,
         query: &str,
         classes: bool,
@@ -398,79 +371,102 @@ impl SearchEverywhere {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.index.read(cx).prioritize(query);
-        self.search_index(window, cx);
         let project = self.project.clone();
-        let include_external = self.filters.include_external;
+        let versions = self.index.read(cx).analysis_versions();
+        self.search.server_versions = Some(versions.clone());
+        // A shared server may still report files from a removed root on a
+        // *new* request. Keep this boundary until the picker is dismissed.
+        if project.read(cx).is_local() {
+            Arc::make_mut(&mut self.known_roots).extend(
+                project
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .map(|tree| tree.read(cx).abs_path()),
+            );
+        }
+        let known_roots = self.known_roots.clone();
+        let include_external = self.include_external();
+        let scope = self.scope().cloned();
         let cancelled = self.search.cancelled.clone();
-        let max_results = self.limit();
         let query = query.to_owned();
         let all_symbols = self.tab == Tab::Symbols;
         let members = symbols;
-        self.search
-            .tasks
-            .push(cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor().timer(SYMBOL_DELAY).await;
-                let symbols = project
-                    .update(cx, |project, cx| project.symbols(&query, cx))
-                    .await;
-                let symbols = match symbols {
-                    Ok(symbols) => symbols,
-                    Err(error) => {
-                        this.update_in(cx, |this, window, cx| {
-                            if Arc::ptr_eq(&this.search.cancelled, &cancelled) {
-                                this.error = Some(error.to_string().into());
-                                this.receive(&cancelled, vec![], true, window, cx);
-                            }
-                        })
-                        .log_err();
-                        return;
-                    }
-                };
-                let (qualifier, leaf) = SymbolQuery::parts(&query);
-                let hits = project.read_with(cx, |project, cx| {
-                    symbols
-                        .into_iter()
-                        .filter_map(|symbol| {
-                            let is_type = language::is_type_declaration(symbol.kind);
-                            let tab = if is_type && classes {
-                                Tab::Classes
-                            } else if all_symbols || (members && !is_type) {
-                                Tab::Symbols
-                            } else {
-                                return None;
-                            };
-                            if let SymbolLocation::InProject(path) = &symbol.path {
-                                if project
-                                    .get_open_buffer(path, cx)
-                                    .is_some_and(|buffer| buffer.read(cx).is_dirty())
-                                {
-                                    return None;
-                                }
-                                if let Some(container) = symbol.container_name.as_deref()
-                                    && !SymbolQuery::matches_container(
-                                        qualifier, container, &path.path,
-                                    )
-                                {
-                                    return None;
-                                }
-                            }
-                            language_hit(project, symbol, tab, include_external, cx)
-                        })
-                        .collect()
-                });
-                let filter = leaf.to_owned();
-                let matches = cx
-                    .background_spawn({
-                        let cancelled = cancelled.clone();
-                        async move { match_symbol_hits(hits, &filter, max_results, &cancelled) }
+        self.search.server_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(SYMBOL_DELAY).await;
+            let symbols = project
+                .update(cx, |project, cx| project.symbols(&query, cx))
+                .await;
+            let symbols = match symbols {
+                Ok(symbols) => symbols,
+                Err(error) => {
+                    this.update_in(cx, |this, window, cx| {
+                        if Arc::ptr_eq(&this.search.cancelled, &cancelled) {
+                            this.search.server_task.take();
+                            this.error = Some(error.to_string().into());
+                            this.receive(&cancelled, vec![], Batch::Server, window, cx);
+                        }
                     })
-                    .await;
-                this.update_in(cx, |this, window, cx| {
-                    this.receive(&cancelled, matches, true, window, cx)
+                    .log_err();
+                    return;
+                }
+            };
+            let (qualifier, leaf) = SymbolQuery::parts(&query);
+            let hits = project.read_with(cx, |project, cx| {
+                if scope
+                    .as_ref()
+                    .is_some_and(|scope| !scope.current(project, cx))
+                {
+                    return Vec::new();
+                }
+                symbols
+                    .into_iter()
+                    .filter_map(|symbol| {
+                        if scope.as_ref().is_some_and(|scope| !scope.accepts(&symbol)) {
+                            return None;
+                        }
+                        let is_type = language::is_type_declaration(symbol.kind);
+                        let tab = if is_type && classes {
+                            Tab::Classes
+                        } else if all_symbols || (members && !is_type) {
+                            Tab::Symbols
+                        } else {
+                            return None;
+                        };
+                        if let SymbolLocation::InProject(path) = &symbol.path {
+                            if project
+                                .get_open_buffer(path, cx)
+                                .is_some_and(|buffer| buffer.read(cx).is_dirty())
+                            {
+                                return None;
+                            }
+                            if let Some(container) = symbol.container_name.as_deref()
+                                && !SymbolQuery::matches_container(qualifier, container, &path.path)
+                            {
+                                return None;
+                            }
+                        }
+                        if super::was_project_file(&symbol, &known_roots, project, cx) {
+                            return None;
+                        }
+                        language_hit(project, &versions, symbol, tab, include_external, cx)
+                    })
+                    .collect()
+            });
+            let filter = leaf.to_owned();
+            let matches = cx
+                .background_spawn({
+                    let cancelled = cancelled.clone();
+                    async move { match_symbol_hits(hits, &filter, &cancelled) }
                 })
-                .log_err();
-            }));
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if Arc::ptr_eq(&this.search.cancelled, &cancelled) {
+                    this.search.server_task.take();
+                    this.receive(&cancelled, matches, Batch::Server, window, cx);
+                }
+            })
+            .log_err();
+        }));
     }
 
     pub(super) fn search_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -560,7 +556,7 @@ impl SearchEverywhere {
                     if !hits.is_empty()
                         && this
                             .update_in(cx, |this, window, cx| {
-                                this.receive(&cancelled, hits, false, window, cx);
+                                this.receive(&cancelled, hits, Batch::Text, window, cx);
                             })
                             .is_err()
                     {
@@ -573,7 +569,7 @@ impl SearchEverywhere {
                 this.update_in(cx, |this, window, cx| {
                     if Arc::ptr_eq(&this.search.cancelled, &cancelled) {
                         this.truncated = truncated || search.incomplete();
-                        this.receive(&cancelled, Vec::new(), true, window, cx);
+                        this.receive(&cancelled, Vec::new(), Batch::Complete, window, cx);
                     }
                 })
                 .log_err();
@@ -617,6 +613,7 @@ fn file_hit(
         positions,
         target: Target::File(path),
         rank,
+        symbol_score: 0.,
     })
 }
 
@@ -653,12 +650,17 @@ fn buffer_path(buffer: &Entity<Buffer>, cx: &App) -> Option<ProjectPath> {
 
 fn indexed_hit(
     project: &Project,
-    symbol: IndexedSymbol,
-    positions: Vec<usize>,
+    versions: &AnalysisVersions,
+    mut matched: SymbolMatch,
     rank: (u8, usize),
     tab: Tab,
     cx: &App,
 ) -> Option<Hit> {
+    let symbol_score = matched.score();
+    let symbol = &matched.symbol;
+    if !versions.is_current(symbol.path.worktree_id, project, cx) {
+        return None;
+    }
     let path = symbol.path.path.display(project.path_style(cx));
     let line = symbol.point.row.saturating_add(1);
     let column = symbol.point.column.saturating_add(1);
@@ -673,19 +675,24 @@ fn indexed_hit(
         title: symbol.name.clone(),
         detail: detail.into(),
         location: location.into(),
-        positions,
-        target: Target::Indexed(symbol),
+        positions: std::mem::take(&mut matched.positions),
+        target: Target::Indexed(Arc::new(matched), versions.clone()),
         rank,
+        symbol_score,
     })
 }
 
 fn language_hit(
     project: &Project,
+    versions: &AnalysisVersions,
     symbol: Symbol,
     tab: Tab,
     include_external: bool,
     cx: &App,
 ) -> Option<Hit> {
+    if !versions.is_current_symbol(&symbol, project, cx) {
+        return None;
+    }
     let (detail, location) = match &symbol.path {
         SymbolLocation::InProject(path) => {
             if !can_navigate(project, path, include_external, cx) {
@@ -711,21 +718,22 @@ fn language_hit(
         None
     };
     let line = symbol.range.start.0.row.saturating_add(1);
+    let column = symbol.range.start.0.column.saturating_add(1);
     Some(Hit {
         tab,
         title: symbol.label.filter_text().to_owned().into(),
-        detail: format!("{detail}:{line}").into(),
+        detail: format!("{detail}:{line}:{column}").into(),
         location: format!("{location}:{line}").into(),
         positions: vec![],
-        target: Target::Symbol(Arc::new(symbol), revision),
+        target: Target::Symbol(Arc::new(symbol), revision, versions.clone()),
         rank: (0, 0),
+        symbol_score: 0.,
     })
 }
 
 fn match_symbol_hits(
     hits: Vec<Hit>,
     filter: &str,
-    max_results: MaxResults,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Vec<Hit> {
     let candidates = hits
@@ -734,11 +742,11 @@ fn match_symbol_hits(
         .map(|(index, hit)| StringMatchCandidate::new(index, hit.title.clone()))
         .collect::<Vec<_>>();
     let mut hits = hits.into_iter().map(Some).collect::<Vec<_>>();
-    match_strings(
+    let mut ranked = match_strings(
         &candidates,
         filter,
         StringMatchOptions {
-            max_results,
+            case: fuzzy_nucleo::Case::Ignore,
             cancel_flag: Some(cancelled),
             ..Default::default()
         },
@@ -747,11 +755,40 @@ fn match_symbol_hits(
     .enumerate()
     .filter_map(|(index, matched)| {
         let mut hit = hits.get_mut(matched.candidate_id)?.take()?;
+        hit.symbol_score = matched.score;
         hit.positions = matched.positions;
-        hit.rank = (2 + match_quality(&hit.title, filter), index);
+        hit.rank = (2 + SymbolQuery::name_quality(&hit.title, filter), index);
         Some(hit)
     })
-    .collect()
+    .collect::<Vec<_>>();
+    ranked.sort_by(Hit::compare_symbols);
+    ranked
+}
+
+#[cfg(test)]
+#[test]
+fn language_symbol_acronym_survives_the_matcher_limit() {
+    let hits = (0..340)
+        .map(|ordinal| format!("Abacus{ordinal}"))
+        .chain(std::iter::once("AccountBalance".to_owned()))
+        .enumerate()
+        .map(|(ordinal, title)| Hit {
+            tab: Tab::Classes,
+            title: title.into(),
+            detail: SharedString::default(),
+            location: SharedString::default(),
+            positions: Vec::new(),
+            target: Target::Action(ordinal),
+            rank: (0, 0),
+            symbol_score: 0.,
+        })
+        .collect();
+    let matched = match_symbol_hits(hits, "AB", &Default::default());
+    assert!(
+        matched
+            .first()
+            .is_some_and(|hit| hit.title == "AccountBalance")
+    );
 }
 
 fn text_hit(
@@ -800,5 +837,6 @@ fn text_hit(
             range,
         },
         rank: (10, index),
+        symbol_score: 0.,
     }
 }

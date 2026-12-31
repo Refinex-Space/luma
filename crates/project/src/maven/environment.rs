@@ -25,39 +25,93 @@ pub struct PreviewInput {
     variables: HashMap<String, String>,
 }
 
+fn preview_variables(
+    project: &crate::Project,
+    root: &Arc<Path>,
+    cx: &App,
+) -> HashMap<String, String> {
+    let cached = project
+        .environment()
+        .read(cx)
+        .cached_local_environment(root.clone());
+    [
+        "MAVEN_HOME",
+        "M2_HOME",
+        "JAVA_HOME",
+        "PATH",
+        "MAVEN_USER_HOME",
+        "MVNW_REPOURL",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        let value = cached?.get(key)?;
+        // Only presence matters for deciding whether an offline Wrapper is usable.
+        Some((
+            key.to_owned(),
+            if key == "MVNW_REPOURL" {
+                String::new()
+            } else {
+                value.clone()
+            },
+        ))
+    })
+    .collect()
+}
+
+impl crate::Project {
+    /// Inspect a known POM without creating a MavenStore. Initial discovery can
+    /// schedule builds, so an unopened reactor must be previewable without it.
+    pub fn maven_preview_input(
+        &self,
+        tree: crate::WorktreeId,
+        directory: &Path,
+        cx: &App,
+    ) -> Option<PreviewInput> {
+        let target = super::ReloadTarget::capture(self, tree, directory, cx).ok()?;
+        if let Some(store) = self.maven_store() {
+            let model = store.read(cx);
+            if !model.enabled() || model.excluded(directory) || model.members.contains(directory) {
+                return None;
+            }
+            if let Some(reactor) = model.get(directory) {
+                if reactor.status == super::MavenStatus::Restricted || reactor.worktree != tree {
+                    return None;
+                }
+                return model.reactor_preview(self, target.root, directory, cx);
+            }
+        }
+        let mut config = super::user_config(cx);
+        let local = super::project_options(tree, directory, &target.root, cx);
+        super::apply_build_options(&mut config, &local);
+        Some(PreviewInput {
+            variables: preview_variables(self, &target.root, cx),
+            root: target.root,
+            directory: directory.to_owned(),
+            config,
+            java: crate::java_runtime::jdk_settings(cx),
+            excluded: self.local_java_roots(cx),
+            revision: (0, 0),
+        })
+    }
+}
+
 impl MavenStore {
     pub fn preview_input(&self, directory: &Path, cx: &mut App) -> Option<PreviewInput> {
         let tree = self.authorized_tree(directory, cx)?;
         let root = tree.read(cx).abs_path();
-        let reactor = self.get(directory)?;
         let project = self.project.upgrade()?;
-        let project = project.read(cx);
-        let cached = project
-            .environment()
-            .read(cx)
-            .cached_local_environment(root.clone());
-        let variables = [
-            "MAVEN_HOME",
-            "M2_HOME",
-            "JAVA_HOME",
-            "PATH",
-            "MAVEN_USER_HOME",
-            "MVNW_REPOURL",
-        ]
-        .into_iter()
-        .filter_map(|key| {
-            let value = cached?.get(key)?;
-            // Only presence matters for deciding whether an offline Wrapper is usable.
-            Some((
-                key.to_owned(),
-                if key == "MVNW_REPOURL" {
-                    String::new()
-                } else {
-                    value.clone()
-                },
-            ))
-        })
-        .collect();
+        self.reactor_preview(project.read(cx), root, directory, cx)
+    }
+
+    fn reactor_preview(
+        &self,
+        project: &crate::Project,
+        root: Arc<Path>,
+        directory: &Path,
+        cx: &App,
+    ) -> Option<PreviewInput> {
+        let reactor = self.get(directory)?;
+        let variables = preview_variables(project, &root, cx);
         let mut config = reactor.execution_config(&self.config);
         config.offline = Some(reactor.offline);
         Some(PreviewInput {

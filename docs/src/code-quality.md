@@ -9,6 +9,12 @@ Use **Code Quality** in the bottom dock or search for **Code Quality: Toggle Foc
 - **Analyze** offers the current file, open files, current file’s directory or workspace. The directory action uses the active file’s parent. For a module rooted there, it includes nested files. Scans are bounded. Cancel stops pending work and the engine. Previously completed results may remain. Use **Restart Analyzer** to discard results and recheck open files.
 - When an analyzer supplies a fix, inspect the proposed edits in the panel or use **Show Code Actions** in the editor. Applying it modifies the buffer. Review before saving. One undo restores a multi-edit fix. If the file has changed, open it and reanalyze first. Only fixes confined to the analyzed file are offered.
 
+## Configure analysis
+
+Open [Settings](./configuring-zed.md), select **User** or the project folder, and go to **Languages & Tools → Code Quality**. Use **Languages** for lowercase extensions such as `java`, and **Excluded Files** for file patterns.
+
+To change a rule, open **Rule Overrides** and enter its key, such as `java:S1128`. Choose **Enabled**, **Disabled** or **Inherit**. If the rule has parameters, add each name once. Confirm the rule, then choose **Apply** in Settings.
+
 ## Java inspections {#java-inspections}
 
 Open a Java file in a trusted local folder. Right-click and choose **Java Inspections**, select **Java** in the Code Quality panel, or run `java::OpenInspections`. The list combines the compiler diagnostics published by JDT LS with the offline SonarLint findings. A shared or restricted workspace pauses this view. The regular editor continues to show its language server diagnostics.
@@ -37,7 +43,7 @@ An unused declaration warning can miss indirect access through dependency inject
 
 ## Java quality and security {#java-quality-review}
 
-Open **Java Inspections → Inspect → Java Quality and Security**, or run `code_quality::ShowJavaQuality` from the command palette. Use a trusted local workspace that is not shared. Opening the view displays available diagnostics. It does not run a build or download an advisory database.
+Open **Java Inspections → Inspect → Java Quality and Security**, or run `code_quality::ShowJavaQuality` from **Find Action**. Use a trusted local workspace that is not shared. Opening the view displays available diagnostics. It does not run a build or download an advisory database.
 
 - **Scan** combines JDT LS diagnostics, local SonarLint results and build reports. The optional sensitive literal check examines saved Java files, Gradle build scripts and Spring application or bootstrap configuration. It highlights the key and withholds the value. Review these candidates locally before committing.
 - **Import report** reads one XML or JSON file in the worktree. Import additional reports to compare analyzers. **Refresh** rereads reports and **Cancel** stops work in progress. Regenerate build reports after changing source or dependencies.
@@ -52,7 +58,7 @@ Open **Java Inspections → Inspect → Java Quality and Security**, or run `cod
 | Checkstyle             | XML, typically `target/checkstyle-result.xml`                           |
 | OWASP Dependency-Check | JSON report schema 1.1, typically `target/dependency-check-report.json` |
 
-A scan checks conventional Maven and Gradle report locations. Use the following user or project settings to replace discovery with paths relative to the worktree. An empty list disables discovery and keeps manual imports available. Turn off **Check for Sensitive Literals** to skip Luma's extra check.
+A scan checks conventional Maven and Gradle report locations. In **Java Build Reports**, enter paths to XML or JSON files relative to the worktree, or select **Disable Discovery** to skip the search. An empty list disables discovery and keeps manual imports available. Turn off **Check for Sensitive Literals** to skip Luma's extra check.
 
 ```json [settings]
 {
@@ -150,7 +156,7 @@ If you see no findings, check workspace trust, file type, scan coverage, active 
 
 打开受信任的本地项目目录，再打开受支持的文件。完整安装包默认按需启动分析，无需登录、联网或另装 Java 和 Node。Luma 独立集成 SonarSource 组件，未获得官方认证。单文件窗口请先打开所属目录。受限、共享和远程项目暂停检查。
 
-从底部停靠栏打开 **Code Quality**，或在命令面板搜索 **Code Quality: Toggle Focus**。选择问题可读本地规则说明、示例、影响和关联位置，回车或双击跳转。支持搜索，并按严重程度、规则和分析器来源过滤。**Analyzed Files** 只统计本工作区已分析的文件。**Current File** 只看当前文件。**Analyze** 可检查当前文件、打开的文件、当前文件所在目录、指定文件或模块目录、整个工作区，支持取消和重启。
+从底部停靠栏打开 **Code Quality**，或在「查找操作」中搜索 **Code Quality: Toggle Focus**。选择问题可读本地规则说明、示例、影响和关联位置，回车或双击跳转。支持搜索，并按严重程度、规则和分析器来源过滤。**Analyzed Files** 只统计本工作区已分析的文件。**Current File** 只看当前文件。**Analyze** 可检查当前文件、打开的文件、当前文件所在目录、指定文件或模块目录、整个工作区，支持取消和重启。
 
 有官方修复时可从详情预览修改，也可用编辑器代码操作。修复只作用于当前文件，一次撤销恢复同一修复的全部修改。文件有变化时请重新分析。不要把零命中理解为完整项目已通过 CI。
 

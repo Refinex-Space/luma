@@ -1,23 +1,28 @@
-use collections::HashMap;
+use std::sync::Arc;
+
+use crate::ActionName;
 use editor::{CompletionProvider, Editor};
 use fuzzy::StringMatchCandidate;
-use gpui::{Context, Entity, SharedString, Window};
-use language::{self, ToOffset};
+use gpui::{Context, Entity, Window};
 use project::{self, CompletionDisplayOptions};
 
 pub struct ActionCompletionProvider {
-    action_names: Vec<&'static str>,
-    humanized_names: HashMap<&'static str, SharedString>,
+    action_names: Arc<[&'static str]>,
+    candidates: Arc<[StringMatchCandidate]>,
 }
 
 impl ActionCompletionProvider {
-    pub fn new(
-        action_names: Vec<&'static str>,
-        humanized_names: HashMap<&'static str, SharedString>,
-    ) -> Self {
+    pub fn new(action_names: Vec<&'static str>, chinese: bool) -> Self {
+        let candidates = action_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                StringMatchCandidate::new(index, &ActionName::new(name, chinese).searchable)
+            })
+            .collect();
         Self {
-            action_names,
-            humanized_names,
+            action_names: action_names.into(),
+            candidates,
         }
     }
 }
@@ -32,45 +37,18 @@ impl CompletionProvider for ActionCompletionProvider {
         cx: &mut Context<Editor>,
     ) -> gpui::Task<anyhow::Result<Vec<project::CompletionResponse>>> {
         let buffer = buffer.read(cx);
-        let mut count_back = 0;
-
-        for char in buffer.reversed_chars_at(buffer_position) {
-            if char.is_ascii_alphanumeric() || char == '_' || char == ':' {
-                count_back += 1;
-            } else {
-                break;
-            }
-        }
-
-        let start_anchor = buffer.anchor_before(
-            buffer_position
-                .to_offset(&buffer)
-                .saturating_sub(count_back),
-        );
-
-        let replace_range = start_anchor..buffer_position;
-        let snapshot = buffer.text_snapshot();
-        let query: String = snapshot.text_for_range(replace_range.clone()).collect();
-        let normalized_query = command_palette::normalize_action_query(&query);
-
-        let candidates: Vec<StringMatchCandidate> = self
-            .action_names
-            .iter()
-            .enumerate()
-            .map(|(ix, &name)| {
-                let humanized = self
-                    .humanized_names
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_else(|| name.into());
-                StringMatchCandidate::new(ix, &humanized)
-            })
+        // The field holds one action ID. Replacing only the last word would
+        // leave a translated prefix or a second half of a partially edited ID.
+        let replace_range = buffer.anchor_before(0)..buffer.anchor_after(buffer.len());
+        let query: String = buffer
+            .text_snapshot()
+            .text_for_range(replace_range.start..buffer_position)
             .collect();
-
+        let normalized_query = command_palette::normalize_action_query(&query);
+        let candidates = self.candidates.clone();
         let executor = cx.background_executor().clone();
         let executor_for_fuzzy = executor.clone();
         let action_names = self.action_names.clone();
-        let humanized_names = self.humanized_names.clone();
 
         executor.spawn(async move {
             let matches = fuzzy::match_strings(
@@ -78,25 +56,19 @@ impl CompletionProvider for ActionCompletionProvider {
                 &normalized_query,
                 true,
                 true,
-                action_names.len(),
+                50,
                 &Default::default(),
                 executor_for_fuzzy,
             )
             .await;
 
             let completions: Vec<project::Completion> = matches
-                .iter()
-                .take(50)
-                .map(|m| {
-                    let action_name = action_names[m.candidate_id];
-                    let humanized = humanized_names
-                        .get(action_name)
-                        .cloned()
-                        .unwrap_or_else(|| action_name.into());
-
-                    project::Completion {
+                .into_iter()
+                .filter_map(|matched| {
+                    let action_name = action_names.get(matched.candidate_id)?;
+                    Some(project::Completion {
                         replace_range: replace_range.clone(),
-                        label: language::CodeLabel::plain(humanized.to_string(), None),
+                        label: language::CodeLabel::plain(matched.string, None),
                         new_text: action_name.to_string(),
                         documentation: None,
                         source: project::CompletionSource::Custom,
@@ -107,7 +79,7 @@ impl CompletionProvider for ActionCompletionProvider {
                         insert_text_mode: None,
                         confirm: None,
                         group: None,
-                    }
+                    })
                 })
                 .collect();
 
@@ -130,7 +102,7 @@ impl CompletionProvider for ActionCompletionProvider {
         _cx: &mut Context<Editor>,
     ) -> bool {
         text.chars().last().is_some_and(|last_char| {
-            last_char.is_ascii_alphanumeric() || last_char == '_' || last_char == ':'
+            last_char.is_alphanumeric() || matches!(last_char, '_' | ':' | '：')
         })
     }
 }

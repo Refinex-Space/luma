@@ -12,6 +12,7 @@ use language::{
 use project::{
     LanguageServerProgress, LspStoreEvent, ProgressToken, Project, ProjectEnvironmentEvent,
     git_store::{GitStoreEvent, Repository},
+    symbol_index::{RootIndexState, RootProgress, SymbolIndex},
 };
 use smallvec::SmallVec;
 use std::{
@@ -21,11 +22,12 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use ui::{ContextMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
+use ui::{ContextMenu, ContextMenuEntry, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 use util::truncate_and_trailoff;
 use workspace::{StatusItemView, Workspace, item::ItemHandle};
 
 const GIT_OPERATION_DELAY: Duration = Duration::from_millis(0);
+const SYMBOL_ACTIVITY_DELAY: Duration = Duration::from_millis(400);
 pub const DEFERRED_SCAN_MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 actions!(
@@ -49,6 +51,15 @@ pub struct ActivityIndicator {
     context_menu_handle: PopoverMenuHandle<ContextMenu>,
     fs_jobs: Vec<fs::JobInfo>,
     deferred_scan_message: DeferredScanMessage,
+    symbols: Option<SymbolActivity>,
+}
+
+struct SymbolActivity {
+    index: Entity<SymbolIndex>,
+    menu: PopoverMenuHandle<ContextMenu>,
+    focus: gpui::FocusHandle,
+    delay: Option<Task<()>>,
+    visible: bool,
 }
 
 #[derive(Default)]
@@ -229,14 +240,30 @@ impl ActivityIndicator {
             )
             .detach();
 
+            let symbols = project.read(cx).is_local().then(|| {
+                let index = SymbolIndex::shared(project.clone(), cx);
+                cx.observe(&index, |this, _, cx| this.update_symbol_activity(cx))
+                    .detach();
+                let focus = cx.focus_handle().tab_index(0).tab_stop(true);
+                cx.on_blur(&focus, window, |_, _, cx| cx.notify()).detach();
+                SymbolActivity {
+                    index,
+                    menu: PopoverMenuHandle::default(),
+                    focus,
+                    delay: None,
+                    visible: false,
+                }
+            });
             let mut this = Self {
                 statuses: Vec::new(),
                 project: project.clone(),
                 context_menu_handle: PopoverMenuHandle::default(),
                 fs_jobs: Vec::new(),
                 deferred_scan_message: DeferredScanMessage::default(),
+                symbols,
             };
             this.update_deferred_scan_status(cx);
+            this.update_symbol_activity(cx);
             this
         });
 
@@ -349,6 +376,41 @@ impl ActivityIndicator {
 
     fn pending_environment_error<'a>(&'a self, cx: &'a App) -> Option<&'a String> {
         self.project.read(cx).peek_environment_error(cx)
+    }
+
+    fn update_symbol_activity(&mut self, cx: &mut Context<Self>) {
+        let Some(symbols) = self.symbols.as_mut() else {
+            return;
+        };
+        let roots = symbols.index.read(cx).roots();
+        let complete = roots.iter().all(|root| root.state == RootIndexState::Ready);
+        if !complete
+            && !symbols.visible
+            && roots
+                .iter()
+                .all(|root| root.progress.building || root.state == RootIndexState::Ready)
+        {
+            // A burst of edits can replace a scan several times. Delay the first
+            // appearance only, without postponing it on every progress update.
+            if symbols.delay.is_none() {
+                symbols.delay = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SYMBOL_ACTIVITY_DELAY).await;
+                    if let Some(this) = this.upgrade() {
+                        this.update(cx, |this, cx| {
+                            if let Some(symbols) = this.symbols.as_mut() {
+                                symbols.visible = true;
+                                symbols.delay = None;
+                                cx.notify();
+                            }
+                        });
+                    }
+                }));
+            }
+            return;
+        }
+        symbols.delay = None;
+        symbols.visible = !complete;
+        cx.notify();
     }
 
     fn update_deferred_scan_status(&mut self, cx: &mut Context<Self>) {
@@ -728,18 +790,251 @@ impl ActivityIndicator {
     }
 }
 
+impl SymbolActivity {
+    fn render(
+        &self,
+        project: Entity<Project>,
+        compact: bool,
+        window: &Window,
+        cx: &App,
+    ) -> Option<impl IntoElement + use<>> {
+        // A keyboard user's trigger must still be there when the popover
+        // restores focus after the last root finishes.
+        if !self.visible && !self.menu.is_deployed() && !self.focus.is_focused(window) {
+            return None;
+        }
+        let roots = self.index.read(cx).roots();
+        let first = roots.first()?;
+        let ready = roots
+            .iter()
+            .filter(|root| root.state == RootIndexState::Ready)
+            .count();
+        let total = roots.len();
+        let building = roots.iter().any(|root| root.progress.building);
+        let value = if total > 1 {
+            ui::t("{ready}/{total} roots indexed")
+                .replace("{ready}", &ready.to_string())
+                .replace("{total}", &total.to_string())
+        } else if building {
+            let progress = first.progress;
+            let done = progress.parsed + progress.reused + progress.skipped;
+            if done < progress.total {
+                ui::t("Indexing symbols {done}/{total}")
+                    .replace("{done}", &done.to_string())
+                    .replace("{total}", &progress.total.to_string())
+            } else {
+                ui::t("Indexing symbols…").to_owned()
+            }
+        } else {
+            format!("{} · {}", ui::t("Symbols"), Self::state_label(first.state))
+        };
+        let label = if total > 1 {
+            format!("{} {ready}/{total}", ui::t("Symbols"))
+        } else if compact {
+            ui::t("Symbols").to_owned()
+        } else {
+            value.clone()
+        };
+        let index = self.index.clone();
+        let button = Button::new("symbol-index-trigger", label)
+            .track_focus(&self.focus)
+            .aria_label(ui::t("Local symbol index"))
+            .aria_value(value.clone())
+            .aria_expanded(self.menu.is_deployed())
+            .label_size(LabelSize::Small)
+            .loading(building)
+            .start_icon(
+                Icon::new(if ready == total {
+                    IconName::Check
+                } else {
+                    IconName::Warning
+                })
+                .size(IconSize::Small)
+                .color(if ready == total {
+                    Color::Muted
+                } else {
+                    Color::Warning
+                }),
+            );
+        Some(
+            div().debug_selector(|| "status-symbol-index".into()).child(
+                PopoverMenu::new("symbol-index-menu")
+                    .with_handle(self.menu.clone())
+                    .trigger_with_tooltip(
+                        button,
+                        Tooltip::text(format!("{} · {value}", ui::t("Local symbol index"))),
+                    )
+                    .anchor(gpui::Anchor::BottomRight)
+                    .menu(move |window, cx| Self::menu(&project, &index, window, cx)),
+            ),
+        )
+    }
+
+    fn state_label(state: RootIndexState) -> &'static str {
+        match state {
+            RootIndexState::Scanning => ui::t("Scanning"),
+            RootIndexState::Partial => ui::t("Partial results"),
+            RootIndexState::Ready => ui::t("Ready"),
+            RootIndexState::Failed => ui::t("Failed"),
+            RootIndexState::Cancelled => ui::t("Cancelled"),
+        }
+    }
+
+    fn menu(
+        project: &Entity<Project>,
+        index: &Entity<SymbolIndex>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Entity<ContextMenu>> {
+        let opened = index.read(cx).roots();
+        if opened.is_empty() {
+            return None;
+        }
+        let menu = ContextMenu::build_persistent(window, cx, {
+            let project = project.clone();
+            let index = index.clone();
+            move |menu, _, cx| {
+                let mut menu = menu
+                    .keep_open_on_confirm(false)
+                    .header(ui::t("Local symbol index"));
+                let mut names = HashSet::new();
+                for root in index.read(cx).roots() {
+                    let Some(tree) = project.read(cx).worktree_for_id(root.worktree_id, cx) else {
+                        continue;
+                    };
+                    let tree = tree.read(cx);
+                    if !tree.is_visible() || !tree.is_local() {
+                        continue;
+                    }
+                    let mut name = tree
+                        .root_entry()
+                        .filter(|entry| {
+                            entry.is_dir()
+                                && !entry.is_private
+                                && !entry.is_ignored
+                                && !entry.is_external
+                        })
+                        .and_then(|_| tree.root_name().file_name())
+                        .filter(|name| !name.chars().any(char::is_control))
+                        .map(|name| truncate_and_trailoff(name, 22))
+                        .unwrap_or_else(|| {
+                            ui::t("Root {id}").replace("{id}", &root.worktree_id.to_string())
+                        });
+                    if !names.insert(name.clone()) {
+                        name = format!("{name} #{}", root.worktree_id);
+                    }
+                    menu = Self::add_root(menu, name, root, &index);
+                }
+                menu
+            }
+        });
+        menu.update(cx, |_, cx| {
+            cx.observe_in(index, window, move |menu, index, window, cx| {
+                // Preserve the target under a pressed pointer or a keyboard
+                // selection. Never rebind a row to a replacement scan.
+                let target = |root: &RootProgress| {
+                    (root.worktree_id, root.generation, root.progress.building)
+                };
+                if index
+                    .read(cx)
+                    .roots()
+                    .iter()
+                    .map(target)
+                    .eq(opened.iter().map(target))
+                {
+                    menu.rebuild(window, cx);
+                } else {
+                    cx.emit(gpui::DismissEvent);
+                }
+            })
+            .detach();
+        });
+        Some(menu)
+    }
+
+    fn add_root(
+        menu: ContextMenu,
+        name: String,
+        root: RootProgress,
+        index: &Entity<SymbolIndex>,
+    ) -> ContextMenu {
+        let mut label = format!("{name} · {}", Self::state_label(root.state));
+        let progress = root.progress;
+        let done = progress.parsed + progress.reused;
+        if progress.total > 0
+            && (root.state == RootIndexState::Ready || (progress.building && done < progress.total))
+        {
+            label.push_str(&format!(" · {done}/{}", progress.total));
+        }
+        if root.state == RootIndexState::Partial && progress.skipped > 0 {
+            label.push_str(" · ");
+            label.push_str(
+                &ui::t("{count} skipped").replace("{count}", &progress.skipped.to_string()),
+            );
+        }
+        if root.state == RootIndexState::Ready {
+            let label = SharedString::from(label);
+            return menu.custom_row(move |_, cx| {
+                h_flex()
+                    .id(("symbol-index-ready", root.worktree_id.to_usize()))
+                    .debug_selector(|| format!("MENU_ITEM-{label}"))
+                    .role(gpui::Role::Label)
+                    .aria_label(label.clone())
+                    .min_h(DynamicSpacing::Base32.rems(cx))
+                    .min_w_0()
+                    .px_1()
+                    .gap_2()
+                    .child(
+                        Icon::new(IconName::Check)
+                            .size(IconSize::Medium)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new(label.clone()).color(Color::Muted).truncate())
+                    .into_any_element()
+            });
+        }
+        let (action, icon) = if progress.building {
+            (ui::t("Cancel"), IconName::Stop)
+        } else {
+            (ui::t("Retry"), IconName::RotateCw)
+        };
+        let index = index.clone();
+        menu.item(
+            ContextMenuEntry::new(format!("{action} · {label}"))
+                .icon(icon)
+                .handler(move |_, cx| {
+                    index.update(cx, |index, cx| {
+                        if progress.building {
+                            index.cancel_root(root.worktree_id, root.generation, cx);
+                        } else {
+                            index.retry_root(root.worktree_id, root.generation, cx);
+                        }
+                    });
+                }),
+        )
+    }
+}
+
 impl EventEmitter<Event> for ActivityIndicator {}
 
 const MAX_MESSAGE_LEN: usize = 50;
 
 impl Render for ActivityIndicator {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self.content_to_render(cx);
+        let compact = content.is_some()
+            || window.viewport_size().width < rems(48.).to_pixels(window.rem_size());
         let result = h_flex()
             .id("activity-indicator")
             .on_action(cx.listener(Self::show_error_message))
-            .on_action(cx.listener(Self::dismiss_message));
+            .on_action(cx.listener(Self::dismiss_message))
+            .children(
+                self.symbols
+                    .as_ref()
+                    .and_then(|symbols| symbols.render(self.project.clone(), compact, window, cx)),
+            );
 
-        let Some(content) = self.content_to_render(cx) else {
+        let Some(content) = content else {
             return result;
         };
 

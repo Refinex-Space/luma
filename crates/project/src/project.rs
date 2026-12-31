@@ -3,6 +3,7 @@ pub mod agent_server_store;
 pub mod bookmark_store;
 pub mod buffer_store;
 mod build_process;
+pub mod build_snapshot;
 pub mod color_extractor;
 pub mod context_server_store;
 pub mod debounced_delay;
@@ -18,13 +19,17 @@ pub mod java_quality;
 pub mod java_refactoring;
 pub mod java_runtime;
 pub mod jvm;
+pub mod local_history;
 pub mod lsp_command;
 pub mod lsp_store;
 pub mod manifest_tree;
 pub mod maven;
+pub mod navigation;
 pub mod prettier_store;
 pub mod project_search;
 pub mod project_settings;
+pub mod project_view;
+mod refactoring;
 pub mod search;
 pub mod spring;
 pub mod task_inventory;
@@ -43,6 +48,7 @@ use git::repository::get_git_committer;
 use git_store::{Repository, RepositoryId};
 pub mod search_history;
 pub mod symbol_index;
+pub mod symbol_trace;
 pub mod yarn;
 
 use dap::inline_value::{InlineValueLocation, VariableLookupKind, VariableScope};
@@ -52,7 +58,6 @@ use crate::{
     bookmark_store::BookmarkStore,
     git_store::GitStore,
     lsp_store::{SymbolLocation, log_store::LogKind},
-    project_search::SearchResultsHandle,
     trusted_worktrees::{PathTrust, TrustedWorktrees},
     worktree_store::WorktreeIdCounter,
 };
@@ -66,6 +71,7 @@ pub use git_store::{
 };
 pub use manifest_tree::ManifestTree;
 pub use project_search::{Search, SearchResults};
+pub use refactoring::RefactoringRevision;
 pub use worktree_store::{DeltaClone, WorktreePaths};
 
 use anyhow::{Context as _, Result, anyhow};
@@ -91,7 +97,7 @@ pub use environment::ProjectEnvironment;
 use futures::{
     StreamExt,
     channel::mpsc::{self, UnboundedReceiver},
-    future::try_join_all,
+    future::join_all,
 };
 pub use image_store::{ImageItem, ImageStore};
 use image_store::{ImageItemEvent, ImageStoreEvent};
@@ -250,6 +256,7 @@ pub struct Project {
     buffer_store: Entity<BufferStore>,
     context_server_store: Entity<ContextServerStore>,
     image_store: Entity<ImageStore>,
+    symbol_index: Option<WeakEntity<symbol_index::SymbolIndex>>,
     java_projects: java_project::JavaProjects,
     orm: java_orm::State,
     gradle: gradle::State,
@@ -462,7 +469,11 @@ pub enum Event {
         server_id: Option<LanguageServerId>,
     },
     RevealInProjectPanel(ProjectEntryId),
-    SnippetEdit(BufferId, Vec<(lsp::Range, Snippet)>),
+    SnippetEdit(
+        BufferId,
+        Option<text::TransactionId>,
+        Vec<(Range<Anchor>, Snippet)>,
+    ),
     ExpandedAllForEntry(WorktreeId, ProjectEntryId),
     EntryRenamed {
         transaction: ProjectTransaction,
@@ -471,6 +482,8 @@ pub enum Event {
         new_abs_path: PathBuf,
     },
     WorkspaceEditApplied(ProjectTransaction),
+    /// Local refactoring and edit history changed for this worktree.
+    LocalHistoryChanged(WorktreeId),
     AgentLocationChanged,
     /// The remote server's `~/.agents/skills` changed.
     GlobalSkillsChanged,
@@ -646,6 +659,8 @@ pub struct Completion {
 #[derive(Debug, Clone)]
 pub enum CompletionSource {
     Lsp {
+        /// The document and provider that supplied a local list, shared across its items.
+        origin: Option<Arc<lsp_store::CompletionOrigin>>,
         /// The alternate `insert` range, if provided by the LSP server.
         insert_range: Option<Range<Anchor>>,
         /// The id of the language server that produced this completion.
@@ -716,29 +731,11 @@ impl CompletionSource {
                             default_commit_characters.cloned()
                     }
                     if completion_with_defaults.text_edit.is_none() {
-                        match default_edit_range {
-                            Some(lsp::CompletionListItemDefaultsEditRange::Range(range)) => {
-                                completion_with_defaults.text_edit =
-                                    Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
-                                        range: *range,
-                                        new_text: completion_with_defaults.label.clone(),
-                                    }))
-                            }
-                            Some(lsp::CompletionListItemDefaultsEditRange::InsertAndReplace {
-                                insert,
-                                replace,
-                            }) => {
-                                completion_with_defaults.text_edit =
-                                    Some(lsp::CompletionTextEdit::InsertAndReplace(
-                                        lsp::InsertReplaceEdit {
-                                            new_text: completion_with_defaults.label.clone(),
-                                            insert: *insert,
-                                            replace: *replace,
-                                        },
-                                    ))
-                            }
-                            None => {}
-                        }
+                        completion_with_defaults.text_edit =
+                            crate::lsp_command::completion_text_edit(
+                                &completion_with_defaults,
+                                Some(lsp_defaults),
+                            );
                     }
                     if completion_with_defaults.insert_text_format.is_none()
                         && default_insert_text_format.is_some()
@@ -1371,6 +1368,7 @@ impl Project {
             });
 
             let buffer_store = cx.new(|cx| BufferStore::local(worktree_store.clone(), cx));
+            buffer_store.update(cx, |store, _| store.bind_local_history(weak_self.clone()));
             cx.subscribe(&buffer_store, Self::on_buffer_store_event)
                 .detach();
 
@@ -1521,6 +1519,7 @@ impl Project {
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
+                symbol_index: None,
                 java_projects: Default::default(),
                 orm: Default::default(),
                 gradle: Default::default(),
@@ -1771,6 +1770,7 @@ impl Project {
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
+                symbol_index: None,
                 java_projects: Default::default(),
                 orm: Default::default(),
                 gradle: Default::default(),
@@ -2073,6 +2073,7 @@ impl Project {
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
+                symbol_index: None,
                 java_projects: Default::default(),
                 orm: Default::default(),
                 gradle: Default::default(),
@@ -2764,6 +2765,9 @@ impl Project {
                 "No worktree for path {project_path:?}"
             ))));
         };
+        if let Err(error) = self.check_entry_write(&project_path, None, cx) {
+            return Task::ready(Err(error));
+        }
         worktree.update(cx, |worktree, cx| {
             worktree.create_entry(project_path.path, is_directory, None, cx)
         })
@@ -2776,6 +2780,40 @@ impl Project {
         new_project_path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Entry>>> {
+        if self.is_local()
+            && let Some(source) = self.path_for_entry(entry_id, cx)
+        {
+            if let Err(error) = self.check_entry_write(&new_project_path, Some(&source), cx) {
+                return Task::ready(Err(error));
+            }
+            if let Some(check) =
+                self.check_directory_change(&source, Some(&new_project_path), false, cx)
+            {
+                let origin = self
+                    .entry_for_path(&source, cx)
+                    .map(|entry| (entry.id, entry.inode));
+                return cx.spawn(async move |project, cx| {
+                    let check = check.await?;
+                    project
+                        .update(cx, |project, cx| {
+                            check.validate(project, cx)?;
+                            anyhow::ensure!(
+                                project
+                                    .entry_for_path(&source, cx)
+                                    .map(|entry| (entry.id, entry.inode))
+                                    == origin,
+                                "{}",
+                                i18n::t("The file is no longer available.")
+                            );
+                            project.check_entry_write(&new_project_path, Some(&source), cx)?;
+                            anyhow::Ok(project.worktree_store.update(cx, |store, cx| {
+                                store.copy_entry(entry_id, new_project_path, cx)
+                            }))
+                        })??
+                        .await
+                });
+            }
+        }
         self.worktree_store.update(cx, |worktree_store, cx| {
             worktree_store.copy_entry(entry_id, new_project_path, cx)
         })
@@ -2792,32 +2830,73 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<CreatedEntry>> {
         let worktree_store = self.worktree_store.clone();
-        let Some((worktree, old_path, is_dir)) = worktree_store
+        let Some((worktree, old_path, is_dir, inode)) = worktree_store
             .read(cx)
             .worktree_and_entry_for_id(entry_id, cx)
-            .map(|(worktree, entry)| (worktree, entry.path.clone(), entry.is_dir()))
+            .map(|(worktree, entry)| (worktree, entry.path.clone(), entry.is_dir(), entry.inode))
         else {
             return Task::ready(Err(anyhow!(format!("No worktree for entry {entry_id:?}"))));
         };
 
         let worktree_id = worktree.read(cx).id();
+        let source = ProjectPath {
+            worktree_id,
+            path: old_path,
+        };
+        let local_paths = if self.is_local() {
+            let target = match self.checked_rename_target(&source, &new_path, cx) {
+                Ok(path) => path,
+                Err(error) => return Task::ready(Err(error)),
+            };
+            Some((worktree.read(cx).absolutize(&source.path), target))
+        } else {
+            None
+        };
         let is_root_entry = self.entry_is_worktree_root(entry_id, cx);
 
+        let lease = if local_paths.is_some() {
+            match self
+                .buffer_store()
+                .read(cx)
+                .begin_file_change(vec![source.clone(), new_path.clone()])
+            {
+                Ok(lease) => Some(lease),
+                Err(error) => return Task::ready(Err(error)),
+            }
+        } else {
+            None
+        };
+        let history = if local_paths.is_some() && !is_root_entry && !self.is_shared() {
+            local_history::capture::Access::capture(
+                &cx.weak_entity(),
+                &worktree_store,
+                worktree_id,
+                cx,
+            )
+        } else {
+            None
+        };
         let lsp_store = self.lsp_store().downgrade();
         cx.spawn(async move |project, cx| {
-            let (old_abs_path, new_abs_path) = {
+            if let Some(lease) = &lease {
+                lease.wait().await?;
+            }
+            let local = local_paths.is_some();
+            let (old_abs_path, new_abs_path) = if let Some(paths) = local_paths {
+                paths
+            } else {
                 let root_path = worktree.read_with(cx, |this, _| this.abs_path());
                 let new_abs_path = if is_root_entry {
                     root_path
                         .parent()
-                        .unwrap()
+                        .with_context(|| format!("no parent for path {root_path:?}"))?
                         .join(new_path.path.as_std_path())
                 } else {
-                    root_path.join(&new_path.path.as_std_path())
+                    root_path.join(new_path.path.as_std_path())
                 };
-                (root_path.join(old_path.as_std_path()), new_abs_path)
+                (root_path.join(source.path.as_std_path()), new_abs_path)
             };
-            let transaction = LspStore::will_rename_entry(
+            let edits = LspStore::will_rename_entry(
                 lsp_store.clone(),
                 worktree_id,
                 &old_abs_path,
@@ -2827,11 +2906,94 @@ impl Project {
             )
             .await;
 
-            let entry = worktree_store
-                .update(cx, |worktree_store, cx| {
+            let inspected = if local && is_dir {
+                let check = project.read_with(cx, |project, cx| {
+                    project.check_directory_change(
+                        &source,
+                        (!is_root_entry).then_some(&new_path),
+                        true,
+                        cx,
+                    )
+                })?;
+                if let Some(check) = check {
+                    Some(check.await?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let validate = |project: &Project, cx: &App| {
+                if let Some(check) = &inspected {
+                    check.validate(project, cx)?;
+                }
+                anyhow::ensure!(
+                    project.is_local()
+                        && project.worktree_for_id(worktree_id, cx).as_ref() == Some(&worktree)
+                        && worktree.read(cx).absolutize(&source.path) == old_abs_path
+                        && project.entry_for_path(&source, cx).is_some_and(|entry| {
+                            entry.id == entry_id && entry.inode == inode && entry.is_dir() == is_dir
+                        })
+                        && project.checked_rename_target(&source, &new_path, cx)? == new_abs_path,
+                    "{}",
+                    i18n::t("The file is no longer available.")
+                );
+                anyhow::Ok(())
+            };
+            if local {
+                project.read_with(cx, |project, cx| {
+                    validate(project, cx)?;
+                    edits.validate(project, cx)
+                })??;
+            }
+
+            let transaction = edits.apply(lsp_store.clone(), cx).await;
+            let result = async {
+                let Some(lease) = lease else {
+                    return worktree_store
+                        .update(cx, |store, cx| {
+                            store.rename_entry(entry_id, new_path.clone(), cx)
+                        })
+                        .await;
+                };
+                // Register the original names before asking the language servers.
+                // Only protect against their own workspace edits once those edits finish.
+                project.read_with(cx, |project, cx| {
+                    validate(project, cx)?;
+                    lease.activate(project.buffer_store().read(cx))
+                })??;
+                let history = if let Some(access) = history {
+                    access
+                        .before_move(&source, Some(&new_path), is_dir, cx)
+                        .await
+                } else {
+                    None
+                };
+                project.read_with(cx, validate)??;
+                let rename = worktree_store.update(cx, |worktree_store, cx| {
                     worktree_store.rename_entry(entry_id, new_path.clone(), cx)
-                })
-                .await?;
+                });
+                lease.complete_file_change(rename, history, cx).await
+            }
+            .await;
+            let entry = match result {
+                Ok(entry) => entry,
+                Err(error) => {
+                    // The server edits have been removed from normal undo history.
+                    // Reverse just their operations, leaving concurrent user edits intact.
+                    if local {
+                        for (buffer, transaction) in transaction.0 {
+                            buffer.update(cx, |buffer, cx| {
+                                buffer.undo_operations(
+                                    transaction.edit_ids.into_iter().map(|id| (id, 1)).collect(),
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    return Err(error);
+                }
+            };
 
             project
                 .update(cx, |_, cx| {
@@ -2879,20 +3041,109 @@ impl Project {
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<TrashId>>> {
-        let worktree = self.worktree_for_entry(entry_id, cx)?;
-        cx.emit(Event::DeletedEntry(worktree.read(cx).id(), entry_id));
-        worktree.update(cx, |worktree, cx| worktree.trash_entry(entry_id, cx))
+        self.remove_checked_entry(entry_id, Worktree::trash_entry, cx)
     }
 
-    #[inline]
     pub fn delete_entry(
         &mut self,
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
-        let worktree = self.worktree_for_entry(entry_id, cx)?;
-        cx.emit(Event::DeletedEntry(worktree.read(cx).id(), entry_id));
-        worktree.update(cx, |worktree, cx| worktree.delete_entry(entry_id, cx))
+        self.remove_checked_entry(entry_id, Worktree::delete_entry, cx)
+    }
+
+    fn remove_checked_entry<T: 'static>(
+        &mut self,
+        entry_id: ProjectEntryId,
+        remove: impl FnOnce(
+            &mut Worktree,
+            ProjectEntryId,
+            &mut Context<Worktree>,
+        ) -> Option<Task<Result<T>>>
+        + 'static,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<T>>> {
+        let path = self.path_for_entry(entry_id, cx)?;
+        if let Err(error) = self.check_entry_write(&path, Some(&path), cx) {
+            return Some(Task::ready(Err(error)));
+        }
+        let worktree = self.worktree_for_id(path.worktree_id, cx)?;
+        if self.is_local() {
+            let entry = self.entry_for_path(&path, cx)?;
+            let inode = entry.inode;
+            let directory = entry.is_dir();
+            let root = worktree.read(cx).abs_path();
+            let lease = match self
+                .buffer_store()
+                .read(cx)
+                .begin_file_change(vec![path.clone()])
+            {
+                Ok(lease) => lease,
+                Err(error) => return Some(Task::ready(Err(error))),
+            };
+            let history = local_history::capture::Access::capture(
+                &cx.weak_entity(),
+                &self.worktree_store,
+                path.worktree_id,
+                cx,
+            );
+            let check = self.check_directory_change(&path, None, true, cx);
+            return Some(cx.spawn(async move |project, cx| {
+                lease.wait().await?;
+                project.read_with(cx, |project, cx| {
+                    lease.activate(project.buffer_store().read(cx))
+                })??;
+                let inspected = if let Some(check) = check {
+                    Some(check.await?)
+                } else {
+                    None
+                };
+                let history = if let Some(access) = history {
+                    access.before_move(&path, None, directory, cx).await
+                } else {
+                    None
+                };
+                let request = project.update(cx, |project, cx| {
+                    if let Some(inspected) = &inspected {
+                        inspected.validate(project, cx)?;
+                    }
+                    let unavailable = i18n::t("The file is no longer available.");
+                    anyhow::ensure!(
+                        project.worktree_for_id(path.worktree_id, cx).as_ref() == Some(&worktree)
+                            && worktree.read(cx).abs_path() == root
+                            && project.entry_for_path(&path, cx).is_some_and(|entry| {
+                                entry.id == entry_id
+                                    && entry.inode == inode
+                                    && entry.is_dir() == directory
+                            }),
+                        "{unavailable}"
+                    );
+                    project.check_entry_write(&path, Some(&path), cx)?;
+                    cx.emit(Event::DeletedEntry(path.worktree_id, entry_id));
+                    worktree
+                        .update(cx, |tree, cx| remove(tree, entry_id, cx))
+                        .context(unavailable)
+                })??;
+                lease.complete_file_change(request, history, cx).await
+            }));
+        }
+        let apply = move |cx: &mut Context<Self>| {
+            cx.emit(Event::DeletedEntry(path.worktree_id, entry_id));
+            worktree.update(cx, |tree, cx| remove(tree, entry_id, cx))
+        };
+        if let Some(check) = self.check_directory_change(&path, None, true, cx) {
+            Some(cx.spawn(async move |project, cx| {
+                let check = check.await?;
+                project
+                    .update(cx, |project, cx| {
+                        check.validate(project, cx)?;
+                        apply(cx).context(i18n::t("The file is no longer available."))
+                    })??
+                    .await
+            }))
+        } else {
+            apply(cx)
+        }
     }
 
     #[inline]
@@ -2950,7 +3201,7 @@ impl Project {
 
     pub fn shared(&mut self, project_id: u64, cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(
-            !self.java_refactoring.busy,
+            !self.java_refactoring.is_busy(),
             "Wait for Java refactoring to finish before sharing"
         );
         self.java_refactoring.invalidate();
@@ -3018,7 +3269,7 @@ impl Project {
 
         self.orm.clear();
         self.gradle.clear();
-        self.suspend_generated_java();
+        self.suspend_generated_java(cx);
         cx.emit(Event::RemoteIdChanged(Some(project_id)));
         Ok(())
     }
@@ -3601,12 +3852,15 @@ impl Project {
         buffers: HashSet<Entity<Buffer>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        cx.spawn(async move |this, cx| {
-            let save_tasks = buffers.into_iter().filter_map(|buffer| {
-                this.update(cx, |this, cx| this.save_buffer(buffer, cx))
-                    .ok()
-            });
-            try_join_all(save_tasks).await?;
+        let saves = buffers
+            .into_iter()
+            .map(|buffer| self.save_buffer(buffer, cx))
+            .collect::<Vec<_>>();
+        cx.spawn(async move |_, _| {
+            // An error in one file must not cancel the other pending writes.
+            for saved in join_all(saves).await {
+                saved?;
+            }
             Ok(())
         })
     }
@@ -3807,6 +4061,18 @@ impl Project {
             BufferStoreEvent::BufferAdded(buffer) => {
                 self.register_buffer(buffer, cx).log_err();
             }
+            BufferStoreEvent::BufferChangedFilePath { buffer, old_file } => {
+                if let Some(previous) =
+                    File::from_dyn(old_file.as_ref()).and_then(|file| file.entry_id)
+                    && self.active_entry == Some(previous)
+                {
+                    let location = buffer
+                        .read(cx)
+                        .file()
+                        .map(|file| ProjectPath::from_file(file.as_ref(), cx));
+                    self.set_active_path(location, cx);
+                }
+            }
             BufferStoreEvent::BufferDropped(buffer_id) => {
                 if let Some(ref remote_client) = self.remote_client {
                     remote_client
@@ -3867,6 +4133,7 @@ impl Project {
                     language_server_id: *server_id,
                 })
             }
+            LspStoreEvent::JavaServerFailed { .. } => cx.notify(),
             LspStoreEvent::JavaRuntimeChanged(id, sdk) => {
                 self.java_runtime_changed(*id, sdk.clone(), cx);
             }
@@ -4054,11 +4321,16 @@ impl Project {
             }),
             LspStoreEvent::SnippetEdit {
                 buffer_id,
+                transaction_id,
                 edits,
                 most_recent_edit,
             } => {
-                if most_recent_edit.replica_id == self.replica_id() {
-                    cx.emit(Event::SnippetEdit(*buffer_id, edits.clone()))
+                if most_recent_edit.is_none_or(|edit| edit.replica_id == self.replica_id()) {
+                    cx.emit(Event::SnippetEdit(
+                        *buffer_id,
+                        *transaction_id,
+                        edits.clone(),
+                    ))
                 }
             }
             LspStoreEvent::WorkspaceEditApplied(transaction) => {
@@ -4192,17 +4464,20 @@ impl Project {
             WorktreeStoreEvent::WorktreeOrderChanged => cx.emit(Event::WorktreeOrderChanged),
             WorktreeStoreEvent::WorktreeUpdateSent(_) => {}
             WorktreeStoreEvent::WorktreeUpdatedEntries(worktree_id, changes) => {
-                if self.gradle.changed(*worktree_id, changes) {
+                if self.gradle_entries_changed(*worktree_id, changes, cx) {
                     cx.notify();
                 }
                 if self.orm.active(*worktree_id)
                     && changes.iter().any(|(path, _, change)| {
-                        matches!(path.extension(), Some("java" | "xml"))
-                            || (path.extension().is_none()
-                                && matches!(change, PathChange::Removed | PathChange::Added))
+                        // An independent lookup can materialize deferred source
+                        // directories without changing an existing mapping.
+                        *change != PathChange::Loaded
+                            && (matches!(path.extension(), Some("java" | "xml"))
+                                || (path.extension().is_none()
+                                    && matches!(change, PathChange::Removed | PathChange::Added)))
                     })
                 {
-                    self.orm.remove(*worktree_id);
+                    self.orm.invalidate(*worktree_id);
                     cx.notify();
                 }
                 self.java_entries_changed(*worktree_id, changes, cx);
@@ -4265,13 +4540,23 @@ impl Project {
             && matches!(file.path.extension(), Some("java" | "xml"))
             && self.orm.active(file.worktree_id(cx))
         {
-            self.orm.remove(file.worktree_id(cx));
+            self.orm.invalidate(file.worktree_id(cx));
             cx.notify();
         }
         if matches!(event, BufferEvent::Edited { .. } | BufferEvent::Reloaded) {
             if let Some(file) = File::from_dyn(buffer.read(cx).file())
-                && gradle::is_control(Path::new(file.path.as_unix_str()))
-                && self.gradle.remove(file.worktree_id(cx))
+                && java_project::JavaProjects::is_source_input(&file.path)
+            {
+                let tree = file.worktree_id(cx);
+                self.java_projects.source_changed(tree);
+                self.java_refactoring.source_changed(tree, &file.path);
+            }
+            if let Some(file) = File::from_dyn(buffer.read(cx).file())
+                && self.gradle_buffer_changed(
+                    file.worktree_id(cx),
+                    Path::new(file.path.as_unix_str()),
+                    cx,
+                )
             {
                 cx.notify();
             }
@@ -5144,7 +5429,7 @@ impl Project {
         })
     }
 
-    fn search_impl(&mut self, query: SearchQuery, cx: &mut Context<Self>) -> SearchResultsHandle {
+    fn searcher(&self, query: &SearchQuery, cx: &mut App) -> project_search::Search {
         let client: Option<(AnyProtoClient, _)> = if let Some(ssh_client) = &self.remote_client {
             Some((ssh_client.read(cx).proto_client(), 0))
         } else if let Some(remote_id) = self.remote_id() {
@@ -5154,7 +5439,7 @@ impl Project {
         } else {
             None
         };
-        let searcher = if query.is_opened_only() {
+        if query.is_opened_only() {
             project_search::Search::open_buffers_only(
                 self.buffer_store.clone(),
                 self.worktree_store.clone(),
@@ -5176,8 +5461,21 @@ impl Project {
                     cx,
                 ),
             }
-        };
-        searcher.into_handle(query, cx)
+        }
+    }
+
+    /// Plain text results need editable anchors but no syntax until previewed.
+    /// Shared projects and RPC consumers always receive ordinary buffers.
+    pub fn search_for_text_matches(
+        &mut self,
+        query: SearchQuery,
+        cx: &mut Context<Self>,
+    ) -> SearchResults<SearchResult> {
+        let mut searcher = self.searcher(&query, cx);
+        if self.is_local() && !self.is_shared() {
+            searcher.defer_syntax();
+        }
+        searcher.into_handle(query, cx).results(cx)
     }
 
     pub fn search(
@@ -5185,7 +5483,7 @@ impl Project {
         query: SearchQuery,
         cx: &mut Context<Self>,
     ) -> SearchResults<SearchResult> {
-        self.search_impl(query, cx).results(cx)
+        self.searcher(&query, cx).into_handle(query, cx).results(cx)
     }
 
     pub fn request_lsp<R: LspCommand>(
@@ -6442,7 +6740,9 @@ impl Project {
         let client = this.read_with(&cx, |this, _| this.client());
         let task = cx.spawn(async move |cx| {
             let results = this.update(cx, |this, cx| {
-                this.search_impl(query, cx).matching_buffers(cx)
+                this.searcher(&query, cx)
+                    .into_handle(query, cx)
+                    .matching_buffers(cx)
             });
             let (batcher, batches) = project_search::AdaptiveBatcher::new(cx.background_executor());
             let mut new_matches = Box::pin(results.rx);
@@ -6988,7 +7288,6 @@ impl Project {
 
     #[cfg(feature = "test-support")]
     pub fn git_scans_complete(&self, cx: &Context<Self>) -> Task<()> {
-        use futures::future::join_all;
         cx.spawn(async move |this, cx| {
             let scans_complete = this
                 .read_with(cx, |this, cx| {

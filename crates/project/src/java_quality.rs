@@ -19,6 +19,64 @@ use std::{
 
 const MAX_ISSUES: usize = 20_000;
 
+/// Source layouts can contain an ordinary package named `target`. Reserve
+/// the exception for Java package paths below a conventional source root.
+/// Imported generated roots, ignored paths and user filters still take precedence.
+pub fn target_is_java_package(relative: &Path) -> bool {
+    if relative
+        .extension()
+        .and_then(|extension| extension.to_str())
+        != Some("java")
+    {
+        return false;
+    }
+    let Some(parent) = relative.parent() else {
+        return false;
+    };
+    target_is_package_directory(parent)
+}
+
+/// Apply the same package convention before requesting a deferred directory.
+pub fn target_is_package_directory(parent: &Path) -> bool {
+    let mut source = false;
+    let mut target = false;
+    let mut directories = parent.iter().peekable();
+    while let Some(component) = directories.next() {
+        let Some(name) = component.to_str() else {
+            return false;
+        };
+        match name {
+            "target" if !source => return false,
+            "target" => {
+                if matches!(
+                    directories.peek().and_then(|part| part.to_str()),
+                    Some(
+                        "classes"
+                            | "test-classes"
+                            | "generated"
+                            | "generated-sources"
+                            | "generated-test-sources"
+                    )
+                ) {
+                    return false;
+                }
+                target = true;
+            }
+            "src" | "testSrc" => source = true,
+            "generated-sources" | "generated-test-sources" => return false,
+            _ if source
+                && !name
+                    .chars()
+                    .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '$')) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    target
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tool {
     SpotBugs,

@@ -119,37 +119,118 @@ public final class LumaAnalyzer {
         }
     }
 
+    /**
+     * 服务同一工作区的连续检查。首个 Java 或 Python 文档只初始化对应规则。
+     * 出现其他语言后切换一次完整插件集，避免多语言项目反复加载和卸载分析器。
+     *
+     * @param args 依次为已校验的组件目录、进程专用工作目录和可选的 Node 可执行文件
+     * @throws Exception 无法读取请求、初始化运行时或释放插件时抛出，由宿主回收进程
+     */
     public static void main(String[] args) throws Exception {
         var out = new PrintWriter(System.out, true, UTF_8);
         System.setOut(new PrintStream(OutputStream.nullOutputStream()));
         System.setErr(new PrintStream(OutputStream.nullOutputStream()));
-        var status = new Status();
-        SonarLintLogger.setTarget(status);
         Path directory = Path.of(args[0]);
         Path work = Files.createDirectories(Path.of(args[1]));
         Path node = args.length > 2 ? Path.of(args[2]) : null;
-        var jars = PLUGINS.stream().map(name -> directory.resolve("sonar" + name + ".jar"))
-            .filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)).collect(Collectors.toSet());
-        var config = new PluginsLoader.Configuration(jars, LANGUAGES, false, nodeVersion(node));
-        try (var plugins = new PluginsLoader().load(config, Set.of()).getLoadedPlugins()) {
-            var analyzer = new LumaAnalyzer(plugins, work, node, status);
-            try (var input = new BufferedReader(new InputStreamReader(System.in, UTF_8))) {
-                for (String line; (line = input.readLine()) != null; ) {
-                    long id = 0;
+        try (var input = new BufferedReader(new InputStreamReader(System.in, UTF_8))) {
+            Request request = readRequest(input, out);
+            if (request == null) {
+                return;
+            }
+            Set<String> selected = switch (request.language) {
+                case "java" -> Set.of("java", "javasymbolicexecution");
+                case "py" -> Set.of("python");
+                default -> PLUGINS;
+            };
+            while (request != null) {
+                var status = new Status();
+                SonarLintLogger.setTarget(status);
+                var jars = selected.stream()
+                        .map(name -> directory.resolve("sonar" + name + ".jar"))
+                        .filter(path -> Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                        .collect(Collectors.toSet());
+                boolean mixed = selected.equals(PLUGINS);
+                var config = new PluginsLoader.Configuration(
+                        jars, LANGUAGES, false, mixed ? nodeVersion(node) : Optional.empty()
+                );
+                try (var plugins = new PluginsLoader().load(config, Set.of()).getLoadedPlugins()) {
+                    var analyzer = new LumaAnalyzer(plugins, work, node, status);
                     try {
-                        var request = JSON_CODEC.fromJson(line, Request.class);
-                        id = request.id;
-                        out.println(JSON_CODEC.toJson(analyzer.analyze(request)));
-                    } catch (Exception error) {
-                        out.println(JSON_CODEC.toJson(new Response(id, List.of(), "Cannot analyze this file ("
-                            + error.getClass().getSimpleName() + ")", null)));
+                        request = analyzer.processRequests(request, mixed, input, out);
+                    } finally {
+                        analyzer.engine.stop();
                     }
-                    if (out.checkError()) break;
                 }
-            } finally {
-                analyzer.engine.stop();
+                selected = PLUGINS;
             }
         }
+    }
+
+    /**
+     * 逐行读取本地宿主的消息。无效 JSON 仅返回固定错误，避免将文档内容带入日志。
+     *
+     * @param input 当前进程的标准输入流
+     * @param out 回传无效请求状态的标准输出流
+     * @return 下一个包含语言标识的请求，输入结束或输出已断开时返回 {@code null}
+     * @throws IOException 读取宿主输入失败时抛出
+     */
+    private static Request readRequest(BufferedReader input, PrintWriter out) throws IOException {
+        for (String line; (line = input.readLine()) != null; ) {
+            Request request;
+            try {
+                request = JSON_CODEC.fromJson(line, Request.class);
+            } catch (com.google.gson.JsonParseException malformed) {
+                request = null;
+            }
+            if (request != null && request.language != null) {
+                return request;
+            }
+            long id = request == null ? 0 : request.id;
+            out.println(JSON_CODEC.toJson(new Response(
+                    id,
+                    List.of(),
+                    "Invalid analysis request",
+                    null
+            )));
+            if (out.checkError()) {
+                break;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 在当前引擎中顺序处理支持的文档。单份报告失败不影响后续消息的顺序和编号。
+     *
+     * @param request 已读入且应由当前引擎处理的首个请求
+     * @param mixed 是否已加载支持多种语言的整组插件
+     * @param input 接收后续请求的输入流
+     * @param out 每个请求写入一份响应的输出流
+     * @return 首个需要切换插件的未处理请求，输入或输出关闭时返回 {@code null}
+     * @throws IOException 读取下一份请求失败时抛出
+     */
+    private Request processRequests(
+            Request request,
+            boolean mixed,
+            BufferedReader input,
+            PrintWriter out
+    ) throws IOException {
+        String language = request.language;
+        while (request != null && (mixed || language.equals(request.language))) {
+            try {
+                out.println(JSON_CODEC.toJson(analyze(request)));
+            } catch (Exception error) {
+                String message =
+                        "Cannot analyze this file (" + error.getClass().getSimpleName() + ")";
+                out.println(JSON_CODEC.toJson(new Response(request.id, List.of(), message, null)));
+            }
+            if (out.checkError()) {
+                return null;
+            }
+            request = readRequest(input, out);
+        }
+        return request;
     }
 
     private List<ActiveRule> activeRules(SonarLanguage language, Map<String, Rule> settings) {

@@ -102,6 +102,7 @@ pub struct ContextMenuEntry {
     shortcut_target: ShortcutTarget,
     destructive: bool,
     disabled: bool,
+    disabled_reason: Option<SharedString>,
     documentation_aside: Option<DocumentationAside>,
     end_slot_icon: Option<IconName>,
     end_slot_title: Option<SharedString>,
@@ -126,6 +127,7 @@ impl ContextMenuEntry {
             shortcut_target: ShortcutTarget::PreviousFocus,
             destructive: false,
             disabled: false,
+            disabled_reason: None,
             documentation_aside: None,
             end_slot_icon: None,
             end_slot_title: None,
@@ -243,6 +245,15 @@ impl ContextMenuEntry {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        if !disabled {
+            self.disabled_reason = None;
+        }
+        self
+    }
+
+    pub fn disabled_with_reason(mut self, reason: impl Into<SharedString>) -> Self {
+        self.disabled = true;
+        self.disabled_reason = Some(reason.into());
         self
     }
 
@@ -1019,7 +1030,7 @@ impl ContextMenu {
 
     pub fn secondary_confirm(
         &mut self,
-        _: &menu::SecondaryConfirm,
+        action: &menu::SecondaryConfirm,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1056,12 +1067,22 @@ impl ContextMenu {
         if let Some(ContextMenuItem::Entry(ContextMenuEntry {
             handler,
             secondary_handler,
+            end_slot_handler,
             disabled: false,
             ..
         })) = self.items.get(ix)
         {
             if let Some(secondary) = secondary_handler {
                 (secondary)(context, window, cx)
+            } else if end_slot_handler.is_some()
+                && self
+                    .end_slot_action
+                    .as_ref()
+                    .is_some_and(|slot| slot.partial_eq(action))
+            {
+                // The normal secondary confirmation listener runs before boxed actions.
+                // Use the same handler and rebuild policy as the trailing button.
+                return self.end_slot(action, window, cx);
             } else {
                 (handler)(context, window, cx)
             }
@@ -1130,10 +1151,12 @@ impl ContextMenu {
         let Some(item) = self.selected_index.and_then(|ix| self.items.get(ix)) else {
             return;
         };
-        let ContextMenuItem::Entry(entry) = item else {
-            return;
-        };
-        let Some(handler) = entry.end_slot_handler.as_ref() else {
+        let ContextMenuItem::Entry(ContextMenuEntry {
+            end_slot_handler: Some(handler),
+            disabled: false,
+            ..
+        }) = item
+        else {
             return;
         };
         handler(None, window, cx);
@@ -1976,7 +1999,13 @@ impl ContextMenu {
                     },
                 )
             })
-            .child(Label::new(label.clone()).color(label_color).truncate());
+            .child(Label::new(label.clone()).color(label_color).map(|label| {
+                if end_slot_handler.is_some() {
+                    label.truncate_middle()
+                } else {
+                    label.truncate()
+                }
+            }));
 
         let aside_trigger_bounds = self.aside_trigger_bounds.clone();
 
@@ -2024,6 +2053,10 @@ impl ContextMenu {
                     .when_some(*toggle, |item, (_, checked)| item.aria_checked(checked))
                     .when(is_active_descendant, |item| item.aria_active_descendant())
                     .aria_label(label.clone())
+                    .when_some(entry.disabled_reason.clone(), |item, reason| {
+                        item.aria_description(reason.clone())
+                            .tooltip(Tooltip::text(reason))
+                    })
                     .when_some(binding.as_ref(), |item, (_, shortcut)| {
                         item.aria_keyshortcuts(shortcut.clone())
                     })
@@ -2155,6 +2188,8 @@ impl ContextMenu {
                         |el, (((icon, action), title), handler)| {
                             el.end_slot({
                                 let icon_button = IconButton::new("end-slot-icon", *icon)
+                                    .aria_label(title.clone())
+                                    .disabled(*disabled)
                                     .shape(IconButtonShape::Square)
                                     .style(ButtonStyle::Subtle)
                                     .tooltip({
@@ -2480,9 +2515,14 @@ impl Render for ContextMenu {
                                 this.cancel(&menu::Cancel, window, cx)
                             },
                         ))
-                        .when_some(self.end_slot_action.as_ref(), |el, action| {
-                            el.on_boxed_action(&**action, cx.listener(ContextMenu::end_slot))
-                        })
+                        .when_some(
+                            self.end_slot_action
+                                .as_deref()
+                                .filter(|action| !action.as_any().is::<menu::SecondaryConfirm>()),
+                            |el, action| {
+                                el.on_boxed_action(action, cx.listener(ContextMenu::end_slot))
+                            },
+                        )
                         .when(!self.delayed, |mut el| {
                             for item in self.items.iter() {
                                 if let ContextMenuItem::Entry(entry) = item
@@ -3713,6 +3753,88 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| window.focus(&menu.focus_handle(cx), cx));
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn secondary_confirm_respects_explicit_handlers_and_end_slot_actions(cx: &mut TestAppContext) {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let (menu, mut visual) = submenu_test_window(cx, |window, cx| {
+            ContextMenu::build(window, cx, |menu, _, _| {
+                let primary = calls.clone();
+                let slot = calls.clone();
+                menu.end_slot_action(Box::new(menu::SecondaryConfirm))
+                    .entry_with_end_slot(
+                        "Result",
+                        None,
+                        move |_, _| primary.borrow_mut().push("select"),
+                        IconName::Close,
+                        "Close".into(),
+                        move |_, _| slot.borrow_mut().push("close"),
+                    )
+            })
+        });
+        focus_menu(&menu, &mut visual);
+        visual.dispatch_action(SelectFirst);
+        visual.dispatch_action(menu::SecondaryConfirm);
+        assert_eq!(calls.take(), ["close"]);
+        menu.update(&mut visual, |menu, cx| {
+            let Some(ContextMenuItem::Entry(entry)) = menu.items.first_mut() else {
+                panic!("expected a result");
+            };
+            let calls = calls.clone();
+            entry.secondary_handler =
+                Some(Rc::new(move |_, _, _| calls.borrow_mut().push("explicit")));
+            cx.notify();
+        });
+        visual.dispatch_action(menu::SecondaryConfirm);
+        assert_eq!(calls.take(), ["explicit"]);
+        menu.update(&mut visual, |menu, cx| {
+            let Some(ContextMenuItem::Entry(entry)) = menu.items.first_mut() else {
+                panic!("expected a result");
+            };
+            entry.secondary_handler = None;
+            menu.end_slot_action = Some(Box::new(menu::Restart));
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.dispatch_action(menu::SecondaryConfirm);
+        visual.dispatch_action(menu::Restart);
+        assert_eq!(calls.take(), ["select", "close"]);
+    }
+
+    #[gpui::test]
+    fn disabled_menu_entries_ignore_pointer_and_keyboard_end_slot_actions(cx: &mut TestAppContext) {
+        let calls = Rc::new(Cell::new(0));
+        let (menu, mut visual) = submenu_test_window(cx, |window, cx| {
+            ContextMenu::build(window, cx, |menu, _, _| {
+                let calls = calls.clone();
+                menu.end_slot_action(Box::new(menu::Restart))
+                    .entry_with_end_slot(
+                        "Unavailable",
+                        None,
+                        |_, _| panic!("disabled entry activated"),
+                        IconName::Close,
+                        "Close".into(),
+                        move |_, _| calls.set(calls.get() + 1),
+                    )
+            })
+        });
+        focus_menu(&menu, &mut visual);
+        visual.dispatch_action(SelectFirst);
+        menu.update(&mut visual, |menu, cx| {
+            let Some(ContextMenuItem::Entry(entry)) = menu.items.first_mut() else {
+                panic!("expected a result");
+            };
+            entry.disabled = true;
+            cx.notify();
+        });
+        visual.run_until_parked();
+        visual.dispatch_action(menu::Restart);
+        let button = visual
+            .debug_bounds("ICON-Close")
+            .expect("disabled close button");
+        visual.simulate_click(button.center(), Modifiers::default());
+        assert_eq!(calls.get(), 0);
     }
 
     fn assert_focus_selection(cx: &mut TestAppContext, persistent: bool, a11y_enabled: bool) {

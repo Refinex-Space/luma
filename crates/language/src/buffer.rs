@@ -121,6 +121,7 @@ pub struct Buffer {
     autoindent_requests: Vec<Arc<AutoindentRequest>>,
     wait_for_autoindent_txs: Vec<oneshot::Sender<Option<clock::Lamport>>>,
     pending_autoindent: Option<Task<()>>,
+    syntax_deferred: bool,
     sync_parse_timeout: Option<Duration>,
     syntax_map: Mutex<SyntaxMap>,
     reparse: Option<Task<()>>,
@@ -154,7 +155,10 @@ pub struct TreeSitterData {
     chunks: RowChunks,
     brackets_by_chunks: Mutex<HashMap<RowChunkId, Vec<BracketMatch>>>,
     highlights_by_chunks: ChunkHighlightCache,
+    declarations: std::sync::OnceLock<DeclarationSnapshot>,
 }
+
+type DeclarationSnapshot = (PathBuf, Arc<[crate::Declaration]>);
 
 pub(crate) const MAX_ROWS_IN_A_CHUNK: u32 = 50;
 pub(crate) const MAX_BYTES_TO_HIGHLIGHT_IN_A_CHUNK: usize = 4 * MAX_BYTES_TO_QUERY;
@@ -164,6 +168,7 @@ impl TreeSitterData {
         self.chunks = RowChunks::new(snapshot, MAX_ROWS_IN_A_CHUNK);
         self.brackets_by_chunks.get_mut().clear();
         self.highlights_by_chunks.clear();
+        self.declarations.take();
     }
 
     fn new(snapshot: &text::BufferSnapshot) -> Self {
@@ -171,6 +176,7 @@ impl TreeSitterData {
             chunks: RowChunks::new(snapshot, MAX_ROWS_IN_A_CHUNK),
             brackets_by_chunks: Mutex::new(HashMap::default()),
             highlights_by_chunks: ChunkHighlightCache::default(),
+            declarations: Default::default(),
         }
     }
 
@@ -1156,6 +1162,7 @@ impl Buffer {
             syntax_map,
             reparse: None,
             non_text_state_update_count: 0,
+            syntax_deferred: false,
             sync_parse_timeout: if cfg!(any(test, feature = "test-support")) {
                 Some(Duration::from_millis(10))
             } else {
@@ -1490,6 +1497,28 @@ impl Buffer {
         self.set_language_(language, cfg!(any(test, feature = "test-support")), cx);
     }
 
+    /// Only newly loaded text-only documents can opt out of building a tree.
+    /// A later search or edit must not put an open editor back into this state.
+    pub fn with_deferred_syntax(mut self) -> Self {
+        self.syntax_deferred = self.language.is_none() && self.reparse.is_none();
+        self
+    }
+
+    pub fn is_syntax_deferred(&self) -> bool {
+        self.syntax_deferred
+    }
+
+    /// A regular consumer may arrive before language detection finishes.
+    /// In that case setting the language later starts the first parse.
+    pub fn ensure_syntax(buffer: &Entity<Self>, cx: &mut App) {
+        if buffer.read(cx).syntax_deferred {
+            buffer.update(cx, |buffer, cx| {
+                buffer.syntax_deferred = false;
+                buffer.reparse(cx, false);
+            });
+        }
+    }
+
     /// Assign a language to the buffer, blocking for up to 1ms to reparse the buffer.
     pub fn set_language(&mut self, language: Option<Arc<Language>>, cx: &mut Context<Self>) {
         self.set_language_(language, true, cx);
@@ -1722,7 +1751,9 @@ impl Buffer {
         let mut file_changed = false;
 
         if let Some(old_file) = self.file.as_ref() {
-            if new_file.path() != old_file.path() {
+            if new_file.path() != old_file.path()
+                || new_file.worktree_id(cx) != old_file.worktree_id(cx)
+            {
                 file_changed = true;
             }
 
@@ -1869,7 +1900,7 @@ impl Buffer {
         if self.text.version() != *self.tree_sitter_data.version() {
             Self::invalidate_tree_sitter_data(&mut self.tree_sitter_data, self.text.snapshot());
         }
-        if self.reparse.is_some() {
+        if self.reparse.is_some() || self.syntax_deferred {
             return;
         }
         let language = if let Some(language) = self.language.clone() {
@@ -3652,6 +3683,27 @@ impl Deref for Buffer {
 }
 
 impl BufferSnapshot {
+    /// Pickers are short-lived, but their queries often share a syntax generation.
+    /// Keep only names and ranges here. The path selects the fallback grammar
+    /// and can change without an edit when a file is renamed.
+    pub fn shared_declarations(&self, path: &std::path::Path) -> Result<Arc<[crate::Declaration]>> {
+        let slot = &self.tree_sitter_data.declarations;
+        if let Some((cached, items)) = slot.get()
+            && cached == path
+        {
+            return Ok(items.clone());
+        }
+        let items: Arc<[_]> = crate::buffer_declarations(self, path)?.into();
+        // A concurrent picker may have finished first. Neither the foreground
+        // thread nor a cancelled query should wait for another worker's parse.
+        let (cached, shared) = slot.get_or_init(|| (path.to_owned(), items.clone()));
+        Ok(if cached == path {
+            shared.clone()
+        } else {
+            items
+        })
+    }
+
     /// Returns [`IndentSize`] for a given line that respects user settings and
     /// language preferences.
     pub fn indent_size_for_line(&self, row: u32) -> IndentSize {

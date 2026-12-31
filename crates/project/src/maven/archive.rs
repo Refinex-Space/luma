@@ -10,6 +10,7 @@ use std::{
 };
 
 const MAX_TEXT: u64 = 2 * 1024 * 1024;
+const MAX_CLASS: u64 = 16 * 1024 * 1024;
 const MAX_JAR: u64 = 128 * 1024 * 1024;
 const MAX_DIRECTORY: u32 = 8 * 1024 * 1024;
 const MAX_ENTRIES: u16 = 32_768;
@@ -261,7 +262,7 @@ impl<'a> Coordinate<'a> {
     }
 }
 
-pub(super) struct Directory {
+pub(crate) struct Directory {
     path: PathBuf,
     #[cfg(unix)]
     handle: File,
@@ -295,7 +296,7 @@ impl Directory {
         Ok(())
     }
 
-    fn root(path: &Path) -> Result<Option<Self>> {
+    pub(crate) fn root(path: &Path) -> Result<Option<Self>> {
         Self::validate(path)?;
         let anchor = path.ancestors().last().context("Missing filesystem root")?;
         let mut directory = Self::open(None, anchor)?.context("Missing filesystem root")?;
@@ -415,7 +416,7 @@ impl Directory {
         self.regular_file(name)
     }
 
-    pub(super) fn regular_file(&self, name: &str) -> Result<Option<File>> {
+    pub(crate) fn regular_file(&self, name: &str) -> Result<Option<File>> {
         // Test reports may use Unicode class names and '$' for nested classes.
         ensure!(
             !name.is_empty()
@@ -470,21 +471,7 @@ impl Directory {
             ensure!(metadata.nlink() == 1, "Unexpected Maven hard link");
         }
         #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle as _;
-            use windows_sys::Win32::Storage::FileSystem::{
-                BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-            };
-            let mut info = BY_HANDLE_FILE_INFORMATION::default();
-            // SAFETY: file owns this open handle throughout the call and info is writable.
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            ensure!(
-                info.dwFileAttributes & 0x400 == 0 && info.nNumberOfLinks == 1,
-                "Maven reparse point or hard link"
-            );
-        }
+        windows_file_identity(&file)?;
         Ok(Some(file))
     }
 
@@ -781,14 +768,14 @@ fn check_records(mut records: &[u8], count: u16) -> Result<()> {
     Ok(())
 }
 
-type JarIndex = ZipFileReader<Cursor<Vec<u8>>>;
+pub(crate) type JarIndex = ZipFileReader<Cursor<Vec<u8>>>;
 
 pub(crate) async fn validate_binary_jar(file: &mut File) -> Result<()> {
     jar_index(file).await?;
     Ok(())
 }
 
-async fn jar_index(file: &mut File) -> Result<(JarIndex, u64)> {
+pub(crate) async fn jar_index(file: &mut File) -> Result<(JarIndex, u64)> {
     let mut footer = jar_footer(file)?;
     let count = u16::from_le_bytes([footer[10], footer[11]]);
     let size = u32::from_le_bytes(footer[12..16].try_into()?);
@@ -999,25 +986,208 @@ pub(crate) async fn processor_services(repository: &Path, key: &str) -> Result<V
     Ok(services.into_iter().collect())
 }
 
+#[cfg(windows)]
+fn windows_file_identity(file: &File) -> Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns this open handle throughout the call and info is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    ensure!(
+        info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 && info.nNumberOfLinks == 1,
+        "Maven reparse point or hard link"
+    );
+    Ok((
+        u64::from(info.dwVolumeSerialNumber),
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
+}
+
+fn open_jar(path: &Path) -> Result<(Directory, File)> {
+    ensure!(
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("jar")),
+        "Expected a JAR file"
+    );
+    let directory = Directory::root(path.parent().context("Missing JAR parent")?)?
+        .context("Missing JAR directory")?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Invalid JAR filename")?;
+    let file = directory.regular_file(name)?.context("Missing JAR file")?;
+    Ok((directory, file))
+}
+
+#[derive(PartialEq, Eq)]
+struct JarStamp {
+    identity: (u64, u64),
+    length: u64,
+    modified: std::time::SystemTime,
+}
+
+impl JarStamp {
+    fn read(file: &File) -> Result<Self> {
+        let metadata = file.metadata()?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt as _;
+            ensure!(metadata.nlink() == 1, "Linked or removed JAR");
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(windows)]
+        let identity = windows_file_identity(file)?;
+        #[cfg(not(any(unix, windows)))]
+        let identity = bail!("Persistent JAR identities are unavailable");
+        Ok(Self {
+            identity,
+            length: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+
+    fn verify(&self, path: &Path, file: &File) -> Result<()> {
+        // A cache refresh can replace a parent directory while the original handle remains valid.
+        let (_directory, current) = open_jar(path)?;
+        ensure!(
+            *self == Self::read(file)? && *self == Self::read(&current)?,
+            "JAR changed during read"
+        );
+        Ok(())
+    }
+}
+
+fn class_version(entry: &str, binary: &str) -> Option<u32> {
+    let (version, path) = entry.strip_prefix("META-INF/versions/")?.split_once('/')?;
+    if path != binary
+        || version.starts_with('0')
+        || !version.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    version.parse().ok().filter(|version| *version >= 9)
+}
+
+fn multi_release(mut bytes: &[u8]) -> Result<bool> {
+    // Manifest lines can be folded between UTF-8 bytes. Only the main section controls versioning.
+    let mut header = Vec::new();
+    let mut enabled = None;
+    loop {
+        let end = bytes
+            .iter()
+            .position(|byte| matches!(byte, b'\r' | b'\n'))
+            .unwrap_or(bytes.len());
+        let (line, rest) = bytes.split_at(end);
+        bytes = match rest {
+            [b'\r', b'\n', tail @ ..] | [_, tail @ ..] => tail,
+            [] => &[],
+        };
+        if let Some(continuation) = line.strip_prefix(b" ") {
+            ensure!(!header.is_empty(), "Invalid manifest continuation");
+            header.extend_from_slice(continuation);
+            continue;
+        }
+        if !header.is_empty() {
+            let (name, value) = str::from_utf8(&header)?
+                .split_once(": ")
+                .context("Invalid JAR manifest header")?;
+            if name.eq_ignore_ascii_case("Multi-Release") {
+                ensure!(enabled.is_none(), "Duplicate Multi-Release header");
+                enabled = Some(value.eq_ignore_ascii_case("true"));
+            }
+        }
+        if line.is_empty() {
+            return Ok(enabled.unwrap_or(false));
+        }
+        header.clear();
+        header.extend_from_slice(line);
+    }
+}
+
+pub(crate) async fn read_class(
+    path: &Path,
+    internal: &str,
+    release: Option<u32>,
+) -> Result<Vec<u8>> {
+    const MANIFEST: &str = "META-INF/MANIFEST.MF";
+    ensure!(
+        safe_path(internal)
+            && !internal.contains('.')
+            && crate::java_annotation_processing::class_name(&internal.replace('/', ".")),
+        "Invalid Java binary name"
+    );
+    let (_directory, mut file) = open_jar(path)?;
+    let stamp = JarStamp::read(&file)?;
+    let (index, offset) = jar_index(&mut file).await?;
+    let binary = format!("{internal}.class");
+    let mut selected = binary.as_str();
+    let mut versioned = None;
+    let mut manifest = false;
+    for entry in index.file().entries() {
+        let name = entry.filename().as_str()?;
+        if name == MANIFEST {
+            manifest = true;
+        } else if let Some(version) = class_version(name, &binary)
+            && release.is_none_or(|target| version <= target)
+            && versioned.is_none_or(|(best, _)| version > best)
+        {
+            versioned = Some((version, name));
+        }
+    }
+    if let Some((_, name)) = versioned
+        && manifest
+    {
+        let bytes =
+            read_checked_bytes(file.try_clone()?, &index, offset, MANIFEST, MAX_TEXT).await?;
+        if multi_release(&bytes)? {
+            ensure!(release.is_some(), "Unknown target for multi-release class");
+            selected = name;
+        }
+    }
+    ensure!(
+        JarStamp::read(&file)? == stamp,
+        "JAR changed during indexing"
+    );
+    let bytes = read_checked_bytes(file.try_clone()?, &index, offset, selected, MAX_CLASS).await?;
+    stamp.verify(path, &file)?;
+    Ok(bytes)
+}
+
 async fn read_checked_entry(
-    mut file: File,
+    file: File,
     index: JarIndex,
     directory_offset: u64,
     entry: &str,
     limit: u64,
 ) -> Result<String> {
+    let bytes = read_checked_bytes(file, &index, directory_offset, entry, limit).await?;
+    ensure!(!bytes.contains(&0), "Invalid Java source data");
+    String::from_utf8(bytes).map_err(|_| anyhow!("Expected UTF-8 Java source"))
+}
+
+pub(crate) async fn read_checked_bytes(
+    mut file: File,
+    index: &JarIndex,
+    directory_offset: u64,
+    entry: &str,
+    limit: u64,
+) -> Result<Vec<u8>> {
     let (position, source) = index
         .file()
         .entries()
         .iter()
         .enumerate()
         .find(|(_, file)| file.filename().as_str().ok() == Some(entry))
-        .context("Missing Java source entry")?;
+        .context("Missing JAR entry")?;
     let size = source.uncompressed_size();
     let checksum = source.crc32();
     ensure!(
         size <= limit && source.compressed_size() <= limit,
-        "Oversized Java source"
+        "Oversized JAR entry"
     );
 
     // The seek reader skips the local name. Check it before trusting the data offset.
@@ -1039,11 +1209,11 @@ async fn read_checked_entry(
                 + u64::from(extra_length)
                 + source.compressed_size()
                 <= directory_offset,
-        "Invalid Java source header"
+        "Invalid JAR entry header"
     );
     let mut name = vec![0; entry.len()];
     file.read_exact(&mut name)?;
-    ensure!(name == entry.as_bytes(), "Mismatched Java source name");
+    ensure!(name == entry.as_bytes(), "Mismatched JAR entry name");
     let mut archive = ZipFileReader::from_raw_parts(
         BufReader::new(smol::fs::File::from(file)),
         index.file().clone(),
@@ -1052,10 +1222,10 @@ async fn read_checked_entry(
     let mut bytes = Vec::new();
     (&mut reader).take(size + 1).read_to_end(&mut bytes).await?;
     ensure!(
-        bytes.len() as u64 == size && checksum == reader.compute_hash() && !bytes.contains(&0),
-        "Invalid Java source data"
+        bytes.len() as u64 == size && checksum == reader.compute_hash(),
+        "Invalid JAR entry data"
     );
-    String::from_utf8(bytes).map_err(|_| anyhow!("Expected UTF-8 Java source"))
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1066,6 +1236,10 @@ mod tests {
 
     const COORDINATE: &str = "org.example:demo:1.9";
     const SOURCE: &str = "org/example/Worker.java";
+    const INTERNAL: &str = "org/example/Worker$Nested";
+    const BINARY: &str = "org/example/Worker$Nested.class";
+    const MANIFEST: &str = "META-INF/MANIFEST.MF";
+    const JAVA_17: &str = "META-INF/versions/17/org/example/Worker$Nested.class";
 
     fn repository() -> Result<(tempfile::TempDir, PathBuf)> {
         let root = tempfile::tempdir()?;
@@ -1085,6 +1259,217 @@ mod tests {
                 .await?;
         }
         Ok(writer.close().await?)
+    }
+
+    async fn class_from_bytes(
+        bytes: &[u8],
+        internal: &str,
+        target: Option<u32>,
+    ) -> Result<Vec<u8>> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("demo.jar");
+        fs::write(&path, bytes)?;
+        read_class(&path, internal, target).await
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn class_bytes_reject_non_jar_paths_and_linked_archives() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        smol::block_on(async {
+            let (root, folder) = repository()?;
+            let path = folder.join("demo.jar");
+            let bytes = jar(&[(BINARY, b"data")]).await?;
+            fs::write(&path, &bytes)?;
+            let wrong_type = folder.join("demo.zip");
+            fs::write(&wrong_type, &bytes)?;
+            let alias = root.path().join("alias");
+            let link = root.path().join("linked.jar");
+            symlink(&folder, &alias)?;
+            symlink(&path, &link)?;
+            for invalid in [
+                wrong_type,
+                link,
+                alias.join("demo.jar"),
+                folder.join("../1.9/demo.jar"),
+            ] {
+                assert!(read_class(&invalid, INTERNAL, None).await.is_err());
+            }
+            assert_eq!(read_class(&path, INTERNAL, None).await?, b"data");
+            fs::hard_link(&path, folder.join("hard.jar"))?;
+            assert!(read_class(&path, INTERNAL, None).await.is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn class_bytes_recheck_identity_and_modification_after_opening() -> Result<()> {
+        let (_root, folder) = repository()?;
+        let path = folder.join("demo.jar");
+        fs::write(&path, b"first")?;
+        let file = File::open(&path)?;
+        let before = JarStamp::read(&file)?;
+        before.verify(&path, &file)?;
+        let modified = before.modified + std::time::Duration::from_secs(10);
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)?;
+        assert!(before.verify(&path, &file).is_err());
+        let before = JarStamp::read(&file)?;
+        fs::rename(&path, folder.join("old.jar"))?;
+        fs::write(&path, b"other")?;
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(before.modified)?;
+        assert!(before.verify(&path, &file).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn class_bytes_select_only_eligible_versions_of_the_exact_binary_name() -> Result<()> {
+        smol::block_on(async {
+            let bytes = jar(&[
+                (
+                    MANIFEST,
+                    b"Manifest-Version: 1.0\r\nmULTI-Release: Tr\r\n Ue\r\n\r\n",
+                ),
+                (BINARY, b"\xca\xfe\xba\xbe\0\x08"),
+                (JAVA_17, b"17"),
+                ("META-INF/versions/9/org/example/Worker$Nested.class", b"9"),
+                ("META-INF/versions/8/org/example/Worker$Nested.class", b"8"),
+                (
+                    "META-INF/versions/018/org/example/Worker$Nested.class",
+                    b"018",
+                ),
+                (
+                    "META-INF/versions/21/org/example/Worker$Nested.class",
+                    b"21",
+                ),
+                (
+                    "META-INF/versions/20/extra/org/example/Worker$Nested.class",
+                    b"other",
+                ),
+                ("org/example/Worker.class", b"outer"),
+            ])
+            .await?;
+            for (target, expected) in [
+                (8, b"\xca\xfe\xba\xbe\0\x08".as_slice()),
+                (9, b"9"),
+                (16, b"9"),
+                (17, b"17"),
+                (20, b"17"),
+                (21, b"21"),
+                (25, b"21"),
+            ] {
+                assert_eq!(
+                    class_from_bytes(&bytes, INTERNAL, Some(target)).await?,
+                    expected
+                );
+            }
+            assert!(class_from_bytes(&bytes, INTERNAL, None).await.is_err());
+            assert_eq!(
+                class_from_bytes(&bytes, "org/example/Worker", None).await?,
+                b"outer"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn class_bytes_require_the_main_manifest_to_enable_version_overrides() -> Result<()> {
+        smol::block_on(async {
+            for manifest in [
+                None,
+                Some(b"Manifest-Version: 1.0\nMulti-Release: false\n".as_slice()),
+                Some(b"Manifest-Version: 1.0\n\nName: a\nMulti-Release: true\n"),
+                Some(b"Manifest-Version: 1.0\nOther: text\n Multi-Release: true\n"),
+            ] {
+                let mut entries = vec![(JAVA_17, b"versioned".as_slice()), (BINARY, b"root")];
+                if let Some(value) = manifest {
+                    entries.push((MANIFEST, value));
+                }
+                let bytes = jar(&entries).await?;
+                for target in [None, Some(17)] {
+                    assert_eq!(class_from_bytes(&bytes, INTERNAL, target).await?, b"root");
+                }
+            }
+            let bytes = jar(&[(JAVA_17, b"only")]).await?;
+            assert!(class_from_bytes(&bytes, INTERNAL, Some(17)).await.is_err());
+            let bytes = jar(&[(MANIFEST, b"Multi-Release: true\r\r"), (JAVA_17, b"only")]).await?;
+            assert!(class_from_bytes(&bytes, INTERNAL, Some(16)).await.is_err());
+            assert!(class_from_bytes(&bytes, INTERNAL, None).await.is_err());
+            assert_eq!(class_from_bytes(&bytes, INTERNAL, Some(17)).await?, b"only");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn class_bytes_reject_ambiguous_names_and_damaged_archives() -> Result<()> {
+        smol::block_on(async {
+            for bytes in [
+                jar(&[(BINARY, b"first"), (BINARY, b"second")]).await?,
+                jar(&[(BINARY, b"ok"), ("../other", b"bad")]).await?,
+                jar(&[
+                    (MANIFEST, b"Multi-Release: false\nMulti-Release: true\n"),
+                    (BINARY, b"base"),
+                    (JAVA_17, b"other"),
+                ])
+                .await?,
+            ] {
+                assert!(class_from_bytes(&bytes, INTERNAL, Some(17)).await.is_err());
+            }
+            let bytes = jar(&[(BINARY, b"data"), (JAVA_17, b"versioned")]).await?;
+            for name in [
+                "org/example/Worker$Nested.class",
+                "../org/example/Worker$Nested",
+                "META-INF/versions/17/org/example/Worker$Nested",
+                "org.example.Worker$Nested",
+            ] {
+                assert!(class_from_bytes(&bytes, name, Some(17)).await.is_err());
+            }
+            let central = bytes
+                .windows(4)
+                .position(|window| window == b"PK\x01\x02")
+                .context("header")?;
+            for index in [30, central + 16, central + 24] {
+                let mut damaged = bytes.clone();
+                damaged[index] ^= 1;
+                assert!(
+                    class_from_bytes(&damaged, INTERNAL, Some(17))
+                        .await
+                        .is_err()
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn class_bytes_keep_separate_binary_and_text_limits() -> Result<()> {
+        smol::block_on(async {
+            let data = vec![0; MAX_TEXT as usize + 1];
+            let bytes = jar(&[(BINARY, &data)]).await?;
+            assert_eq!(class_from_bytes(&bytes, INTERNAL, None).await?, data);
+            let data = vec![0; 16 * 1024 * 1024 + 1];
+            let bytes = jar(&[(BINARY, &data)]).await?;
+            assert!(class_from_bytes(&bytes, INTERNAL, None).await.is_err());
+            let (root, folder) = repository()?;
+            for text in [b"\0".as_slice(), b"\xff", &[b' '; 65537]] {
+                let service = "META-INF/services/javax.annotation.processing.Processor";
+                fs::write(folder.join("demo-1.9.jar"), jar(&[(service, text)]).await?)?;
+                assert!(processor_services(root.path(), COORDINATE).await.is_err());
+                if text.len() < 2 {
+                    fs::write(
+                        folder.join("demo-1.9-sources.jar"),
+                        jar(&[(SOURCE, text)]).await?,
+                    )?;
+                    assert!(read_source(root.path(), COORDINATE, SOURCE).await.is_err());
+                }
+            }
+            Ok(())
+        })
     }
 
     #[test]

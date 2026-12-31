@@ -3,7 +3,7 @@ use crate::{
     Project, WorktreeId,
     gradle::GradleProject,
     java_project::{JavaImportStatus, JavaProjectSnapshot, generated::Access},
-    maven::{MavenModel, MavenStatus},
+    maven::MavenModel,
     trusted_worktrees::TrustedWorktrees,
 };
 use gpui::App;
@@ -35,6 +35,7 @@ struct Models {
     gradle: Vec<Arc<GradleProject>>,
     java: Vec<Arc<JavaProjectSnapshot>>,
     roots: BTreeMap<WorktreeId, PathBuf>,
+    generated: BTreeSet<PathBuf>,
 }
 
 fn same_models<T>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
@@ -43,7 +44,13 @@ fn same_models<T>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
 
 impl Models {
     fn current(project: &Project, cx: &App) -> Self {
-        let mut models = Self::default();
+        let mut models = Self {
+            generated: project
+                .generated_java_directories()
+                .map(Path::to_owned)
+                .collect(),
+            ..Default::default()
+        };
         for handle in project.visible_worktrees(cx) {
             let tree = handle.read(cx);
             if !tree.is_local() || tree.is_single_file() {
@@ -62,13 +69,7 @@ impl Models {
         }
         if let Some(store) = &project.maven {
             for reactor in store.read(cx).roots() {
-                if !reactor.stale
-                    && matches!(
-                        reactor.status,
-                        MavenStatus::Ready | MavenStatus::Succeeded | MavenStatus::Running(_)
-                    )
-                    && let Some(model) = &reactor.model
-                {
+                if let Some(model) = reactor.current_model() {
                     models.maven.push(model.clone());
                 }
             }
@@ -79,6 +80,7 @@ impl Models {
 
     fn matches(&self, other: &Models) -> bool {
         self.roots == other.roots
+            && self.generated == other.generated
             && same_models(&self.java, &other.java)
             && same_models(&self.gradle, &other.gradle)
             && same_models(&self.maven, &other.maven)
@@ -142,6 +144,7 @@ struct Tree {
     files: worktree::Snapshot,
     access: Access,
     overrides: Vec<(PathBuf, Filter)>,
+    visibility: Vec<(Arc<RelPath>, crate::WorktreeSettings)>,
 }
 
 pub struct Input {
@@ -290,6 +293,7 @@ impl Project {
                     files: handle.read(cx).snapshot(),
                     access: Access::new(self, *id, cx).context(message)?,
                     overrides,
+                    visibility: crate::symbol_index::directory_policies(*id, cx),
                 },
             );
         }
@@ -355,6 +359,18 @@ fn is_input(path: &Path) -> bool {
 }
 
 impl Input {
+    /// Validate a configured name before a worktree is available. The scan
+    /// still checks ownership, access, conflicts and the file on disk.
+    pub fn valid_report_path(relative: &Path) -> bool {
+        regular_relative(relative)
+            && matches!(
+                relative
+                    .extension()
+                    .and_then(|extension| extension.to_str()),
+                Some("xml" | "json")
+            )
+    }
+
     fn tree(&self, path: &Path) -> Option<(&Path, &Tree)> {
         path.ancestors().find_map(|parent| {
             self.trees
@@ -380,7 +396,12 @@ impl Input {
         let Ok(relative) = path.strip_prefix(root) else {
             return false;
         };
-        if !regular_relative(relative)
+        let valid_name = if report {
+            Self::valid_report_path(relative)
+        } else {
+            regular_relative(relative)
+        };
+        if !valid_name
             || !tree.access.allows(path)
             || self.dirty.contains(path)
             || !self.filter(path).accepts(relative, report)
@@ -388,15 +409,23 @@ impl Input {
             return false;
         }
         if report {
-            return matches!(
-                path.extension().and_then(|s| s.to_str()),
-                Some("xml" | "json")
-            );
+            return true;
         }
         let Ok(rel) = RelPath::new(relative, tree.files.path_style()) else {
             return false;
         };
         is_input(path)
+            && !self.settings.excluded.is_match(relative)
+            && !tree.overrides.iter().any(|(directory, filter)| {
+                path.starts_with(directory) && filter.excluded.is_match(relative)
+            })
+            && tree.visibility.iter().all(|(directory, policy)| {
+                !rel.starts_with(directory)
+                    || crate::symbol_index::visible_source_settings(policy, &rel, false)
+            })
+            && !path
+                .ancestors()
+                .any(|part| self.models.generated.contains(part))
             && !tree.files.is_path_ignored(&rel)
             && tree.files.entry_for_path(&rel).is_some_and(|entry| {
                 entry.is_file()
@@ -407,11 +436,10 @@ impl Input {
                     && !entry.is_external
                     && entry.canonical_path.is_none()
             })
-            && !relative.components().any(|c| {
-                matches!(
-                    c.as_os_str().to_str(),
-                    Some("target" | "build" | "dist" | "vendor")
-                )
+            && !relative.iter().any(|part| match part.to_str() {
+                Some("target") => !super::target_is_java_package(relative),
+                Some("build" | "dist" | "vendor") => true,
+                _ => false,
             })
     }
 
@@ -1325,6 +1353,99 @@ impl Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn java_quality_package_checks_follow_nested_visibility_and_user_exclusions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::trusted_worktrees::{self, PathTrust};
+        use settings::{LocalSettingsKind, LocalSettingsPath, SettingsStore};
+        use util::rel_path::rel_path;
+
+        let root = Path::new(util::path!("/modules"));
+        let fs = fs::FakeFs::new(cx.executor());
+        let package = "app/src/org/example/target";
+        let visible = root.join(package).join("Visible.java");
+        let hidden = root.join(package).join("Hidden.java");
+        fs.insert_tree(
+            root.join(package).as_path(),
+            serde_json::json!({"Visible.java": "", "Hidden.java": ""}),
+        )
+        .await;
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let project = Project::test_with_worktree_trust(fs, [root], cx).await;
+        let tree = project.read_with(cx, |project, cx| {
+            project
+                .find_project_path(&visible, cx)
+                .expect("package")
+                .worktree_id
+        });
+        cx.update(|cx| {
+            let store = project.read(cx).worktree_store();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust")
+                .update(cx, |trust, cx| {
+                    trust.trust(
+                        &store,
+                        [PathTrust::Worktree(tree)].into_iter().collect(),
+                        cx,
+                    );
+                });
+        });
+        let directory: Arc<RelPath> = rel_path("app").into();
+        cx.update_global::<SettingsStore, _>(|settings, cx| {
+            settings
+                .set_local_settings(
+                    tree,
+                    LocalSettingsPath::InWorktree(directory.clone()),
+                    LocalSettingsKind::Settings,
+                    Some(r#"{"private_files":["**/Hidden.java"]}"#),
+                    cx,
+                )
+                .expect("local visibility");
+        });
+        let input = |user: Config, cx: &mut gpui::TestAppContext| {
+            project
+                .update(cx, |project, cx| {
+                    let local = Config {
+                        exclude: Some(vec!["**/Other.java".into()]),
+                        ..Default::default()
+                    };
+                    project.java_quality_input(user, vec![(tree, directory.clone(), local)], cx)
+                })
+                .expect("scope")
+        };
+        let before = input(Config::default(), cx);
+        assert!(!before.permitted(&visible, false));
+        assert!(
+            before
+                .tree(&visible)
+                .expect("tree")
+                .1
+                .files
+                .deferred_scan_dir_count()
+                > 0
+        );
+        let discovery = cx.update(|cx| {
+            crate::symbol_index::prepare_inspection_sources(&project, |_, _, _| true, cx)
+        });
+        assert!(discovery.await.expect("load deferred package"));
+        let mut unrestricted = input(Config::default(), cx);
+        assert!(unrestricted.permitted(&visible, false));
+        assert!(!unrestricted.permitted(&hidden, false));
+        unrestricted.models.generated.insert(root.join(package));
+        assert!(!unrestricted.permitted(&visible, false));
+        let user = Config {
+            exclude: Some(vec!["**/target/**".into()]),
+            ..Default::default()
+        };
+        assert!(!input(user, cx).permitted(&visible, false));
+    }
+
     #[test]
     fn analyzer_metadata_cannot_smuggle_sensitive_fragments_into_the_summary() -> Result<()> {
         let marker = ["ghp", &"xy12".repeat(8)].join("_");
@@ -1431,6 +1552,7 @@ mod tests {
         let nested = Tree {
             files: parent.files.clone(),
             access: parent.access.clone(),
+            visibility: parent.visibility.clone(),
             overrides: vec![(
                 inner.clone(),
                 Filter::new(Config {

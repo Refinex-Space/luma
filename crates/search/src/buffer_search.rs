@@ -5129,36 +5129,22 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_shift_enter_selects_previous_match_with_jetbrains_keymap(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_shift_enter_selects_previous_match_with_native_keymap(cx: &mut TestAppContext) {
         init_globals(cx);
         let buffer = cx.new(|cx| Buffer::local("zed\nzed\nzed\n", cx));
         let mut editor = None;
         let window = cx.add_window(|window, cx| {
-            // Load the keymaps in the same order (and with the same sources) as
-            // `load_default_keymap` does, so precedence matches a real session
-            // with `base_keymap: JetBrains`.
-            let mut default_bindings = settings::KeymapFile::load_asset_allow_partial_failure(
+            for path in [
                 settings::DEFAULT_KEYMAP_PATH,
-                cx,
-            )
-            .unwrap();
-            for binding in &mut default_bindings {
-                binding.set_meta(settings::KeybindSource::Default.meta());
+                settings::SPECIFIC_OVERRIDES_KEYMAP_PATH,
+            ] {
+                let mut bindings = settings::KeymapFile::load_asset_allow_partial_failure(path, cx)
+                    .expect("native keymap");
+                for binding in &mut bindings {
+                    binding.set_meta(settings::KeybindSource::Default.meta());
+                }
+                cx.bind_keys(bindings);
             }
-            cx.bind_keys(default_bindings);
-
-            let jetbrains_keymap_path = settings::BaseKeymap::JetBrains
-                .asset_path()
-                .expect("JetBrains base keymap should have an asset path");
-            let mut jetbrains_bindings =
-                settings::KeymapFile::load_asset_allow_partial_failure(jetbrains_keymap_path, cx)
-                    .unwrap();
-            for binding in &mut jetbrains_bindings {
-                binding.set_meta(settings::KeybindSource::Base.meta());
-            }
-            cx.bind_keys(jetbrains_bindings);
 
             editor = Some(cx.new(|cx| Editor::for_buffer(buffer.clone(), None, window, cx)));
             let mut search_bar = BufferSearchBar::new(None, window, cx);

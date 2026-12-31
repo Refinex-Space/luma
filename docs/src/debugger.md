@@ -1,28 +1,22 @@
 ---
-title: Debugger - Zed
-description: Debug code in Zed with the Debug Adapter Protocol (DAP). Breakpoints, stepping, variable inspection across multiple languages.
+title: Debugger - Luma
+description: Debug code in Luma with the Debug Adapter Protocol (DAP). Breakpoints, stepping, variable inspection across multiple languages.
 ---
 
 # Debugger
 
-Zed uses the [Debug Adapter Protocol (DAP)](https://microsoft.github.io/debug-adapter-protocol/) to provide debugging functionality across multiple programming languages.
-DAP is a standardized protocol that defines how debuggers, editors, and IDEs communicate with each other.
-It allows Zed to support various debuggers without needing to implement language-specific debugging logic.
-Zed implements the client side of the protocol, and various _debug adapters_ implement the server side.
-
-This protocol enables features like setting breakpoints, stepping through code, inspecting variables,
-and more, in a consistent manner across different programming languages and runtime environments.
+Use the **Debug** tool window to inspect the current thread, compare stack frames and watch variables change. Luma connects to each language's debugger through the [Debug Adapter Protocol (DAP)](https://microsoft.github.io/debug-adapter-protocol/). Available controls depend on the adapter and the selected process.
 
 ## Supported Languages
 
-To debug code written in a specific language, Zed needs to find a debug adapter for that language. Some debug adapters are provided by Zed without additional setup, and some are provided by [language extensions](./extensions/debugger-extensions.md). The following languages currently have debug adapters available:
+To debug code written in a specific language, Luma needs to find a debug adapter for that language. Some debug adapters are provided by Luma without additional setup, and some are provided by [language extensions](./extensions/debugger-extensions.md). The following languages currently have debug adapters available:
 
 <!-- keep this sorted -->
 
 - [C](./languages/c.md#debugging) (built-in)
 - [C++](./languages/cpp.md#debugging) (built-in)
 - [Go](./languages/go.md#debugging) (built-in)
-- [Java](./languages/java.md#debugging) (provided by extension)
+- [Java](./languages/java.md#debugging) (built-in Java integration with separately installed debug tools)
 - [JavaScript](./languages/javascript.md#debugging) (built-in)
 - [PHP](./languages/php.md#debugging) (built-in)
 - [Python](./languages/python.md#debugging) (built-in)
@@ -33,13 +27,29 @@ To debug code written in a specific language, Zed needs to find a debug adapter 
 
 > If your language isn't listed, you can contribute by adding a debug adapter for it. Check out our [debugger extensions](./extensions/debugger-extensions.md) documentation for more information.
 
-Follow those links for language- and adapter-specific information and examples, or read on for more about Zed's general debugging features that apply to all adapters.
+Follow those links for language- and adapter-specific information and examples, or read on for more about Luma's general debugging features that apply to all adapters.
 
 ## Getting Started
 
-For most languages, the fastest way to get started is to run {#action debugger::Start} ({#kb debugger::Start}). This opens the _new process modal_, which shows you a contextual list of preconfigured debug tasks for the current project. Debug tasks are created from tests, entry points (like a `main` function), and from other sources — consult the documentation for your language for full information about what's supported.
+Press {#kb debugger::ChooseDebugConfiguration} to choose a debug configuration for this project. Depending on language support, the picker can include tests and entry points such as `main`. To debug the selected configuration, press {#kb debugger::DebugSelectedConfiguration}. If there is no matching selection, Luma opens the picker.
 
-You can open the same modal by clicking the "plus" button at the top right of the debug panel.
+For a Java application, open **Run → Java Application…** and check the module, JDK and main class. See the [Java debugging guide](./languages/java.md#debugging) for the one-time tools setup. For a custom launch, use the plus button in **Debug** ({#kb debug_panel::ToggleFocus}) and choose **Launch**.
+
+Press {#kb editor::ToggleBreakpoint} on a line to toggle a breakpoint. When the program pauses, **Frames** shows the current call stack. Choose a frame to inspect its local variables. Use {#kb debugger::ShowExecutionPoint} to return to the top frame of the paused thread, even after opening another file.
+
+| While paused                 | Shortcut                      |
+| ---------------------------- | ----------------------------- |
+| Step over the next statement | {#kb debugger::StepOver}      |
+| Step into a call             | {#kb debugger::StepInto}      |
+| Choose a particular call     | {#kb debugger::SmartStepInto} |
+| Step out to the caller       | {#kb debugger::StepOut}       |
+| Resume execution             | {#kb debugger::Continue}      |
+
+On a line such as `debit(base) + credit(base)`, use **Smart Step Into** and the arrow keys to choose `credit`. Press `Enter` to step into that call or `Esc` to cancel. When the adapter supplies source ranges, Luma highlights the selected call. Resuming execution or changing the thread invalidates the choices. If the adapter lacks target selection, use ordinary **Step Into**.
+
+Press {#kb debugger::StopActiveExecution} to stop the active session. Stopping an attached session disconnects the debugger. For a Java program launched here, **Console** shows program output. At a breakpoint the default layout brings **Variables** forward. A manual tab selection takes precedence.
+
+### Advanced configuration files
 
 For languages that don't provide preconfigured debug tasks (this includes C, C++, and some extension-supported languages), you can define debug configurations in the `.zed/debug.json` file in your project root. This file should be an array of configuration objects:
 
@@ -60,31 +70,28 @@ For languages that don't provide preconfigured debug tasks (this includes C, C++
 
 Check the documentation for your language for example configurations covering typical use-cases. Once you've added configurations to `.zed/debug.json`, they'll appear in the list in the new process modal.
 
-Zed will also load debug configurations from `.vscode/launch.json`, and show them in the new process modal if no configurations are found in `.zed/debug.json`.
+Luma discovers project configurations in `.zed/debug.json`, including those in nested modules. When several configurations have the same label, check the project and directory before launching. Removing a configuration also removes its entry in the recent list. Files from other editors remain available as ordinary text.
 
 #### Global debug configurations
 
-If you run the same launch profiles across multiple projects, you can store them once in your user configuration. Invoke {#action zed::OpenDebugTasks} from the command palette to open the global `debug.json` file; Zed creates it next to your user `settings.json` and keeps it in sync with the debugger UI. The file lives at:
+To share a configuration across your projects, press {#kb search::FindAction} and run {#action zed::OpenDebugTasks}. Luma opens `debug.json` next to your personal `settings.json`. Both the personal and project files contain an array of configurations.
 
-- **macOS:** `~/Library/Application Support/Zed/debug.json`
-- **Linux/BSD:** `$XDG_CONFIG_HOME/zed/debug.json` (falls back to `~/.config/zed/debug.json`)
-- **Windows:** `%APPDATA%\Zed\debug.json`
-
-Populate this file with the same array of objects you would place in `.zed/debug.json`. Any scenarios defined there are merged into every workspace, so your favorite launch presets appear automatically in the "New Debug Session" dialog.
+- **macOS** uses `~/.config/luma/debug.json`.
+- **Linux and FreeBSD** use `$XDG_CONFIG_HOME/luma/debug.json`, falling back to `~/.config/luma/debug.json`.
+- **Windows** uses `%APPDATA%\Luma\debug.json`.
 
 ### Launching & Attaching
 
-The Zed debugger offers two ways to debug your program; you can either _launch_ a new instance of your program or _attach_ to an existing process.
-Which one you choose depends on what you are trying to achieve.
+You can _launch_ a new instance of your program or _attach_ to an existing process.
 
-When launching a new instance, Zed (and the underlying debug adapter) can often do a better job at picking up the debug information compared to attaching to an existing process, since it controls the lifetime of a whole program.
+When launching a new instance, Luma (and the underlying debug adapter) can often do a better job at picking up the debug information compared to attaching to an existing process, since it controls the lifetime of a whole program.
 Running unit tests or a debug build of your application is a good use case for launching.
 
 Compared to launching, attaching to an existing process might seem inferior, but that's far from the truth; there are cases where you cannot afford to restart your program, because for example, the bug is not reproducible outside of a production environment or some other circumstances.
 
 ## Configuration
 
-Zed requires the `adapter` and `label` fields for all debug tasks. In addition, Zed will use the `build` field to run any necessary setup steps before the debugger starts [(see below)](#build-tasks), and can accept a `tcp_connection` field to connect to an existing process.
+Luma requires the `adapter` and `label` fields for all debug tasks. In addition, Luma will use the `build` field to run any necessary setup steps before the debugger starts [(see below)](#build-tasks), and can accept a `tcp_connection` field to connect to an existing process.
 
 All other fields are provided by the debug adapter and can contain [task variables](./tasks.md#variables). Most adapters support `request`, `program`, and `cwd`:
 
@@ -93,11 +100,11 @@ All other fields are provided by the debug adapter and can contain [task variabl
   {
     // The label for the debug configuration and used to identify the debug session inside the debug panel & new process modal
     "label": "Example Start debugger config",
-    // The debug adapter that Zed should use to debug the program
+    // The debug adapter that Luma should use to debug the program
     "adapter": "Example adapter name",
     // Request:
-    //  - launch: Zed will launch the program if specified, or show a debug terminal with the right configuration
-    //  - attach: Zed will attach to a running program to debug it, or when the process_id is not specified, will show a process picker (only supported for node currently)
+    //  - launch: Luma will launch the program if specified, or show a debug terminal with the right configuration
+    //  - attach: Luma will attach to a running program to debug it, or when the process_id is not specified, will show a process picker (only supported for node currently)
     "request": "launch",
     // The program to debug. This field supports path resolution with ~ or . symbols.
     "program": "path_to_program",
@@ -111,7 +118,7 @@ Check your debug adapter's documentation for more information on the fields it s
 
 ### Build tasks
 
-Zed allows embedding a Zed task in the `build` field that is run before the debugger starts. This is useful for setting up the environment or running any necessary setup steps before the debugger starts.
+Luma allows embedding a Luma task in the `build` field that is run before the debugger starts. This is useful for setting up the environment or running any necessary setup steps before the debugger starts.
 
 ```json [debug]
 [
@@ -144,28 +151,38 @@ Build tasks can also refer to the existing tasks by unsubstituted label:
 
 ### Automatic scenario creation
 
-Given a Zed task, Zed can automatically create a scenario for you. Automatic scenario creation also powers our scenario creation from gutter.
+Given a Luma task, Luma can automatically create a scenario for you. Automatic scenario creation also powers our scenario creation from gutter.
 Automatic scenario creation is currently supported for Rust, Go, Python, JavaScript, and TypeScript.
 
 ## Breakpoints
 
-To set a breakpoint, simply click next to the line number in the editor gutter.
-Breakpoints can be tweaked depending on your needs; to access additional options of a given breakpoint, right-click on the breakpoint icon in the gutter and select the desired option.
-At present, you can:
+Click next to a line number or press {#kb editor::ToggleBreakpoint} to set a line breakpoint.
+Right-click the marker to set a condition or a hit count. The debug adapter determines
+the expression syntax. To record a value without stopping, set a logpoint on a separate line.
 
-- Add a log to a breakpoint, which will output a log message whenever that breakpoint is hit.
-- Make the breakpoint conditional, which will only stop at the breakpoint when the condition is met. The syntax for conditions is adapter-specific.
-- Add a hit count to a breakpoint, which will only stop at the breakpoint after it's hit a certain number of times.
-- Disable a breakpoint, which will prevent it from being hit while leaving it visible in the gutter.
+Open **Breakpoints** with {#kb debugger::FocusBreakpointList}. Select a row and press
+`Space` to disable or re-enable it. The list also shows the exception filters supported
+by the active debugger.
 
-Some debug adapters (e.g. CodeLLDB and JavaScript) will also _verify_ whether your breakpoints can be hit; breakpoints that cannot be hit are surfaced more prominently in the UI.
+### Stop once in a loop
 
-All breakpoints enabled for a given project are also listed in "Breakpoints" item in your debugging session UI. From "Breakpoints" item in your UI you can also manage exception breakpoints.
-The debug adapter will then stop whenever an exception of a given kind occurs. Which exception types are supported depends on the debug adapter.
+In a saved file in a local, unshared workspace, choose **Run → Toggle Temporary Line Breakpoint**
+or press {#kb editor::ToggleTemporaryBreakpoint}. You can also hold `Option` on macOS or
+`Alt` on Windows and Linux and click an empty spot in the gutter. A clock marks the line.
+Repeat the action to cancel it. An existing regular breakpoint keeps its settings.
+
+Setting the marker leaves execution where it is. Once the program stops at this line,
+inspect the variables and press {#kb debugger::Continue}. The clock disappears and later
+iterations pass through. Ending the session after a hit also removes the marker.
+If the adapter cannot identify the hit unambiguously, the marker stays in place.
+
+With **Save Breakpoints** enabled, Luma restores temporary breakpoints that have
+yet to fire when you reopen the workspace. To resume a paused program immediately
+and stop at the caret, use {#kb debugger::RunToCursor}.
 
 ## Working with Split Panes
 
-When debugging with multiple split panes open, Zed shows the active debug line in one pane and preserves your layout in others. If you have the same file open in multiple panes, the debugger picks a pane where the file is already the active tab—it won't switch tabs in panes where the file is inactive.
+When debugging with multiple split panes open, Luma shows the active debug line in one pane and preserves your layout in others. If you have the same file open in multiple panes, the debugger picks a pane where the file is already the active tab—it won't switch tabs in panes where the file is inactive.
 
 Once the debugger picks a pane, it continues using that pane for subsequent breakpoints during the session. If you drag the tab with the active debug line to a different split, the debugger tracks the move and uses the new pane.
 
@@ -182,10 +199,10 @@ The settings for the debugger are grouped under the `debugger` key in `settings.
 - `default_width`: Default width in pixels when docked to the left or right (default: `300`).
 - `default_height`: Default height in pixels when docked to the bottom (default: `300`).
 - `stepping_granularity`: Determines the stepping granularity.
-- `save_breakpoints`: Whether the breakpoints should be reused across Zed sessions.
+- `save_breakpoints`: Whether the breakpoints should be reused across Luma sessions.
 - `button`: Whether to show the debug button in the status bar.
 - `timeout`: Time in milliseconds until timeout error when connecting to a TCP debug adapter.
-- `log_dap_communications`: Whether to log messages between active debug adapters and Zed.
+- `log_dap_communications`: Whether to log messages between active debug adapters and Luma.
 - `format_dap_log_messages`: Whether to format DAP messages when adding them to the debug adapter logger.
 
 ### Dock
@@ -248,7 +265,7 @@ The settings for the debugger are grouped under the `debugger` key in `settings.
 
 ### Save Breakpoints
 
-- Description: Whether the breakpoints should be saved across Zed sessions.
+- Description: Whether the breakpoints should be saved across Luma sessions.
 - Default: `true`
 - Setting: `debugger.save_breakpoints`
 
@@ -320,7 +337,7 @@ Inline value hints can also be toggled from the Editor Controls menu in the edit
 
 ### Log Dap Communications
 
-- Description: Whether to log messages between active debug adapters and Zed. (Used for DAP development)
+- Description: Whether to log messages between active debug adapters and Luma. (Used for DAP development)
 - Default: false
 - Setting: debugger.log_dap_communications
 
@@ -356,11 +373,11 @@ Inline value hints can also be toggled from the Editor Controls menu in the edit
 
 ### Customizing Debug Adapters
 
-- Description: Custom program path and arguments to override how Zed launches a specific debug adapter.
+- Description: Custom program path and arguments to override how Luma launches a specific debug adapter.
 - Default: Adapter-specific
 - Setting: `dap.$ADAPTER.binary` and `dap.$ADAPTER.args`
 
-You can pass `binary`, `args`, or both. `binary` should be a path to a _debug adapter_ (like `lldb-dap`) not a _debugger_ (like `lldb` itself). The `args` setting overrides any arguments that Zed would otherwise pass to the adapter.
+You can pass `binary`, `args`, or both. `binary` should be a path to a _debug adapter_ (like `lldb-dap`) not a _debugger_ (like `lldb` itself). The `args` setting overrides any arguments that Luma would otherwise pass to the adapter.
 
 ```json [settings]
 {
@@ -382,7 +399,7 @@ The Debugger supports the following theme options:
 
 ## Troubleshooting
 
-If you're running into problems with the debugger, please [open a GitHub issue](https://github.com/zed-industries/zed/issues/new?template=04_bug_debugger.yml), providing as much context as possible. There are also some features you can use to gather more information about the problem:
+If you're running into problems with the debugger, please [open a GitHub issue](https://github.com/Refinex-Space/luma/issues), providing as much context as possible. There are also some features you can use to gather more information about the problem:
 
-- When you have a session running in the debug panel, you can run the {#action dev::CopyDebugAdapterArguments} action to copy a JSON blob to the clipboard that describes how Zed initialized the session. This is especially useful when the session failed to start, and is great context to add if you open a GitHub issue.
-- You can also use the {#action dev::OpenDebugAdapterLogs} action to see a trace of all of Zed's communications with debug adapters during the most recent debug sessions.
+- When you have a session running in the debug panel, you can run the {#action dev::CopyDebugAdapterArguments} action to copy a JSON blob to the clipboard that describes how Luma initialized the session. This is especially useful when the session failed to start, and is great context to add if you open a GitHub issue.
+- You can also use the {#action dev::OpenDebugAdapterLogs} action to see a trace of all of Luma's communications with debug adapters during the most recent debug sessions.

@@ -1,6 +1,7 @@
 //! Persistence declarations are resolved in the imported Java module graph.
 //! Connection state is deliberately absent from this index.
 mod loader;
+pub(crate) use loader::supports_mapping;
 mod query;
 mod resolver;
 #[cfg(test)]
@@ -272,37 +273,61 @@ impl Drop for Request {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Consumer {
     Explorer,
+    Related,
     JavaContext,
 }
 
-// Replacing an agent request must not revoke the explorer's navigation handles.
-// A trust, server or input change still invalidates both consumers.
+struct Compilation {
+    tree: WorktreeId,
+    server: LanguageServerId,
+    model: Weak<JavaProjectSnapshot>,
+    reader: Arc<loader::Reader>,
+}
+
+// The compiler result has no navigation authority. Every new query resolves
+// fresh locations and cancellation handles, even when the Java input matches.
 #[derive(Default)]
-pub(crate) struct State(BTreeMap<(WorktreeId, Consumer), Request>);
+pub(crate) struct State {
+    requests: BTreeMap<(WorktreeId, Consumer), Request>,
+    compilation: Option<Compilation>,
+}
+
 impl State {
     pub(crate) fn active(&self, tree: WorktreeId) -> bool {
-        [Consumer::Explorer, Consumer::JavaContext]
-            .into_iter()
-            .any(|consumer| {
-                self.0
-                    .get(&(tree, consumer))
-                    .is_some_and(|r| !r.loading_directories)
-            })
+        self.requests
+            .iter()
+            .any(|(&(root, _), request)| tree == root && !request.loading_directories)
     }
+
+    pub(crate) fn invalidate(&mut self, tree: WorktreeId) {
+        self.requests.retain(|&(root, _), _| tree != root);
+    }
+
     pub(crate) fn remove(&mut self, tree: WorktreeId) {
-        self.0.remove(&(tree, Consumer::Explorer));
-        self.0.remove(&(tree, Consumer::JavaContext));
+        self.invalidate(tree);
+        if self
+            .compilation
+            .as_ref()
+            .is_some_and(|input| input.tree == tree)
+        {
+            self.compilation = None;
+        }
     }
+
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        self.requests.clear();
+        self.compilation = None;
     }
+
     pub(crate) fn remove_server(&mut self, id: LanguageServerId) {
-        self.0.retain(|_, request| request.server != id);
-    }
-}
-impl Drop for State {
-    fn drop(&mut self) {
-        self.clear();
+        self.requests.retain(|_, request| request.server != id);
+        if self
+            .compilation
+            .as_ref()
+            .is_some_and(|input| input.server == id)
+        {
+            self.compilation = None;
+        }
     }
 }
 
@@ -406,7 +431,7 @@ mod context_tests {
         let mut state = State::default();
         let mut begin = |consumer| {
             let cancel = Arc::new(AtomicBool::new(false));
-            state.0.insert(
+            state.requests.insert(
                 (tree, consumer),
                 Request {
                     cancel: cancel.clone(),
@@ -417,14 +442,19 @@ mod context_tests {
             cancel
         };
         let explorer = begin(Consumer::Explorer);
+        let previous = begin(Consumer::Related);
+        let related = begin(Consumer::Related);
         let older = begin(Consumer::JavaContext);
         let current = begin(Consumer::JavaContext);
         assert!(older.load(Ordering::Acquire));
+        assert!(previous.load(Ordering::Acquire));
         assert!(!explorer.load(Ordering::Acquire));
+        assert!(!related.load(Ordering::Acquire));
         assert!(!current.load(Ordering::Acquire));
         assert!(state.active(tree));
         state.remove(tree);
         assert!(explorer.load(Ordering::Acquire));
+        assert!(related.load(Ordering::Acquire));
         assert!(current.load(Ordering::Acquire));
         assert!(!state.active(tree));
     }

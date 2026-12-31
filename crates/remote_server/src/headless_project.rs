@@ -390,6 +390,7 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_remove_worktree);
 
         session.add_entity_request_handler(Self::handle_open_buffer_by_path);
+        project::symbol_trace::register_remote_symbol_origins(&lsp_store, &session, cx);
         session.add_entity_request_handler(Self::handle_open_new_buffer);
         session.add_entity_request_handler(Self::handle_find_search_candidates);
         session.add_entity_request_handler(Self::handle_open_server_settings);
@@ -1184,7 +1185,7 @@ impl HeadlessProject {
 
         // Spawn kernel
         let spawn_kernel = |binary: &str, args: &[String]| {
-            let mut command = smol::process::Command::new(binary);
+            let mut command = smol::process::Command::from(util::command::new_std_command(binary));
 
             if !args.is_empty() {
                 for arg in args {

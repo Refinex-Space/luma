@@ -40,6 +40,7 @@ pub struct QuickActionBar {
     show: bool,
     toggle_selections_handle: PopoverMenuHandle<ContextMenu>,
     toggle_settings_handle: PopoverMenuHandle<ContextMenu>,
+    code_action_align_end: bool,
     workspace: WeakEntity<Workspace>,
 }
 
@@ -56,6 +57,7 @@ impl QuickActionBar {
             show: true,
             toggle_selections_handle: Default::default(),
             toggle_settings_handle: Default::default(),
+            code_action_align_end: true,
             workspace: workspace.weak_handle(),
         };
         this.apply_settings(cx);
@@ -120,8 +122,12 @@ impl Render for QuickActionBar {
             editor_value.edit_predictions_enabled_at_cursor(cx);
         let supports_minimap = editor_value.supports_minimap(cx);
         let minimap_enabled = supports_minimap && editor_value.minimap().is_some();
-        let has_available_code_actions = editor_value.has_available_code_actions_for_selection();
         let code_action_enabled = editor_value.code_actions_enabled_for_toolbar(cx);
+        let code_action_reason = editor_value
+            .action_availability(&ToggleCodeActions::default(), cx)
+            .reason();
+        let code_action_check =
+            code_action_enabled.then(|| editor_value.capture_action_check(editor.downgrade(), cx));
         let focus_handle = editor_value.focus_handle(cx);
 
         let search_button = (editor.buffer_kind(cx) == ItemBufferKind::Singleton).then(|| {
@@ -130,7 +136,7 @@ impl Render for QuickActionBar {
                 search::SEARCH_ICON,
                 !self.buffer_search_bar.read(cx).is_dismissed(),
                 Box::new(buffer_search::Deploy::find()),
-                focus_handle,
+                focus_handle.clone(),
                 ui::t("Buffer Search"),
                 {
                     let buffer_search_bar = self.buffer_search_bar.clone();
@@ -143,7 +149,8 @@ impl Render for QuickActionBar {
             )
         });
 
-        let code_actions_dropdown = code_action_enabled.then(|| {
+        let code_actions_dropdown = code_action_check.map(|check| {
+            let editor_bounds = editor.read(cx).last_bounds().copied();
             let is_deployed = {
                 let menu_ref = editor.read(cx).context_menu().borrow();
                 let code_action_menu = menu_ref
@@ -160,57 +167,63 @@ impl Render for QuickActionBar {
                     })
                 })
                 .flatten();
+            let shortcut =
+                ui::KeyBinding::for_action_in(&ToggleCodeActions::default(), &focus_handle, cx)
+                    .keyboard_shortcut_text(window, cx);
             v_flex()
                 .child(
                     IconButton::new("toggle_code_actions_icon", IconName::BoltOutlined)
                         .icon_size(IconSize::Small)
                         .style(ButtonStyle::Subtle)
-                        .disabled(!has_available_code_actions)
-                        .toggle_state(is_deployed)
-                        .when(!is_deployed, |this| {
-                            this.when(has_available_code_actions, |this| {
-                                this.tooltip(Tooltip::for_action_title(
-                                    ui::t("Code Actions"),
-                                    &ToggleCodeActions::default(),
-                                ))
-                            })
-                            .when(
-                                !has_available_code_actions,
-                                |this| {
-                                    this.tooltip(Tooltip::for_action_title(
-                                        ui::t("No Code Actions Available"),
-                                        &ToggleCodeActions::default(),
-                                    ))
-                                },
-                            )
+                        .aria_label(ui::t("Code Actions"))
+                        .aria_expanded(is_deployed)
+                        .when_some(shortcut, |button, shortcut| {
+                            button.aria_keyshortcuts(shortcut)
                         })
-                        .on_click({
-                            let editor = editor.clone();
-                            move |_, window, cx| {
-                                editor.update(cx, |editor, cx| {
-                                    editor.toggle_code_actions(
-                                        &ToggleCodeActions {
-                                            deployed_from: Some(CodeActionSource::QuickActionBar),
-                                            quick_launch: false,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                })
-                            }
-                        }),
+                        .disabled(code_action_reason.is_some())
+                        .toggle_state(is_deployed)
+                        .when_some(code_action_reason, |this, reason| {
+                            this.aria_description(reason)
+                        })
+                        .when(!is_deployed, |this| {
+                            this.tooltip(Tooltip::for_action_title_in(
+                                code_action_reason.unwrap_or_else(|| ui::t("Code Actions")),
+                                &ToggleCodeActions::default(),
+                                &focus_handle,
+                            ))
+                        })
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            // The toolbar can start beside the project tree when there
+                            // are no breadcrumbs. Open toward the middle of the pane.
+                            this.code_action_align_end = editor_bounds
+                                .is_none_or(|bounds| event.position().x >= bounds.center().x);
+                            Editor::dispatch_checked_action(
+                                &check,
+                                &focus_handle,
+                                &ToggleCodeActions {
+                                    deployed_from: Some(CodeActionSource::QuickActionBar),
+                                    quick_launch: false,
+                                },
+                                window,
+                                cx,
+                            );
+                        })),
                 )
                 .children(code_action_element.map(|menu| {
-                    // Anchored uses its own layout origin; this zero-sized child pins that
-                    // origin to the button's bottom-right corner.
+                    let anchor = if self.code_action_align_end {
+                        Anchor::TopRight
+                    } else {
+                        Anchor::TopLeft
+                    };
                     div()
                         .absolute()
                         .top_full()
-                        .right_0()
+                        .when(self.code_action_align_end, |this| this.right_0())
+                        .when(!self.code_action_align_end, |this| this.left_0())
                         .size_0()
                         .child(deferred(
                             anchored()
-                                .anchor(Anchor::TopRight)
+                                .anchor(anchor)
                                 .snap_to_window_with_margin(px(8.))
                                 .child(menu),
                         ))

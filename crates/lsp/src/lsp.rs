@@ -76,10 +76,36 @@ pub fn workspace_folder_for_uri(uri: Uri) -> WorkspaceFolder {
     WorkspaceFolder { uri, name }
 }
 
-type NotificationHandler = Box<dyn Send + FnMut(Option<RequestId>, Value, &mut AsyncApp)>;
+type NotificationCallback = dyn Send + FnMut(Option<RequestId>, Value, &mut AsyncApp);
+type NotificationHandler = Arc<Mutex<NotificationCallback>>;
+type NotificationHandlers = Mutex<HashMap<&'static str, NotificationHandler>>;
 type PendingRespondTasks = Arc<Mutex<HashMap<RequestId, Task<()>>>>;
 type ResponseHandler = Box<dyn Send + FnOnce(Result<String, ResponseError>) -> Task<()>>;
-type IoHandler = Box<dyn Send + FnMut(IoKind, &str)>;
+type IoHandler = Arc<Mutex<dyn Send + FnMut(IoKind, &str)>>;
+
+fn dispatch_io(handlers: &Mutex<HashMap<i32, IoHandler>>, kind: IoKind, message: &str) {
+    // Observers can remove subscriptions, including their own. Hold only a
+    // weak reference to observers that have not yet received this message.
+    let snapshot = handlers
+        .lock()
+        .iter()
+        .map(|(&id, handler)| (id, Arc::downgrade(handler)))
+        .collect::<Vec<_>>();
+    for (id, target) in snapshot {
+        if let Some(handler) = target.upgrade() {
+            let mut callback = handler.lock();
+            // Another stream can unsubscribe while this one is queued.
+            // Release the registry again before invoking the observer.
+            let active = handlers
+                .lock()
+                .get(&id)
+                .is_some_and(|current| Arc::ptr_eq(current, &handler));
+            if active {
+                callback(kind, message);
+            }
+        }
+    }
+}
 
 /// Kind of language server stdio given to an IO handler.
 #[derive(Debug, Clone, Copy)]
@@ -129,7 +155,7 @@ pub struct LanguageServer {
     /// be large in cases like sending schemas to the json server).
     configuration: Arc<DidChangeConfigurationParams>,
     code_action_kinds: Option<Vec<CodeActionKind>>,
-    notification_handlers: Arc<Mutex<HashMap<&'static str, NotificationHandler>>>,
+    notification_handlers: Arc<NotificationHandlers>,
     response_handlers: Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
     /// Tasks spawned by `on_custom_request` to compute responses. Tracked so that
     /// incoming `$/cancelRequest` notifications can cancel them by dropping the task.
@@ -215,7 +241,8 @@ impl PartialEq<str> for LanguageServerName {
 pub enum Subscription {
     Notification {
         method: &'static str,
-        notification_handlers: Option<Weak<Mutex<HashMap<&'static str, NotificationHandler>>>>,
+        notification_handlers: Option<Weak<NotificationHandlers>>,
+        handler: Weak<Mutex<NotificationCallback>>,
     },
     Io {
         id: i32,
@@ -805,7 +832,7 @@ impl LanguageServer {
     async fn handle_incoming_messages<Stdout>(
         stdout: Stdout,
         on_unhandled_notification: impl AsyncFn(NotificationOrRequest) + 'static + Send,
-        notification_handlers: Arc<Mutex<HashMap<&'static str, NotificationHandler>>>,
+        notification_handlers: Arc<NotificationHandlers>,
         response_handlers: Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
         pending_respond_tasks: PendingRespondTasks,
         io_handlers: Option<Arc<Mutex<HashMap<i32, IoHandler>>>>,
@@ -842,17 +869,16 @@ impl LanguageServer {
                 continue;
             }
 
-            let unhandled_message = {
-                let mut notification_handlers = notification_handlers.lock();
-                if let Some(handler) = notification_handlers.get_mut(msg.method.as_str()) {
-                    handler(msg.id, msg.params.unwrap_or(Value::Null), cx);
-                    None
-                } else {
-                    Some(msg)
-                }
-            };
-
-            if let Some(msg) = unhandled_message {
+            // Updating a GPUI entity can synchronously release a project
+            // and its LSP subscriptions. Never enter the callback with the
+            // registry locked, including when processing the final message.
+            let handler = notification_handlers
+                .lock()
+                .get(msg.method.as_str())
+                .cloned();
+            if let Some(handler) = handler {
+                handler.lock()(msg.id, msg.params.unwrap_or(Value::Null), cx);
+            } else {
                 on_unhandled_notification(msg).await;
             }
 
@@ -885,9 +911,7 @@ impl LanguageServer {
                 && let Ok(message) = std::str::from_utf8(&buffer)
             {
                 log::trace!("incoming stderr message:{message}");
-                for handler in io_handlers.lock().values_mut() {
-                    handler(IoKind::StdErr, message);
-                }
+                dispatch_io(io_handlers, IoKind::StdErr, message);
 
                 if let Some(stderr) = stderr_capture.lock().as_mut() {
                     stderr.push_str(message);
@@ -920,9 +944,7 @@ impl LanguageServer {
         while let Ok(message) = outbound_rx.recv().await {
             if let Some(io_handlers) = &io_handlers {
                 log::trace!("outgoing message:{}", message);
-                for handler in io_handlers.lock().values_mut() {
-                    handler(IoKind::StdIn, &message);
-                }
+                dispatch_io(io_handlers, IoKind::StdIn, &message);
             }
 
             content_len_buffer.clear();
@@ -1388,7 +1410,7 @@ impl LanguageServer {
         F: 'static + Send + FnMut(IoKind, &str),
     {
         let id = self.next_id.fetch_add(1, SeqCst);
-        self.io_handlers.lock().insert(id, Box::new(f));
+        self.io_handlers.lock().insert(id, Arc::new(Mutex::new(f)));
         Subscription::Io {
             id,
             io_handlers: Some(Arc::downgrade(&self.io_handlers)),
@@ -1397,12 +1419,38 @@ impl LanguageServer {
 
     /// Removes a request handler registers via [`Self::on_request`].
     pub fn remove_request_handler<T: request::Request>(&self) {
-        self.notification_handlers.lock().remove(T::METHOD);
+        self.remove_handler(T::METHOD);
     }
 
     /// Removes a notification handler registers via [`Self::on_notification`].
     pub fn remove_notification_handler<T: notification::Notification>(&self) {
-        self.notification_handlers.lock().remove(T::METHOD);
+        self.remove_handler(T::METHOD);
+    }
+
+    fn remove_handler(&self, method: &'static str) {
+        let removed = self.notification_handlers.lock().remove(method);
+        // The removed closure can itself own another subscription.
+        drop(removed);
+    }
+
+    fn register_handler(
+        &self,
+        method: &'static str,
+        callback: impl Send + 'static + FnMut(Option<RequestId>, Value, &mut AsyncApp),
+    ) -> Subscription {
+        let handler: NotificationHandler = Arc::new(Mutex::new(callback));
+        let subscription = Subscription::Notification {
+            method,
+            notification_handlers: Some(Arc::downgrade(&self.notification_handlers)),
+            handler: Arc::downgrade(&handler),
+        };
+        let mut handlers = self.notification_handlers.lock();
+        assert!(
+            !handlers.contains_key(method),
+            "registered multiple handlers for the same LSP method"
+        );
+        handlers.insert(method, handler);
+        subscription
     }
 
     #[must_use]
@@ -1411,22 +1459,11 @@ impl LanguageServer {
         F: 'static + FnMut(Params, &mut AsyncApp) + Send,
         Params: DeserializeOwned + 'static,
     {
-        let prev_handler = self.notification_handlers.lock().insert(
-            method,
-            Box::new(move |_, params, cx| {
-                if let Some(params) = deserialize_params(params).log_err() {
-                    f(params, cx);
-                }
-            }),
-        );
-        assert!(
-            prev_handler.is_none(),
-            "registered multiple handlers for the same LSP method"
-        );
-        Subscription::Notification {
-            method,
-            notification_handlers: Some(Arc::downgrade(&self.notification_handlers)),
-        }
+        self.register_handler(method, move |_, params, cx| {
+            if let Some(params) = deserialize_params(params).log_err() {
+                f(params, cx);
+            }
+        })
     }
 
     #[must_use]
@@ -1439,80 +1476,67 @@ impl LanguageServer {
     {
         let outbound_tx = self.outbound_tx.clone();
         let pending_respond_tasks = self.pending_respond_tasks.clone();
-        let prev_handler = self.notification_handlers.lock().insert(
-            method,
-            Box::new(move |id, params, cx| {
-                if let Some(id) = id {
-                    match deserialize_params(params) {
-                        Ok(params) => {
-                            let response = f(params, cx);
-                            let task = cx.foreground_executor().spawn({
-                                let outbound_tx = outbound_tx.clone();
-                                let pending_respond_tasks = pending_respond_tasks.clone();
-                                let id = id.clone();
-                                async move {
-                                    let response = match response.await {
-                                        Ok(result) => Response {
-                                            jsonrpc: JSON_RPC_VERSION,
-                                            id: id.clone(),
-                                            value: LspResult::Ok(Some(result)),
-                                        },
-                                        Err(error) => Response {
-                                            jsonrpc: JSON_RPC_VERSION,
-                                            id: id.clone(),
-                                            value: LspResult::Error(Some(
-                                                match error.downcast::<ResponseError>() {
-                                                    Ok(response_error) => response_error,
-                                                    Err(error) => ResponseError::new(
-                                                        ResponseErrorCode::RequestFailed,
-                                                        error.to_string(),
-                                                    ),
-                                                },
-                                            )),
-                                        },
-                                    };
-                                    if let Some(response) =
-                                        serde_json::to_string(&response).log_err()
-                                    {
-                                        outbound_tx
-                                            .try_send(OutboundMessage::Serialized(response))
-                                            .ok();
-                                    }
-                                    pending_respond_tasks.lock().remove(&id);
+        self.register_handler(method, move |id, params, cx| {
+            if let Some(id) = id {
+                match deserialize_params(params) {
+                    Ok(params) => {
+                        let response = f(params, cx);
+                        let task = cx.foreground_executor().spawn({
+                            let outbound_tx = outbound_tx.clone();
+                            let pending_respond_tasks = pending_respond_tasks.clone();
+                            let id = id.clone();
+                            async move {
+                                let response = match response.await {
+                                    Ok(result) => Response {
+                                        jsonrpc: JSON_RPC_VERSION,
+                                        id: id.clone(),
+                                        value: LspResult::Ok(Some(result)),
+                                    },
+                                    Err(error) => Response {
+                                        jsonrpc: JSON_RPC_VERSION,
+                                        id: id.clone(),
+                                        value: LspResult::Error(Some(
+                                            match error.downcast::<ResponseError>() {
+                                                Ok(response_error) => response_error,
+                                                Err(error) => ResponseError::new(
+                                                    ResponseErrorCode::RequestFailed,
+                                                    error.to_string(),
+                                                ),
+                                            },
+                                        )),
+                                    },
+                                };
+                                if let Some(response) = serde_json::to_string(&response).log_err() {
+                                    outbound_tx
+                                        .try_send(OutboundMessage::Serialized(response))
+                                        .ok();
                                 }
-                            });
-                            pending_respond_tasks.lock().insert(id, task);
-                        }
-
-                        Err(error) => {
-                            log::error!("error deserializing {} request: {:?}", method, error);
-                            let response = AnyResponse {
-                                jsonrpc: JSON_RPC_VERSION,
-                                id,
-                                result: None,
-                                error: Some(ResponseError::new(
-                                    ResponseErrorCode::ParseError,
-                                    error.to_string(),
-                                )),
-                            };
-                            if let Some(response) = serde_json::to_string(&response).log_err() {
-                                outbound_tx
-                                    .try_send(OutboundMessage::Serialized(response))
-                                    .ok();
+                                pending_respond_tasks.lock().remove(&id);
                             }
+                        });
+                        pending_respond_tasks.lock().insert(id, task);
+                    }
+
+                    Err(error) => {
+                        log::error!("error deserializing {} request: {:?}", method, error);
+                        let response = AnyResponse {
+                            jsonrpc: JSON_RPC_VERSION,
+                            id,
+                            result: None,
+                            error: Some(ResponseError::new(
+                                ResponseErrorCode::ParseError,
+                                error.to_string(),
+                            )),
+                        };
+                        if let Some(response) = serde_json::to_string(&response).log_err() {
+                            outbound_tx
+                                .try_send(OutboundMessage::Serialized(response))
+                                .ok();
                         }
                     }
                 }
-            }),
-        );
-        assert!(
-            prev_handler.is_none(),
-            "registered multiple handlers for the same LSP method"
-        );
-        Subscription::Notification {
-            method,
-            notification_handlers: Some(Arc::downgrade(&self.notification_handlers)),
-        }
+            }
+        })
     }
 
     /// Get the name of the running language server.
@@ -1974,14 +1998,24 @@ impl Drop for Subscription {
             Subscription::Notification {
                 method,
                 notification_handlers,
+                handler,
             } => {
-                if let Some(handlers) = notification_handlers.as_ref().and_then(|h| h.upgrade()) {
-                    handlers.lock().remove(method);
+                if let Some(table) = notification_handlers.as_ref().and_then(Weak::upgrade)
+                    && let Some(callback) = handler.upgrade()
+                {
+                    let mut handlers = table.lock();
+                    if handlers
+                        .get(method)
+                        .is_some_and(|current| Arc::ptr_eq(&callback, current))
+                    {
+                        handlers.remove(method);
+                    }
                 }
             }
             Subscription::Io { id, io_handlers } => {
-                if let Some(io_handlers) = io_handlers.as_ref().and_then(|h| h.upgrade()) {
-                    io_handlers.lock().remove(id);
+                if let Some(io_handlers) = io_handlers.as_ref().and_then(Weak::upgrade) {
+                    let removed = io_handlers.lock().remove(id);
+                    drop(removed);
                 }
             }
         }
@@ -2260,6 +2294,152 @@ mod tests {
     #[ctor::ctor(unsafe)]
     fn init_logger() {
         zlog::init_test();
+    }
+
+    fn callback_pair(cx: &mut TestAppContext) -> (LanguageServer, FakeLanguageServer) {
+        cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+        FakeLanguageServer::new(
+            LanguageServerId(0),
+            LanguageServerBinary {
+                path: "path/to/language-server".into(),
+                arguments: vec![],
+                env: None,
+            },
+            "callbacks".to_string(),
+            Default::default(),
+            &mut cx.to_async(),
+        )
+    }
+
+    #[gpui::test]
+    async fn notification_can_drop_its_subscription_during_dispatch(cx: &mut TestAppContext) {
+        let (server, fake) = callback_pair(cx);
+        let table = Arc::downgrade(&server.notification_handlers);
+        let subscription = Arc::new(Mutex::new(None::<Subscription>));
+        let (sent, observed) = async_channel::unbounded();
+        let listener = server.on_notification::<notification::ShowMessage, _>({
+            let subscription = subscription.clone();
+            move |_, _| {
+                // Check first so a regression fails instead of hanging the dispatcher.
+                let unlocked = table
+                    .upgrade()
+                    .is_some_and(|table| table.try_lock().is_some());
+                if unlocked {
+                    drop(subscription.lock().take());
+                }
+                sent.try_send(unlocked).expect("test receiver");
+            }
+        });
+        *subscription.lock() = Some(listener);
+        fake.server
+            .notify::<notification::ShowMessage>(ShowMessageParams {
+                typ: MessageType::INFO,
+                message: "release".into(),
+            })
+            .expect("message");
+        assert!(
+            observed.recv().await.expect("delivery"),
+            "notification table locked during callback"
+        );
+        assert!(subscription.lock().is_none());
+    }
+
+    #[gpui::test]
+    async fn old_subscription_cannot_remove_a_replacement_handler(cx: &mut TestAppContext) {
+        let (server, fake) = callback_pair(cx);
+        let old = server.on_notification::<notification::ShowMessage, _>(|_, _| {});
+        server.remove_notification_handler::<notification::ShowMessage>();
+        let (sent, observed) = async_channel::unbounded();
+        let _current = server.on_notification::<notification::ShowMessage, _>(move |message, _| {
+            sent.try_send(message.message).expect("test receiver")
+        });
+        drop(old);
+        assert!(
+            server
+                .notification_handlers
+                .lock()
+                .contains_key("window/showMessage"),
+            "stale handle removed the replacement"
+        );
+        fake.server
+            .notify::<notification::ShowMessage>(ShowMessageParams {
+                typ: MessageType::INFO,
+                message: "new handler".into(),
+            })
+            .expect("message");
+        assert_eq!(observed.recv().await.expect("delivery"), "new handler");
+    }
+
+    #[test]
+    fn io_callback_unsubscribed_while_another_stream_waits_is_not_called_again() {
+        let table = Arc::new(Mutex::new(HashMap::default()));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler: IoHandler = Arc::new(Mutex::new({
+            let calls = calls.clone();
+            move |_: IoKind, _: &str| {
+                calls.fetch_add(1, SeqCst);
+            }
+        }));
+        table.lock().insert(42, handler.clone());
+        let subscription = Subscription::Io {
+            id: 42,
+            io_handlers: Some(Arc::downgrade(&table)),
+        };
+        let mut running = handler.lock();
+        running(IoKind::StdOut, "first");
+        let owners = Arc::strong_count(&handler);
+        let waiting = std::thread::spawn({
+            let table = table.clone();
+            move || dispatch_io(&table, IoKind::StdErr, "second")
+        });
+        let start = std::time::Instant::now();
+        while Arc::strong_count(&handler) == owners
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::yield_now();
+        }
+        let queued = Arc::strong_count(&handler) > owners;
+        drop(subscription);
+        drop(running);
+        waiting.join().expect("second stream");
+        assert!(queued, "the second stream must reach the busy callback");
+        assert_eq!(
+            calls.load(SeqCst),
+            1,
+            "a waiting callback must recheck its subscription"
+        );
+    }
+
+    #[gpui::test]
+    async fn io_observer_can_detach_inside_its_first_callback(cx: &mut TestAppContext) {
+        let (server, _fake) = callback_pair(cx);
+        let table = Arc::downgrade(&server.io_handlers);
+        let subscription = Arc::new(Mutex::new(None::<Subscription>));
+        let (sent, observed) = async_channel::unbounded();
+        let listener = server.on_io({
+            let subscription = subscription.clone();
+            move |_, _| {
+                let unlocked = table
+                    .upgrade()
+                    .is_some_and(|table| table.try_lock().is_some());
+                if unlocked {
+                    drop(subscription.lock().take());
+                }
+                sent.try_send(unlocked).expect("test receiver")
+            }
+        });
+        *subscription.lock() = Some(listener);
+        server
+            .notify::<notification::ShowMessage>(ShowMessageParams {
+                typ: MessageType::INFO,
+                message: "observe".into(),
+            })
+            .expect("message");
+        assert!(
+            observed.recv().await.expect("delivery"),
+            "IO event table locked during callback"
+        );
+        assert!(subscription.lock().is_none());
     }
 
     #[gpui::test]

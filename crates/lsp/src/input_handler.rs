@@ -102,9 +102,7 @@ impl LspStdoutHandler {
                 && !contains_debug_credential(message)
             {
                 log::trace!("incoming message: {message}");
-                for handler in io_handlers.lock().values_mut() {
-                    handler(IoKind::StdOut, message);
-                }
+                crate::dispatch_io(io_handlers, IoKind::StdOut, message);
             }
 
             if let Ok(msg) = serde_json::from_slice::<NotificationOrRequest>(&buffer) {

@@ -9,7 +9,7 @@ mod darwin;
 pub use darwin::{Child, Command, Stdio};
 
 #[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000_u32;
+pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000_u32;
 
 pub use gpui_util::new_std_command;
 

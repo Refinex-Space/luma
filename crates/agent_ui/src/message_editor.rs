@@ -306,6 +306,7 @@ fn insert_mention_for_project_path(
             text_anchor,
             content_len,
             mention_uri,
+            None,
             supports_images,
             editor.clone(),
             workspace,
@@ -433,6 +434,7 @@ fn completion_text_for_terminal_selections(
                     Task::ready(Ok(Mention::Text {
                         content: terminal_text,
                         tracked_buffers: vec![],
+                        symbol_origin: None,
                     }))
                     .shared(),
                     None,
@@ -991,6 +993,66 @@ impl MessageEditor {
         })
     }
 
+    pub(super) fn confirm_symbol_callback(
+        message_editor: WeakEntity<Self>,
+        start: text::Anchor,
+        original: String,
+        uri: MentionUri,
+        selection: crate::completion_provider::SymbolMatch,
+        cx: &App,
+    ) -> ConfirmCallback {
+        // The editor is being updated when it calls confirm. Capture a weak
+        // buffer now so we can identify that precise edit without reentry.
+        let draft = message_editor
+            .upgrade()
+            .map(|message| message.read(cx).editor.read(cx).buffer().downgrade());
+        Arc::new(move |_, window, cx| {
+            let Some(buffer) = draft.as_ref().and_then(WeakEntity::upgrade) else {
+                return false;
+            };
+            let edits = buffer.read(cx).read(cx).edit_count();
+            let message_editor = message_editor.clone();
+            let original = original.clone();
+            let uri = uri.clone();
+            let selection = selection.clone();
+            window.defer(cx, move |window, cx| {
+                let Some(message) = message_editor.upgrade() else {
+                    return;
+                };
+                let message = message.read(cx);
+                let Some(workspace) = message.workspace.upgrade() else {
+                    return;
+                };
+                if message.editor.read(cx).buffer() != &buffer
+                    || buffer.read(cx).read(cx).edit_count() != edits
+                    || message.is_composing(cx)
+                {
+                    return;
+                }
+                let editor = message.editor.clone();
+                message
+                    .mention_set
+                    .clone()
+                    .update(cx, |mentions, cx| {
+                        mentions.confirm_mention_completion(
+                            uri.name().into(),
+                            start,
+                            uri.as_link().to_string().len(),
+                            uri,
+                            Some((selection, original)),
+                            false,
+                            editor,
+                            &workspace,
+                            window,
+                            cx,
+                        )
+                    })
+                    .detach();
+            });
+            false
+        })
+    }
+
     fn confirm_mention(
         &self,
         crease_text: SharedString,
@@ -1010,6 +1072,7 @@ impl MessageEditor {
                     start,
                     content_len,
                     uri,
+                    None,
                     supports_images,
                     self.editor.clone(),
                     workspace,
@@ -1158,7 +1221,13 @@ impl MessageEditor {
                 acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource {
                     resource: acp_v2::EmbeddedResourceResource::TextResourceContents(resource),
                     ..
-                }) => seen.insert((resource.uri.clone(), Some(resource.text.clone()))),
+                }) => seen.insert((
+                    resource.uri.clone(),
+                    Some((
+                        resource.text.clone(),
+                        context::restored_origin(resource).map(str::to_owned),
+                    )),
+                )),
                 acp_v2::ContentBlock::ResourceLink(link) => seen.insert((link.uri.clone(), None)),
                 _ => true,
             });
@@ -1508,6 +1577,7 @@ impl MessageEditor {
                     let mention_task = Task::ready(Ok(Mention::Text {
                         content: text,
                         tracked_buffers: Vec::new(),
+                        symbol_origin: None,
                     }))
                     .shared();
 
@@ -2179,6 +2249,7 @@ impl MessageEditor {
                         start..end,
                         mention_uri,
                         Mention::Text {
+                            symbol_origin: context::restored_origin(&resource).map(str::to_owned),
                             content: resource.text,
                             tracked_buffers: Vec::new(),
                         },
@@ -2253,6 +2324,7 @@ impl MessageEditor {
         let mention = Mention::Text {
             content: context.content,
             tracked_buffers: vec![context.buffer],
+            symbol_origin: None,
         };
         self.insert_text_with_mentions(text, vec![(range, context.uri, mention)], true, window, cx);
     }
@@ -2308,11 +2380,20 @@ impl MessageEditor {
             };
             drop(tx);
 
+            // Only a new user selection can bind a symbol. A restored block
+            // without a valid origin stays removable but has no usable payload.
+            let resolved = if matches!(mention_uri, MentionUri::Symbol { .. })
+                && !self.can_store_mention(&mention_uri, &mention, cx)
+            {
+                Err(context::reselect_symbol().to_owned())
+            } else {
+                Ok(mention)
+            };
             self.mention_set.update(cx, |mention_set, cx| {
                 mention_set.insert_mention(
                     crease_id,
                     mention_uri.clone(),
-                    Task::ready(Ok(mention)).shared(),
+                    Task::ready(resolved).shared(),
                     crease_entity,
                     cx,
                 )
@@ -2745,6 +2826,7 @@ fn mention_to_content_block(
         Mention::Text {
             content,
             tracked_buffers: mention_tracked_buffers,
+            symbol_origin,
         } => {
             tracked_buffers.extend(mention_tracked_buffers.iter().cloned());
             if supports_embedded_context {
@@ -2753,7 +2835,13 @@ fn mention_to_content_block(
                         acp_v2::TextResourceContents::new(
                             content.clone(),
                             uri.to_uri().to_string(),
-                        ),
+                        )
+                        .meta(symbol_origin.as_ref().map(|origin| {
+                            acp_v2::Meta::from_iter([(
+                                context::SYMBOL_ORIGIN_KEY.to_owned(),
+                                serde_json::Value::String(origin.clone()),
+                            )])
+                        })),
                     ),
                 ))
             } else {
@@ -3893,6 +3981,510 @@ mod tests {
                 .any(|e| matches!(e, MessageEditorEvent::SlashAutocompleteOpened)),
             "expected SlashAutocompleteOpened to have been emitted; saw events: {events:?}",
         );
+    }
+
+    async fn offline_symbol_editor(
+        cx: &mut TestAppContext,
+        prefix: &str,
+    ) -> (
+        Entity<MessageEditor>,
+        Entity<Editor>,
+        Entity<Project>,
+        VisualTestContext,
+    ) {
+        init_test(cx);
+        let (message, editor, mut cx) = setup_paste_test_message_editor(
+            json!({"queue.rs": "pub struct DeliveryQueue; pub struct Adjacent;\n"}),
+            cx,
+        )
+        .await;
+        let project = message.update(&mut cx, |message, _| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new()
+                        .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+                );
+            message.project.upgrade().expect("local project")
+        });
+        project.read_with(&cx, |project, _| {
+            project.languages().add(language::rust_lang())
+        });
+        let _index =
+            cx.update(|_, cx| project::symbol_index::SymbolIndex::shared(project.clone(), cx));
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        cx.run_until_parked();
+        cx.simulate_input(&format!("{prefix}@symbol DeliveryQueue"));
+        editor.read_with(&cx, |editor, _| {
+            assert_eq!(
+                current_completion_labels(editor),
+                &["DeliveryQueue queue.rs L1"]
+            );
+        });
+        (message, editor, project, cx)
+    }
+
+    fn symbol_resource(blocks: &mut [acp_v2::ContentBlock]) -> &mut acp_v2::TextResourceContents {
+        let Some(acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource {
+            resource: acp_v2::EmbeddedResourceResource::TextResourceContents(resource),
+            ..
+        })) = blocks.last_mut()
+        else {
+            panic!("expected symbol resource");
+        };
+        resource
+    }
+
+    #[gpui::test]
+    async fn symbol_attachment_pins_exact_declaration_and_rejects_replacement(
+        cx: &mut TestAppContext,
+    ) {
+        let (message, editor, project, mut cx) = offline_symbol_editor(cx, "说明 ").await;
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.confirm_completion(&editor::actions::ConfirmCompletion::default(), window, cx);
+        });
+        cx.run_until_parked();
+        let (mut queued, buffers) = message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect("offline attachment");
+        assert_eq!(queued.len(), 2);
+        assert_eq!(
+            symbol_resource(&mut queued).text,
+            "pub struct DeliveryQueue;"
+        );
+        let source = buffers.first().expect("source buffer");
+        source.update(&mut cx, |buffer, cx| {
+            buffer.edit([(0..buffer.len(), "pub struct RevisedQueue;")], None, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            message
+                .update(&mut cx, |message, cx| message.contents(false, cx))
+                .await
+                .expect("frozen after edit")
+                .0,
+            queued
+        );
+        message.update_in(&mut cx, |message, window, cx| {
+            let mut stripped = queued.clone();
+            symbol_resource(&mut stripped).meta = None;
+            assert!(
+                message.validate_context(&stripped, cx).is_err(),
+                "a queued symbol cannot lose all provenance"
+            );
+            let mut altered = queued.clone();
+            symbol_resource(&mut altered).text.push_str("unexpected");
+            assert!(message.validate_context(&altered, cx).is_err());
+            let mut renamed = queued.clone();
+            let resource = symbol_resource(&mut renamed);
+            resource.uri = resource.uri.replace("DeliveryQueue", "Adjacent");
+            assert!(message.validate_context(&renamed, cx).is_err());
+            let mut damaged = queued.clone();
+            symbol_resource(&mut damaged)
+                .meta
+                .as_mut()
+                .expect("symbol provenance")
+                .insert(super::context::SYMBOL_ORIGIN_KEY.into(), Value::Null);
+            assert!(message.validate_context(&damaged, cx).is_err());
+            message.set_source_message(damaged, window, cx);
+            assert_eq!(
+                message.draft_content_blocks_snapshot(cx),
+                vec!["说明 ".into()]
+            );
+            message.set_source_message(queued.clone(), window, cx);
+            assert_eq!(message.draft_content_blocks_snapshot(cx), queued);
+        });
+        let fs = project.read_with(&cx, |project, _| project.fs().clone());
+        fs.as_fake()
+            .insert_file(
+                path!("/project/queue.rs"),
+                b"pub struct DeliveryQueue; pub struct Adjacent;\n".to_vec(),
+            )
+            .await;
+        cx.run_until_parked();
+        message.update(&mut cx, |message, cx| {
+            assert!(
+                message.validate_context(&queued, cx).is_err(),
+                "same name and text, new inode"
+            );
+            assert_eq!(
+                message.draft_content_blocks_snapshot(cx),
+                vec!["说明 ".into()]
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn symbol_attachment_rejects_stale_completion_without_losing_query(
+        cx: &mut TestAppContext,
+    ) {
+        let (message, editor, project, mut cx) = offline_symbol_editor(cx, "说明 ").await;
+        let buffer = project
+            .update(&mut cx, |project, cx| {
+                project.open_local_buffer(path!("/project/queue.rs"), cx)
+            })
+            .await
+            .expect("source");
+        editor.update_in(&mut cx, |editor, window, cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..buffer.len(), "pub struct OtherQueue;")], None, cx);
+            });
+            editor.confirm_completion(&editor::actions::ConfirmCompletion::default(), window, cx);
+            assert!(editor.text(cx).contains("[@DeliveryQueue]"));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            message.read_with(&cx, |message, cx| message.text(cx)),
+            "说明 @symbol DeliveryQueue"
+        );
+        assert!(mention_contents(&message, &mut cx).await.is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_paste_editor_selection_preserves_clipboard_bytes_without_symbol_origin(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"queue.rs": "new file\nnew contents"}), cx)
+                .await;
+        let original = "先前复制的\n选区内容";
+        let clipboard = ClipboardItem::new_string_with_json_metadata(
+            original.to_owned(),
+            vec![editor::ClipboardSelection {
+                len: original.len(),
+                is_entire_line: false,
+                first_line_indent: 0,
+                file_path: Some(path!("/project/queue.rs").into()),
+                line_range: Some(0..=1),
+            }],
+        );
+        let blocks = message
+            .update_in(&mut cx, |message, window, cx| {
+                message.paste_item(&clipboard, window, cx);
+                message.draft_contents(cx)
+            })
+            .await
+            .expect("explicit clipboard selection");
+        let [
+            acp_v2::ContentBlock::Resource(acp_v2::EmbeddedResource {
+                resource: acp_v2::EmbeddedResourceResource::TextResourceContents(resource),
+                ..
+            }),
+        ] = blocks.as_slice()
+        else {
+            panic!("clipboard selection");
+        };
+        assert_eq!(resource.text, original);
+        assert!(resource.meta.is_none());
+        assert!(matches!(
+            MentionUri::parse(&resource.uri, PathStyle::local()),
+            Ok(MentionUri::Selection { .. })
+        ));
+    }
+
+    #[gpui::test]
+    async fn symbol_attachment_manual_paste_retains_original_line_range(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message, _, mut cx) =
+            setup_paste_test_message_editor(json!({"queue.rs": "first\nsecond\nlast"}), cx).await;
+        let uri = MentionUri::Symbol {
+            abs_path: path!("/project/queue.rs").into(),
+            name: "ManuallySelected".into(),
+            line_range: 1..=1,
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(uri.as_link().to_string()));
+        message.update_in(&mut cx, |message, window, cx| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new()
+                        .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+                );
+            message.paste(&Paste, window, cx);
+        });
+        cx.run_until_parked();
+        let mut blocks = message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect("manual symbol")
+            .0;
+        assert_eq!(blocks.len(), 1);
+        let resource = symbol_resource(&mut blocks);
+        assert_eq!(resource.text, "second\n");
+        assert!(
+            super::context::restored_origin(resource).is_some(),
+            "a pasted symbol must bind its own source"
+        );
+        let serialized = serde_json::to_value(&blocks).expect("serialize pasted symbol");
+        message.update_in(&mut cx, |message, window, cx| {
+            assert_eq!(message.text(cx), uri.as_link().to_string());
+            message.set_source_message(
+                serde_json::from_value(serialized).expect("restore pasted symbol"),
+                window,
+                cx,
+            );
+            assert_eq!(message.draft_content_blocks_snapshot(cx), blocks);
+            message
+                .validate_context(&blocks, cx)
+                .expect("current pasted symbol");
+        });
+        let resource = symbol_resource(&mut blocks);
+        resource.meta = None;
+        assert!(resource.meta.is_none());
+        let stripped = serde_json::to_value(&blocks).expect("legacy draft");
+        message.update_in(&mut cx, |message, window, cx| {
+            assert!(message.validate_context(&blocks, cx).is_err());
+            message.set_source_message(
+                serde_json::from_value(stripped).expect("draft without source"),
+                window,
+                cx,
+            );
+            assert!(message.draft_content_blocks_snapshot(cx).is_empty());
+        });
+        message
+            .update(&mut cx, |message, cx| message.draft_contents(cx))
+            .await
+            .expect_err("restoring an old block cannot mint a new origin");
+        message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect_err("a legacy symbol must be selected again");
+    }
+
+    fn pause_symbol_confirmation(
+        editor: &Entity<Editor>,
+        project: &Entity<Project>,
+        cx: &mut VisualTestContext,
+    ) -> futures::channel::oneshot::Sender<()> {
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        let (resume, paused) = futures::channel::oneshot::channel();
+        fs.as_fake().before_load_bytes(
+            path!("/project/queue.rs"),
+            Box::pin(async move {
+                paused.await.expect("read resumed");
+            }),
+        );
+        editor.update_in(cx, |editor, window, cx| {
+            editor.finalize_last_transaction(cx);
+            editor.confirm_completion(&editor::actions::ConfirmCompletion::default(), window, cx);
+            editor.finalize_last_transaction(cx);
+        });
+        cx.run_until_parked();
+        resume
+    }
+
+    #[gpui::test]
+    async fn symbol_attachment_failed_read_preserves_newer_input(cx: &mut TestAppContext) {
+        let (message, editor, project, mut cx) = offline_symbol_editor(cx, "").await;
+        let resume = pause_symbol_confirmation(&editor, &project, &mut cx);
+        let fs = project.read_with(&cx, |project, _| project.fs().clone());
+        let changed = editor.update_in(&mut cx, |editor, window, cx| {
+            editor.insert("后续问题", window, cx);
+            editor.text(cx)
+        });
+        assert!(changed.ends_with(" 后续问题"));
+        fs.as_fake()
+            .insert_file(
+                path!("/project/queue.rs"),
+                b"pub struct OtherQueue;".to_vec(),
+            )
+            .await;
+        cx.run_until_parked();
+        resume.send(()).expect("read still pending");
+        cx.run_until_parked();
+        assert_eq!(
+            message.read_with(&cx, |message, cx| message.text(cx)),
+            changed
+        );
+        message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect_err("a failed symbol cannot be sent");
+    }
+
+    #[gpui::test]
+    async fn symbol_attachment_does_not_revive_undone_completion(cx: &mut TestAppContext) {
+        let (message, editor, project, mut cx) = offline_symbol_editor(cx, "").await;
+        let resume = pause_symbol_confirmation(&editor, &project, &mut cx);
+        editor.update_in(&mut cx, |editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.run_until_parked();
+        resume.send(()).expect("read still pending");
+        cx.run_until_parked();
+        assert_eq!(
+            message.read_with(&cx, |message, cx| message.text(cx)),
+            "@symbol DeliveryQueue"
+        );
+        assert!(mention_contents(&message, &mut cx).await.is_empty());
+    }
+
+    #[gpui::test]
+    async fn symbol_attachment_delayed_callback_does_not_edit_a_replaced_draft(
+        cx: &mut TestAppContext,
+    ) {
+        let (message, editor, _, mut cx) = offline_symbol_editor(cx, "说明 ").await;
+        editor.update_in(&mut cx, |editor, window, cx| {
+            editor.confirm_completion(&editor::actions::ConfirmCompletion::default(), window, cx);
+            editor.set_text("已替换", window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            message.read_with(&cx, |message, cx| message.text(cx)),
+            "已替换"
+        );
+        assert!(mention_contents(&message, &mut cx).await.is_empty());
+    }
+
+    #[gpui::test]
+    async fn symbol_attachment_retyped_link_is_not_a_confirmed_selection(cx: &mut TestAppContext) {
+        let (message, editor, _, mut cx) = offline_symbol_editor(cx, "").await;
+        let replacement = editor.update_in(&mut cx, |editor, window, cx| {
+            editor.confirm_completion(&editor::actions::ConfirmCompletion::default(), window, cx);
+            let inserted = editor.text(cx);
+            assert!(inserted.starts_with("[@DeliveryQueue]"));
+            editor.set_text("", window, cx);
+            editor.set_text(inserted.clone(), window, cx);
+            inserted
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            message.read_with(&cx, |message, cx| message.text(cx)),
+            replacement
+        );
+        assert!(
+            mention_contents(&message, &mut cx).await.is_empty(),
+            "the callback must not take ownership of a new draft"
+        );
+    }
+
+    #[gpui::test]
+    async fn symbol_attachment_requires_uninterrupted_trust_after_restore(cx: &mut TestAppContext) {
+        use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
+        init_test(cx);
+        let (message, editor, mut cx) =
+            setup_paste_test_message_editor(json!({"one.txt": "1"}), cx).await;
+        let project = message.update(&mut cx, |message, _| {
+            message
+                .session_capabilities
+                .write()
+                .set_prompt_capabilities(
+                    acp_v2::PromptCapabilities::new()
+                        .embedded_context(acp_v2::PromptEmbeddedContextCapabilities::new()),
+                );
+            message.project.upgrade().expect("local project")
+        });
+        let languages = project.read_with(&cx, |project, _| project.languages().clone());
+        languages.add(Arc::new(language::Language::new(
+            language::LanguageConfig {
+                name: "Plain Text".into(),
+                matcher: language::LanguageMatcher {
+                    path_suffixes: vec!["txt".into()],
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            None,
+        )));
+        let mut servers = languages.register_fake_lsp(
+            "Plain Text",
+            language::FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let buffer = project
+            .update(&mut cx, |project, cx| {
+                project.open_local_buffer(path!("/project/one.txt"), cx)
+            })
+            .await
+            .expect("source buffer");
+        let _registration = project.update(&mut cx, |project, cx| {
+            project.register_buffer_with_language_servers(&buffer, cx)
+        });
+        cx.run_until_parked();
+        let server = servers.next().await.expect("local fixture");
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async move {
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+                #[allow(deprecated)]
+                lsp::SymbolInformation {
+                    name: "MySymbol".into(),
+                    location: lsp::Location {
+                        uri: lsp::Uri::from_file_path(path!("/project/one.txt")).expect("URI"),
+                        range: lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 1)),
+                    },
+                    kind: lsp::SymbolKind::CONSTANT,
+                    tags: None,
+                    container_name: None,
+                    deprecated: None,
+                },
+            ])))
+        });
+        cx.simulate_input("@symbol MySymbol");
+        editor.update_in(&mut cx, |editor, window, cx| {
+            assert_eq!(current_completion_labels(editor), &["MySymbol one.txt L1"]);
+            editor.confirm_completion(&editor::actions::ConfirmCompletion::default(), window, cx);
+        });
+        cx.run_until_parked();
+        let mut queued = message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect("selected symbol")
+            .0;
+        assert_eq!(queued.len(), 1);
+        let resource = symbol_resource(&mut queued);
+        assert_eq!(resource.text, "1");
+        assert_eq!(resource.meta.as_ref().expect("metadata").len(), 1);
+        let origin = super::context::restored_origin(resource).expect("origin");
+        assert_eq!(origin.len(), 16);
+        assert!(origin.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let persisted = serde_json::to_value(&queued).expect("serialize the local draft");
+        message.update_in(&mut cx, |message, window, cx| {
+            message.clear(window, cx);
+            message.set_source_message(
+                serde_json::from_value(persisted).expect("restore the local draft"),
+                window,
+                cx,
+            );
+            assert_eq!(message.draft_content_blocks_snapshot(cx), queued);
+            message.validate_context(&queued, cx).expect("same source");
+            let store = project.read(cx).worktree_store();
+            let tree = project
+                .read(cx)
+                .visible_worktrees(cx)
+                .next()
+                .expect("tree")
+                .read(cx)
+                .id();
+            TrustedWorktrees::try_get_global(cx)
+                .expect("trust store")
+                .update(cx, |trust, cx| {
+                    trust.clear_trusted_paths(cx);
+                    trust.trust(
+                        &store,
+                        [PathTrust::Worktree(tree)].into_iter().collect(),
+                        cx,
+                    );
+                });
+            assert!(
+                message.validate_context(&queued, cx).is_err(),
+                "a grant cannot revive a queued symbol"
+            );
+            assert!(message.draft_content_blocks_snapshot(cx).is_empty());
+        });
+        cx.run_until_parked();
+        message
+            .update(&mut cx, |message, cx| message.contents(false, cx))
+            .await
+            .expect_err("restored draft must request a fresh selection");
     }
 
     #[gpui::test]
@@ -5373,6 +5965,7 @@ mod tests {
                         Task::ready(Ok(Mention::Text {
                             content,
                             tracked_buffers: Vec::new(),
+                            symbol_origin: None,
                         }))
                         .shared(),
                         None,
@@ -5535,6 +6128,7 @@ mod tests {
                         Task::ready(Ok(Mention::Text {
                             content,
                             tracked_buffers: Vec::new(),
+                            symbol_origin: None,
                         }))
                         .shared(),
                         None,
@@ -6152,7 +6746,7 @@ mod tests {
                 mention,
                 Mention::Text {
                     content,
-                    tracked_buffers: _,
+                    ..
                 } if content == "content"
             )
         }));

@@ -1,8 +1,10 @@
-// Disable command line from opening on release mode
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The same executable handles askpass, which can be started by SSH without a console.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod acp_relay;
 mod reliability;
+#[cfg(all(target_os = "macos", feature = "startup-probe"))]
+mod startup_probe;
 mod watcher_debug;
 mod zed;
 
@@ -41,18 +43,18 @@ use gpui::{
 
 use gpui_tokio::Tokio;
 use language::LanguageRegistry;
-use onboarding::{FIRST_OPEN, show_onboarding_view};
 use project_panel::ProjectPanel;
 use remote::RemoteConnectionOptions;
 use reqwest_client::ReqwestClient;
 
 use assets::Assets;
+#[cfg(not(target_os = "macos"))]
 use parking_lot::Mutex;
 use project::{Project, ProjectGroupKey, trusted_worktrees};
 use recent_projects::{RemoteSettings, open_remote_project};
 use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use session::{AppSession, Session};
-use settings::{BaseKeymap, Settings, SettingsStore, watch_config_file};
+use settings::{Settings, SettingsStore, watch_config_file};
 use smol::future::poll_once;
 use std::{
     cell::{Cell, RefCell},
@@ -209,6 +211,10 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
 static STARTUP_TIME: OnceLock<Instant> = OnceLock::new();
 
 fn main() {
+    #[cfg(windows)]
+    if askpass::run_if_requested() {
+        return;
+    }
     if acp_relay::run_if_requested() {
         return;
     }
@@ -226,6 +232,14 @@ fn main() {
     util::prevent_root_execution();
 
     let args = Args::parse();
+
+    #[cfg(all(target_os = "macos", feature = "startup-probe"))]
+    let probe =
+        startup_probe::Probe::from_args(&args).unwrap_or_else(|error| startup_probe::fail(error));
+    #[cfg(all(target_os = "macos", feature = "startup-probe"))]
+    let isolated = probe.is_some();
+    #[cfg(not(all(target_os = "macos", feature = "startup-probe")))]
+    let isolated = false;
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
     #[cfg(not(target_os = "windows"))]
@@ -254,12 +268,14 @@ fn main() {
         return;
     }
 
-    #[cfg(all(not(debug_assertions), target_os = "windows"))]
-    unsafe {
+    #[cfg(windows)]
+    if cfg!(debug_assertions) || args.foreground {
         use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 
-        if args.foreground {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        // SAFETY: ATTACH_PARENT_PROCESS is a documented constant. A launch from
+        // Explorer normally has no parent console, and should not allocate one.
+        if let Err(error) = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } {
+            log::debug!("Could not attach to the parent console: {error}");
         }
     }
 
@@ -284,19 +300,16 @@ fn main() {
         Vec::new()
     };
 
-    #[cfg(target_os = "windows")]
-    match util::get_zed_cli_path() {
-        Ok(path) => askpass::set_askpass_program(path),
-        Err(err) => {
-            eprintln!("Error: {}", err);
-            if std::option_env!("ZED_BUNDLE").is_some() {
-                process::exit(1);
-            }
-        }
+    #[cfg(all(target_os = "macos", feature = "startup-probe"))]
+    if isolated && let Err(error) = startup_probe::check_paths() {
+        startup_probe::fail(error);
     }
-
     let file_errors = init_paths();
     if !file_errors.is_empty() {
+        if isolated {
+            eprintln!("Could not create isolated startup directories");
+            process::exit(1);
+        }
         files_not_created_on_launch(file_errors);
         return;
     }
@@ -363,19 +376,23 @@ fn main() {
         .with_assets(Assets)
         .with_restart_arguments(restart_arguments);
 
-    let app_db = db::AppDatabase::new();
-    let system_proxy = app
-        .background_executor()
-        .spawn(client::LocalProxy::detect_system());
-    let system_id = app.background_executor().spawn(system_id());
-    let installation_id = app
-        .background_executor()
-        .spawn(installation_id(KeyValueStore::from_app_db(&app_db)));
+    #[cfg(all(target_os = "macos", feature = "startup-probe"))]
+    let app = if isolated {
+        app.with_windowing(gpui::WindowingRequest::Headless)
+            .with_http_client(Arc::new(http_client::BlockedHttpClient::new()))
+    } else {
+        app
+    };
+
     let background_executor = app.background_executor();
+    let system_proxy =
+        (!isolated).then(|| background_executor.spawn(client::LocalProxy::detect_system()));
+    let system_identifier = (!isolated).then(|| background_executor.spawn(system_id()));
 
     let (open_listener, mut open_rx) = OpenListener::new();
 
-    let failed_single_instance_check = if *zed_env_vars::ZED_STATELESS
+    let failed_single_instance_check = if isolated
+        || *zed_env_vars::ZED_STATELESS
         || *release_channel::RELEASE_CHANNEL == ReleaseChannel::Dev
     {
         false
@@ -401,14 +418,34 @@ fn main() {
         return;
     }
 
-    let session_id = Uuid::new_v4().to_string();
-    let session = app.background_executor().spawn(Session::new(
-        session_id.clone(),
-        KeyValueStore::from_app_db(&app_db),
-    ));
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(feature = "startup-probe")]
+        let prewarm = !isolated || std::env::var_os("LUMA_COLD_PIPELINES").is_none();
+        #[cfg(not(feature = "startup-probe"))]
+        let prewarm = true;
 
-    let should_install_crash_handler =
-        client::telemetry::should_install_crash_handler(*release_channel::RELEASE_CHANNEL);
+        if prewarm {
+            background_executor
+                .spawn(async {
+                    if let Err(error) = gpui_apple::metal_renderer::MetalRenderer::prewarm() {
+                        log::warn!(
+                            "Metal prewarm failed, retrying when opening a window: {error:#}"
+                        );
+                    }
+                })
+                .detach();
+        }
+    }
+
+    // Native startup and the connection migrations are independent. Join
+    // before any reads of trust records, settings or previous session state.
+    let database = background_executor.spawn(async { db::AppDatabase::new() });
+    let session_id = Uuid::new_v4().to_string();
+    let startup_session_id = session_id.clone();
+
+    let should_install_crash_handler = !isolated
+        && client::telemetry::should_install_crash_handler(*release_channel::RELEASE_CHANNEL);
 
     let crash_handler = if should_install_crash_handler {
         Some(
@@ -464,7 +501,7 @@ fn main() {
         paths::keymap_file().clone(),
     );
 
-    let shell_env_loaded = if !stdout_is_a_pty() {
+    let shell_env_loaded = if !isolated && !stdout_is_a_pty() {
         app.background_executor().spawn(async {
             #[cfg(unix)]
             util::load_login_shell_environment().await.log_err();
@@ -473,30 +510,51 @@ fn main() {
         gpui::Task::ready(())
     };
 
-    app.on_open_urls({
-        let open_listener = open_listener.clone();
-        move |urls| {
-            open_listener.open(RawOpenRequest {
-                urls,
-                diff_paths: Vec::new(),
-                ..Default::default()
-            })
-        }
-    });
-    app.on_reopen(move |cx| {
-        if let Some(app_state) = AppState::try_global(cx) {
-            cx.spawn({
-                async move |cx| {
-                    if let Err(e) = restore_or_create_workspace(app_state, cx).await {
-                        fail_to_open_window_async(e, cx)
+    if !isolated {
+        app.on_open_urls({
+            let open_listener = open_listener.clone();
+            move |urls| {
+                open_listener.open(RawOpenRequest {
+                    urls,
+                    diff_paths: Vec::new(),
+                    ..Default::default()
+                })
+            }
+        });
+        app.on_reopen(move |cx| {
+            if let Some(app_state) = AppState::try_global(cx) {
+                cx.spawn({
+                    async move |cx| {
+                        if let Err(e) = restore_or_create_workspace(app_state, cx).await {
+                            fail_to_open_window_async(e, cx)
+                        }
                     }
-                }
-            })
-            .detach();
-        }
-    });
+                })
+                .detach();
+            }
+        });
+    }
 
     app.run(move |cx| {
+        #[cfg(target_os = "macos")]
+        let embedded_fonts = {
+            let source = cx.asset_source().clone();
+            let text_system = cx.text_system().clone();
+            cx.background_spawn(
+                async move { Assets.load_fonts_into(source.as_ref(), &text_system) },
+            )
+        };
+        let app_db = cx.foreground_executor().block_on(database);
+        let identifiers = system_identifier.map(|identifier| {
+            (
+                identifier,
+                cx.background_spawn(installation_id(KeyValueStore::from_app_db(&app_db))),
+            )
+        });
+        let session = cx.background_spawn(Session::new(
+            startup_session_id,
+            KeyValueStore::from_app_db(&app_db),
+        ));
         cx.set_global(app_db);
         let db_trusted_paths = match workspace::WorkspaceDb::global(cx).fetch_trusted_worktrees() {
             Ok(trusted_paths) => trusted_paths,
@@ -525,32 +583,39 @@ fn main() {
         });
         handle_keymap_file_changes(user_keymap_file_rx, user_keymap_watcher, cx);
 
-        let user_agent = format!(
-            "Luma/{} ({}; {})",
-            AppVersion::global(cx),
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        );
-        let mut proxy_known = true;
-        let proxy = ProxySettings::get_global(cx).resolve_proxy(|| {
-            cx.foreground_executor()
-                .block_with_timeout(Duration::from_millis(50), system_proxy)
-                .unwrap_or_else(|_| {
-                    proxy_known = false;
-                    client::LocalProxy::default()
-                })
-        });
-        let http = {
-            let _guard = Tokio::handle(cx).enter();
+        if let Some(system_proxy) = system_proxy {
+            let user_agent = format!(
+                "Luma/{} ({}; {})",
+                AppVersion::global(cx),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+            let mut proxy_known = true;
+            let proxy = ProxySettings::get_global(cx).resolve_proxy(|| {
+                cx.foreground_executor()
+                    .block_with_timeout(Duration::from_millis(50), system_proxy)
+                    .unwrap_or_else(|_| {
+                        proxy_known = false;
+                        client::LocalProxy::default()
+                    })
+            });
+            let http = {
+                let _guard = Tokio::handle(cx).enter();
 
-            ReqwestClient::with_proxies(proxy.http.clone(), proxy.https.clone(), &user_agent, None)
+                ReqwestClient::with_proxies(
+                    proxy.http.clone(),
+                    proxy.https.clone(),
+                    &user_agent,
+                    None,
+                )
                 .expect("could not start HTTP client")
-        };
-        // A timed-out system lookup is not permission for automatic direct image requests.
-        if proxy_known {
-            cx.set_global(proxy);
+            };
+            // A timed-out system lookup is not permission for automatic direct image requests.
+            if proxy_known {
+                cx.set_global(proxy);
+            }
+            cx.set_http_client(Arc::new(http));
         }
-        cx.set_http_client(Arc::new(http));
 
         <dyn Fs>::set_global(fs.clone(), cx);
 
@@ -562,7 +627,11 @@ fn main() {
         extension::init(cx);
         let extension_host_proxy = ExtensionHostProxy::global(cx);
 
-        let client = Client::desktop(cx);
+        let client = if isolated {
+            Client::production(cx)
+        } else {
+            Client::desktop(cx)
+        };
         cx.set_http_client(client.http_client());
         let mut languages = LanguageRegistry::new(cx.background_executor().clone());
         languages.set_language_server_download_dir(paths::languages_dir().clone());
@@ -602,61 +671,77 @@ fn main() {
 
         zed::init(cx);
         #[cfg(target_os = "macos")]
-        zed::move_to_applications::init(cx);
+        if !isolated {
+            zed::move_to_applications::init(cx);
+        }
         project::Project::init(&client, cx);
         debugger_ui::init(cx);
         debugger_tools::init(cx);
         client::init(&client, cx);
         feature_flags::FeatureFlagStore::init(cx);
 
-        let system_id = cx.foreground_executor().block_on(system_id).ok();
-        let installation_id = cx.foreground_executor().block_on(installation_id).ok();
+        let identifiers = identifiers.map(|(system_id, installation_id)| {
+            (
+                cx.foreground_executor().block_on(system_id).ok(),
+                cx.foreground_executor().block_on(installation_id).ok(),
+            )
+        });
         let session = cx.foreground_executor().block_on(session);
 
-        let telemetry = client.telemetry();
-        telemetry.start(
-            system_id.as_ref().map(|id| id.to_string()),
-            installation_id.as_ref().map(|id| id.to_string()),
-            session.id().to_owned(),
-            cx,
-        );
-        cx.subscribe(&user_store, {
-            let telemetry = telemetry.clone();
-            move |_, evt: &client::user::Event, cx| match evt {
-                client::user::Event::PrivateUserInfoUpdated => {
-                    if let Some(crash_client) = cx.try_global::<CrashHandler>() {
-                        crashes::set_user_info(
-                            &crash_client.0,
-                            crashes::UserInfo {
-                                metrics_id: telemetry.metrics_id().map(|s| s.to_string()),
-                                is_staff: telemetry.is_staff(),
-                            },
-                        );
+        let is_new_install = if let Some((system_id, installation_id)) = identifiers {
+            let telemetry = client.telemetry();
+            telemetry.start(
+                system_id.as_ref().map(|id| id.to_string()),
+                installation_id.as_ref().map(|id| id.to_string()),
+                session.id().to_owned(),
+                cx,
+            );
+            cx.subscribe(&user_store, {
+                let telemetry = telemetry.clone();
+                move |_, evt: &client::user::Event, cx| match evt {
+                    client::user::Event::PrivateUserInfoUpdated => {
+                        if let Some(crash_client) = cx.try_global::<CrashHandler>() {
+                            crashes::set_user_info(
+                                &crash_client.0,
+                                crashes::UserInfo {
+                                    metrics_id: telemetry.metrics_id().map(|s| s.to_string()),
+                                    is_staff: telemetry.is_staff(),
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            })
+            .detach();
+
+            // We should rename these in the future to `first app open`, `first app open for release channel`, and `app open`
+            if let (Some(system_id), Some(installation_id)) = (&system_id, &installation_id) {
+                match (system_id, installation_id) {
+                    (IdType::New(_), IdType::New(_)) => {
+                        telemetry::event!("App First Opened");
+                        telemetry::event!("App First Opened For Release Channel");
+                    }
+                    (IdType::Existing(_), IdType::New(_)) => {
+                        telemetry::event!("App First Opened For Release Channel");
+                    }
+                    (_, IdType::Existing(_)) => {
+                        telemetry::event!("App Opened");
                     }
                 }
-                _ => {}
             }
-        })
-        .detach();
-
-        let is_new_install = matches!(&installation_id, Some(IdType::New(_)));
-
-        // We should rename these in the future to `first app open`, `first app open for release channel`, and `app open`
-        if let (Some(system_id), Some(installation_id)) = (&system_id, &installation_id) {
-            match (&system_id, &installation_id) {
-                (IdType::New(_), IdType::New(_)) => {
-                    telemetry::event!("App First Opened");
-                    telemetry::event!("App First Opened For Release Channel");
-                }
-                (IdType::Existing(_), IdType::New(_)) => {
-                    telemetry::event!("App First Opened For Release Channel");
-                }
-                (_, IdType::Existing(_)) => {
-                    telemetry::event!("App Opened");
-                }
-            }
-        }
+            matches!(installation_id, Some(IdType::New(_)))
+        } else {
+            true
+        };
         let app_session = cx.new(|cx| AppSession::new(session, cx));
+
+        #[cfg(all(target_os = "macos", feature = "startup-probe"))]
+        let build_window_options: fn(Option<Uuid>, &mut App) -> gpui::WindowOptions = if isolated {
+            startup_probe::hidden_window_options
+        } else {
+            build_window_options
+        };
 
         let app_state = Arc::new(AppState {
             managed_resources,
@@ -671,10 +756,14 @@ fn main() {
         AppState::set_global(app_state.clone(), cx);
 
         watcher_debug::init(app_state.clone(), cx);
-        auto_update::init(client.clone(), cx);
+        if !isolated {
+            auto_update::init(client.clone(), cx);
+        }
         dap_adapters::init(cx);
-        auto_update_ui::init(cx);
-        reliability::init(client.clone(), app_state.workspace_store.clone(), cx);
+        if !isolated {
+            auto_update_ui::init(cx);
+            reliability::init(client.clone(), app_state.workspace_store.clone(), cx);
+        }
         extension_host::init(
             extension_host_proxy.clone(),
             app_state.fs.clone(),
@@ -683,8 +772,16 @@ fn main() {
             cx,
         );
 
+        // Resolve the actual configured families only after registration. An early
+        // fallback could otherwise live in the text cache for the entire session.
+        #[cfg(target_os = "macos")]
+        if let Err(error) = cx.foreground_executor().block_on(embedded_fonts) {
+            log::error!("Unable to load bundled fonts, using system fallback: {error:#}");
+        }
         theme_settings::init(theme::LoadThemes::All(Box::new(Assets)), cx);
         eager_load_active_theme_and_icon_theme(fs.clone(), cx);
+        #[cfg(target_os = "macos")]
+        prewarm_fonts(cx);
         theme_extension::init(
             extension_host_proxy,
             ThemeRegistry::global(cx),
@@ -737,6 +834,7 @@ fn main() {
         recent_projects::init(cx);
         dev_container::init(cx);
 
+        #[cfg(not(target_os = "macos"))]
         load_embedded_fonts(cx);
         #[cfg(target_os = "linux")]
         prewarm_fonts(cx);
@@ -795,7 +893,6 @@ fn main() {
         markdown_preview::init(cx);
         tabular_data_preview::init(cx);
         svg_preview::init(cx);
-        onboarding::init(cx);
         settings_ui::init(cx);
         keymap_editor::init(cx);
         extensions_ui::init(cx);
@@ -840,17 +937,14 @@ fn main() {
             }
         })
         .detach();
-        telemetry::event!(
-            "Settings Changed",
-            setting = "theme",
-            value = cx.theme().name.to_string()
-        );
-        telemetry::event!(
-            "Settings Changed",
-            setting = "keymap",
-            value = BaseKeymap::get_global(cx).to_string()
-        );
-        telemetry.flush_events().detach();
+        if !isolated {
+            telemetry::event!(
+                "Settings Changed",
+                setting = "theme",
+                value = cx.theme().name.to_string()
+            );
+            client.telemetry().flush_events().detach();
+        }
 
         let fs = app_state.fs.clone();
         load_user_themes_in_background(fs.clone(), cx);
@@ -880,6 +974,12 @@ fn main() {
         }
 
         initialize_workspace(app_state.clone(), cx);
+
+        #[cfg(all(target_os = "macos", feature = "startup-probe"))]
+        if let Some(probe) = probe {
+            probe.open(app_state, cx);
+            return;
+        }
 
         cx.activate(true);
 
@@ -1921,7 +2021,6 @@ pub(crate) async fn restore_or_create_workspace(
     app_state: Arc<AppState>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    let kvp = cx.update(|cx| KeyValueStore::global(cx));
     if let Some(multi_workspaces) = restorable_workspaces(cx, &app_state).await {
         let mut error_count = 0;
         for multi_workspace in multi_workspaces {
@@ -2008,53 +2107,27 @@ pub(crate) async fn restore_or_create_workspace(
             }
         }
 
-        // If the user cancelled a failed remote connection at startup,
-        // open_remote_project returns Ok but removes the window, so error_count
-        // stays 0 and the toast fallback above does not trigger. Without this
-        // check, Zed would exit silently.
-        if cx.update(|cx| cx.windows().is_empty()) {
-            cx.update(|cx| {
-                workspace::open_new(
-                    Default::default(),
-                    app_state.clone(),
-                    cx,
-                    |workspace, window, cx| {
-                        let restore_on_startup =
-                            WorkspaceSettings::get_global(cx).restore_on_startup;
-                        match restore_on_startup {
-                            workspace::RestoreOnStartupBehavior::Launchpad => {}
-                            _ => {
-                                Editor::new_file(workspace, &Default::default(), window, cx);
-                            }
-                        }
-                    },
-                )
-            })
-            .await?;
+        // A cancelled connection may have closed the last restored window.
+        if cx.update(|cx| !cx.windows().is_empty()) {
+            return Ok(());
         }
-    } else if matches!(kvp.read_kvp(FIRST_OPEN), Ok(None)) {
-        cx.update(|cx| show_onboarding_view(app_state, cx)).await?;
-    } else {
-        cx.update(|cx| {
-            workspace::open_new(
-                Default::default(),
-                app_state,
-                cx,
-                |workspace, window, cx| {
-                    let restore_on_startup = WorkspaceSettings::get_global(cx).restore_on_startup;
-                    match restore_on_startup {
-                        workspace::RestoreOnStartupBehavior::Launchpad => {}
-                        _ => {
-                            Editor::new_file(workspace, &Default::default(), window, cx);
-                        }
-                    }
-                },
-            )
-        })
-        .await?;
     }
 
-    Ok(())
+    cx.update(|cx| {
+        workspace::open_new(
+            Default::default(),
+            app_state,
+            cx,
+            |workspace, window, cx| match WorkspaceSettings::get_global(cx).restore_on_startup {
+                workspace::RestoreOnStartupBehavior::EmptyTab => {
+                    Editor::new_file(workspace, &Default::default(), window, cx);
+                }
+                workspace::RestoreOnStartupBehavior::Launchpad => {}
+                _ => zed::initialize_new_window(workspace, window, cx),
+            },
+        )
+    })
+    .await
 }
 
 async fn restorable_workspaces(
@@ -2174,6 +2247,9 @@ fn stdout_is_a_pty() -> bool {
     max_term_width = 100
 )]
 struct Args {
+    #[cfg(all(target_os = "macos", feature = "startup-probe"))]
+    #[arg(long, hide = true)]
+    startup_probe: Option<u64>,
     /// A sequence of space-separated paths or urls that you want to open.
     ///
     /// Use `path:line:row` syntax to open a file at a specific location.
@@ -2309,6 +2385,7 @@ fn parse_url_arg(arg: &str, cx: &App) -> String {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn load_embedded_fonts(cx: &App) {
     let asset_source = cx.asset_source();
     let font_paths = asset_source.list("fonts").unwrap();
@@ -2333,7 +2410,7 @@ fn load_embedded_fonts(cx: &App) {
         .unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn prewarm_fonts(cx: &mut App) {
     let theme_settings = theme::theme_settings(cx);
     let ui_font = theme_settings.ui_font(cx).clone();

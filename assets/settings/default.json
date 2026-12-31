@@ -21,19 +21,6 @@
     "dark": "Luma Dark",
   },
   "icon_theme": "Luma (Default)",
-  // The name of a base set of key bindings to use.
-  // This setting can take the following values:
-  //
-  // 1. "Zed"
-  // 2. "VSCode"
-  // 3. "Atom"
-  // 4. "JetBrains"
-  // 5. "SublimeText"
-  // 6. "TextMate"
-  // 7. "Emacs"
-  // 8. "Cursor"
-  // 9. "None"
-  "base_keymap": "Zed",
   // The name of a font to use for rendering text in the editor
   // ".ZedMono" currently aliases to Lilex
   // but this may change in the future.
@@ -427,10 +414,10 @@
   // of each entry in the completions menu.
   //
   // 1. Do not display item kinds:
-  //   "off" (default)
+  //   "off"
   // 2. Display a single-letter badge, colorized based on the active syntax theme:
-  //   "symbol"
-  "completion_menu_item_kind": "off",
+  //   "symbol" (default)
+  "completion_menu_item_kind": "symbol",
   // How to display diffs in the editor.
   //
   // Default: split

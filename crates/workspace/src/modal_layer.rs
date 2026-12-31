@@ -1,6 +1,7 @@
+use crate::Workspace;
 use gpui::{
-    AnyView, App, DismissEvent, Entity, EventEmitter, FocusHandle, Global, ManagedView,
-    MouseButton, Subscription, WeakFocusHandle,
+    AnyView, App, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Global,
+    ManagedView, MouseButton, Subscription, WeakEntity, WeakFocusHandle,
 };
 use ui::prelude::*;
 
@@ -96,15 +97,64 @@ pub struct ActiveModal {
     modal: Box<dyn ModalViewHandle>,
     _subscriptions: [Subscription; 2],
     previous_focus_handle: Option<FocusHandle>,
+    previous_owner: Option<EntityId>,
     focus_handle: FocusHandle,
 }
 
+struct StashedModal {
+    modal: Box<dyn ModalViewHandle>,
+    focus_handle: WeakFocusHandle,
+    _registration: Subscription,
+}
+
+struct FocusReturn {
+    from: FocusHandle,
+    previous: Option<FocusHandle>,
+    owner: Option<EntityId>,
+}
+
+impl FocusReturn {
+    fn target(
+        self,
+        workspace: Option<&Workspace>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<FocusHandle> {
+        if !self.from.is_focused(window) {
+            return None;
+        }
+        if let Some(workspace) = workspace {
+            if !workspace.owns_window_chrome() {
+                return None;
+            }
+            let target = self
+                .previous
+                .filter(|handle| {
+                    self.owner.is_some() && workspace.focus_owner(handle, window, cx) == self.owner
+                })
+                .or_else(|| {
+                    workspace
+                        .navigation_pane(window, cx)
+                        .map(|pane| pane.focus_handle(cx))
+                })
+                .unwrap_or_else(|| workspace.fallback_focus_handle(window, cx));
+            Some(target)
+        } else {
+            self.previous.filter(|handle| handle.is_rendered(window))
+        }
+    }
+}
+
 pub struct ModalLayer {
+    workspace: Option<WeakEntity<Workspace>>,
+    // A replacement or ReopenLastPicker can arrive before the deferred return.
+    // Keep the original destination across that handoff.
+    pending_return: Option<FocusReturn>,
     active_modal: Option<ActiveModal>,
     // Kept alive (hidden) rather than dropped on dismissal so `ReopenLastPicker`
     // can reveal it again with its exact prior state. Left intact across
     // non-reopenable modals (e.g. the command palette), which may trigger the reopen.
-    stashed_modal: Option<Box<dyn ModalViewHandle>>,
+    stashed_modal: Option<StashedModal>,
     // Set when a reveal was requested while another modal was still active (e.g. one
     // that is dismissed only after the reopen action fires). The reveal then happens
     // once that modal closes, so it doesn't matter whether the triggering modal is
@@ -126,10 +176,26 @@ impl Default for ModalLayer {
 impl ModalLayer {
     pub fn new() -> Self {
         Self {
+            workspace: None,
+            pending_return: None,
             active_modal: None,
             stashed_modal: None,
             reveal_stash_when_free: false,
             dismiss_on_focus_lost: false,
+        }
+    }
+
+    pub(super) fn for_workspace(workspace: WeakEntity<Workspace>) -> Self {
+        Self {
+            workspace: Some(workspace),
+            ..Self::new()
+        }
+    }
+
+    fn previous_focus(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        match &self.pending_return {
+            Some(pending) if pending.from.is_focused(window) => pending.previous.clone(),
+            _ => window.focused(cx),
         }
     }
 
@@ -148,7 +214,7 @@ impl ModalLayer {
         // Opening a modal explicitly supersedes any reveal that was waiting for the
         // layer to become free.
         self.reveal_stash_when_free = false;
-        let mut previous_focus_handle = window.focused(cx);
+        let mut previous_focus_handle = self.previous_focus(window, cx);
         if let Some(active_modal) = &self.active_modal {
             let should_close = active_modal.modal.view().downcast::<V>().is_ok();
             previous_focus_handle = active_modal.previous_focus_handle.clone();
@@ -174,6 +240,7 @@ impl ModalLayer {
         let focus_handle = cx.focus_handle();
         let modal_focus_handle = modal.focus_handle(cx);
         let dismiss_subscription = modal.subscribe_dismiss(window, cx);
+        self.pending_return = None;
         self.active_modal = Some(ActiveModal {
             modal,
             _subscriptions: [
@@ -185,17 +252,52 @@ impl ModalLayer {
                 }),
             ],
             previous_focus_handle,
-            focus_handle,
+            previous_owner: None,
+            focus_handle: focus_handle.clone(),
         });
-        cx.defer_in(window, move |_, window, cx| {
-            window.focus(&modal_focus_handle, cx);
+        let source = window.focused(cx);
+        cx.defer_in(window, move |this, window, cx| {
+            let Some(active) = this.active_modal.as_mut() else {
+                return;
+            };
+            if active.focus_handle != focus_handle {
+                return;
+            }
+            if let Some(workspace) = &this.workspace {
+                let Some(workspace) = workspace.upgrade() else {
+                    return;
+                };
+                let workspace = workspace.read(cx);
+                if !workspace.owns_window_chrome() {
+                    return;
+                }
+                active.previous_owner = active
+                    .previous_focus_handle
+                    .as_ref()
+                    .and_then(|handle| workspace.focus_owner(handle, window, cx));
+            }
+            if window.focused(cx) == source {
+                window.focus(&modal_focus_handle, cx);
+            }
         });
         cx.notify();
+    }
+
+    fn discard_invalid_stash(&mut self, cx: &App) {
+        if self.stashed_modal.as_ref().is_some_and(|stash| {
+            let focus = stash.modal.focus_handle(cx);
+            stash.focus_handle != focus || !focus_handle_is_reopenable(&focus, cx)
+        }) {
+            self.stashed_modal = None;
+            self.reveal_stash_when_free = false;
+        }
     }
 
     /// Reveals the most recently stashed reopenable modal, if any. Returns whether
     /// a modal was revealed.
     pub fn reveal_stashed_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Deregistration and a reveal can happen before observers have run.
+        self.discard_invalid_stash(cx);
         if self.stashed_modal.is_none() {
             return false;
         }
@@ -205,11 +307,11 @@ impl ModalLayer {
             self.reveal_stash_when_free = true;
             return false;
         }
-        let Some(modal) = self.stashed_modal.take() else {
+        let Some(stash) = self.stashed_modal.take() else {
             return false;
         };
-        let previous_focus_handle = window.focused(cx);
-        self.show_modal(modal, previous_focus_handle, window, cx);
+        let previous_focus_handle = self.previous_focus(window, cx);
+        self.show_modal(stash.modal, previous_focus_handle, window, cx);
         cx.emit(ModalOpenedEvent);
         true
     }
@@ -222,6 +324,15 @@ impl ModalLayer {
     ///
     /// Returns `true` if the modal was successfully hidden, `false` otherwise.
     pub fn hide_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.dismiss(None, window, cx)
+    }
+
+    pub(super) fn dismiss(
+        &mut self,
+        workspace: Option<&Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(active_modal) = self.active_modal.as_mut() else {
             self.dismiss_on_focus_lost = false;
             return false;
@@ -241,14 +352,48 @@ impl ModalLayer {
         }
 
         if let Some(active_modal) = self.active_modal.take() {
-            let reopenable = focus_handle_is_reopenable(&active_modal.modal.focus_handle(cx), cx);
-            if let Some(previous_focus) = active_modal.previous_focus_handle
-                && active_modal.focus_handle.contains_focused(window, cx)
+            let modal_focus = active_modal.modal.focus_handle(cx);
+            let reopenable = focus_handle_is_reopenable(&modal_focus, cx);
+            if let Some(from) = window.focused(cx)
+                && (active_modal.focus_handle.contains(&from, window) || modal_focus == from)
             {
-                previous_focus.focus(window, cx);
+                let pending = FocusReturn {
+                    from,
+                    previous: active_modal.previous_focus_handle,
+                    owner: active_modal.previous_owner,
+                };
+                if workspace.is_some() || self.workspace.is_none() {
+                    // An explicit close must return the keyboard context before
+                    // another picker snapshots the available actions.
+                    if let Some(target) = pending.target(workspace, window, cx) {
+                        target.focus(window, cx);
+                    }
+                } else {
+                    // A DismissEvent may arrive while the workspace is borrowed.
+                    // Drop this request if a newer modal has superseded it.
+                    self.pending_return = Some(pending);
+                    cx.defer_in(window, |this, window, cx| {
+                        if let Some(pending) = this.pending_return.take()
+                            && let Some(owner) =
+                                this.workspace.as_ref().and_then(WeakEntity::upgrade)
+                        {
+                            if let Some(target) = pending.target(Some(owner.read(cx)), window, cx) {
+                                target.focus(window, cx);
+                            }
+                        }
+                    });
+                }
             }
             if reopenable {
-                self.stashed_modal = Some(active_modal.modal);
+                // Release the delegate and its document subscriptions even if
+                // the user never invokes Reopen Last Picker again.
+                self.stashed_modal = Some(StashedModal {
+                    modal: active_modal.modal,
+                    focus_handle: modal_focus.downgrade(),
+                    _registration: cx.observe_global::<ReopenablePickerRegistry>(|layer, cx| {
+                        layer.discard_invalid_stash(cx);
+                    }),
+                });
             }
             cx.notify();
         }
@@ -269,6 +414,12 @@ impl ModalLayer {
     {
         let active_modal = self.active_modal.as_ref()?;
         active_modal.modal.view().downcast::<V>().ok()
+    }
+
+    pub(super) fn active_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        self.active_modal
+            .as_ref()
+            .map(|active| active.modal.focus_handle(cx))
     }
 
     pub fn has_active_modal(&self) -> bool {

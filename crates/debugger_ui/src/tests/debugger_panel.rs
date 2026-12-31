@@ -36,7 +36,744 @@ use tests::{active_debug_session_panel, init_test, init_test_workspace};
 use util::{path, rel_path::rel_path};
 use workspace::item::SaveOptions;
 use workspace::pane_group::SplitDirection;
-use workspace::{Item, dock::Panel, move_active_item};
+use workspace::{
+    DockData, DockSplitData, Item, MultiWorkspace,
+    dock::{
+        DockPosition, Panel,
+        test::{TestAgentPanel, TestPanel},
+    },
+    move_active_item,
+};
+
+#[gpui::test]
+async fn spring_boundary_running_session_can_restart_before_its_first_pause(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |client| {
+        client.on_request::<Threads, _>(|_, _| {
+            Ok(dap::ThreadsResponse {
+                threads: vec![dap::Thread {
+                    id: 7,
+                    name: "main".into(),
+                }],
+            })
+        });
+        client.on_request::<StackTrace, _>(|_, _| {
+            Ok(dap::StackTraceResponse {
+                stack_frames: Vec::new(),
+                total_frames: None,
+            })
+        });
+    })
+    .expect("running service");
+    let active = active_debug_session_panel(workspace, cx);
+    let state = active.read_with(cx, |session, _| session.running_state().clone());
+    let thread = project::debugger::session::ThreadId(7);
+    state.update_in(cx, |state, window, cx| {
+        state.select_thread(thread, window, cx)
+    });
+    workspace
+        .update(cx, |multi, _, cx| {
+            assert!(session.read(cx).is_started());
+            assert!(session.read(cx).thread_state(thread).is_none());
+            assert!(
+                multi
+                    .workspace()
+                    .read(cx)
+                    .key_context(cx)
+                    .contains("debugger_session")
+            );
+        })
+        .expect("workspace");
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    workspace
+        .update(cx, |multi, _, cx| {
+            assert!(
+                !multi
+                    .workspace()
+                    .read(cx)
+                    .key_context(cx)
+                    .contains("debugger_session")
+            );
+        })
+        .expect("workspace");
+}
+
+#[gpui::test]
+async fn debug_toolbar_workspace_actions_stop_a_launch_before_threads_arrive(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("launched session");
+    let active = active_debug_session_panel(workspace, cx);
+    active.read_with(cx, |active, cx| {
+        assert!(active.running_state().read(cx).thread_id().is_none());
+        assert!(!session.read(cx).is_terminated());
+    });
+    workspace
+        .update(cx, |multi, _, cx| {
+            let context = multi.workspace().read(cx).key_context(cx);
+            assert!(context.contains("debugger_session"));
+            assert!(!context.contains("debugger_running"));
+            assert!(!context.contains("debugger_stopped"));
+        })
+        .expect("session controls before thread selection");
+    cx.dispatch_action(StopActiveExecution);
+    cx.run_until_parked();
+    assert!(session.read_with(cx, |session, _| session.is_terminated()));
+}
+
+#[gpui::test]
+async fn spring_boundary_inactive_services_cannot_stop_the_workspace_debugger(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("launch in debug panel");
+    cx.dispatch_action(crate::spring_dashboard::ShowBootDashboard);
+    cx.run_until_parked();
+    cx.update(|window, _| {
+        assert!(
+            window
+                .context_stack()
+                .iter()
+                .any(|item| item.contains("SpringBootDashboard"))
+        );
+    });
+    cx.dispatch_action(StopActiveExecution);
+    cx.run_until_parked();
+    assert!(
+        !session.read_with(cx, |session, _| session.is_terminated()),
+        "The idle Services panel stopped the debug session in a different tool window"
+    );
+    cx.dispatch_action(crate::RerunSession);
+    cx.run_until_parked();
+    assert!(
+        !session.read_with(cx, |session, _| session.is_terminated()),
+        "The idle Services panel restarted the unrelated debug session"
+    );
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+}
+
+#[gpui::test]
+async fn debug_lifecycle_tracks_the_process_and_does_not_overwrite_the_first_exit(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    cx.simulate_accessibility_activation();
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("launch");
+    let client = session.read_with(cx, |session, _| session.adapter_client().expect("DAP"));
+    workspace
+        .update(cx, |multi, window, cx| {
+            multi.workspace().update(cx, |workspace, cx| {
+                workspace.open_panel::<DebugPanel>(window, cx)
+            });
+        })
+        .expect("show debugger");
+    let process = serde_json::from_value(json!({
+        "name":"fixture", "systemProcessId": 4251, "isLocalProcess":true,
+        "startMethod":"launch"
+    }))
+    .expect("process event");
+    client
+        .fake_event(dap::messages::Events::Process(process))
+        .await;
+    cx.run_until_parked();
+    assert_eq!(
+        session.read_with(cx, |session, _| session.process_id()),
+        Some(4251)
+    );
+    let has_status = |message: &str, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let tree: serde_json::Value =
+                serde_json::from_str(&window.debug_a11y_tree_json().expect("debug tree"))
+                    .expect("valid accessibility tree");
+            assert!(
+                tree["nodes"]
+                    .as_object()
+                    .expect("debugger controls")
+                    .values()
+                    .any(|node| {
+                        node["aria"]["role"] == "Status"
+                            && node["aria"]["label"].as_str().is_some_and(|label| {
+                                label.contains("4251") && label.contains(message)
+                            })
+                    }),
+                "missing accessible process status {message}"
+            );
+        });
+    };
+    has_status(ui::t("Program is running"), cx);
+    for exit_code in [17, 0] {
+        client
+            .fake_event(dap::messages::Events::Exited(dap::ExitedEvent {
+                exit_code,
+            }))
+            .await;
+        cx.run_until_parked();
+    }
+    has_status(
+        &ui::t("Exited with code {code}").replace("{code}", "17"),
+        cx,
+    );
+    session.read_with(cx, |session, _| {
+        assert_eq!(session.process_exit_code(), Some(17));
+        assert!(
+            !session.is_terminated(),
+            "process exit and DAP disconnect are separate"
+        );
+    });
+    workspace
+        .update(cx, |multi, _, cx| {
+            assert!(
+                !multi
+                    .workspace()
+                    .read(cx)
+                    .key_context(cx)
+                    .contains("debugger_session")
+            );
+        })
+        .expect("workspace");
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    assert_eq!(
+        session.read_with(cx, |session, _| session.process_exit_code()),
+        Some(17)
+    );
+}
+
+#[gpui::test]
+async fn debugger_data_breakpoint_controls_send_the_actual_watch_set(cx: &mut TestAppContext) {
+    use project::debugger::dap_command::DataBreakpointContext;
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |client| {
+        client.on_request::<dap::requests::Initialize, _>(|_, _| {
+            Ok(dap::Capabilities {
+                supports_data_breakpoints: Some(true),
+                ..Default::default()
+            })
+        });
+    })
+    .expect("session");
+    let client = session.read_with(cx, |session, _| session.adapter_client().expect("DAP"));
+    let changes = Arc::new(AtomicUsize::new(0));
+    let exceptions = Arc::new(AtomicUsize::new(0));
+    client.on_request::<dap::requests::SetExceptionBreakpoints, _>({
+        let exceptions = exceptions.clone();
+        move |_, _| {
+            exceptions.fetch_add(1, Ordering::SeqCst);
+            Ok(dap::SetExceptionBreakpointsResponse { breakpoints: None })
+        }
+    });
+    client.on_request::<dap::requests::SetDataBreakpoints, _>({
+        let changes = changes.clone();
+        move |_, args| {
+            let change = changes.fetch_add(1, Ordering::SeqCst);
+            let full = matches!(change, 0 | 2 | 5);
+            assert_eq!(args.breakpoints.len(), usize::from(full));
+            if change == 3 {
+                return Err(dap::ErrorResponse { error: None });
+            }
+            let mut breakpoints = Vec::new();
+            for point in &args.breakpoints {
+                assert_eq!(point.data_id, "order.total");
+                assert_eq!(
+                    point.access_type,
+                    Some(dap::DataBreakpointAccessType::Write)
+                );
+                breakpoints.push(
+                    serde_json::from_value(json!({"verified":change != 2})).expect("watchpoint"),
+                );
+            }
+            Ok(dap::SetDataBreakpointsResponse { breakpoints })
+        }
+    });
+    session.update(cx, |session, cx| {
+        session.create_data_breakpoint(
+            Arc::new(DataBreakpointContext::Variable {
+                variables_reference: 5,
+                name: "total".into(),
+                bytes: None,
+            }),
+            "order.total".into(),
+            serde_json::from_value(json!({"dataId":"order.total", "accessType":"write"}))
+                .expect("request"),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(changes.load(Ordering::SeqCst), 1);
+    cx.dispatch_action(FocusBreakpointList);
+    cx.dispatch_action(menu::SelectFirst);
+    for (count, enabled) in [(2, false), (3, true)] {
+        cx.dispatch_action(zed_actions::ToggleEnableBreakpoint);
+        cx.run_until_parked();
+        assert_eq!(
+            session.read_with(cx, |session, _| session
+                .data_breakpoints()
+                .next()
+                .map(|point| point.is_enabled)),
+            Some(enabled)
+        );
+        assert_eq!(
+            exceptions.load(Ordering::SeqCst),
+            0,
+            "Changing a data breakpoint must not change exception filters"
+        );
+        assert_eq!(changes.load(Ordering::SeqCst), count);
+    }
+    cx.dispatch_action(zed_actions::UnsetBreakpoint);
+    cx.run_until_parked();
+    assert_eq!(changes.load(Ordering::SeqCst), 4);
+    let original = session.read_with(cx, |session, _| {
+        assert!(session.data_breakpoint_update_failed());
+        let point = session
+            .data_breakpoints()
+            .next()
+            .expect("failed removal stays available");
+        assert_eq!(point.verified, Some(false));
+        point.clone()
+    });
+    cx.dispatch_action(menu::SelectFirst);
+    cx.dispatch_action(zed_actions::UnsetBreakpoint);
+    cx.run_until_parked();
+    assert_eq!(changes.load(Ordering::SeqCst), 5);
+    assert!(
+        session.read_with(cx, |session, _| !session.data_breakpoint_update_failed()
+            && session.data_breakpoints().next().is_none())
+    );
+    session.update(cx, |session, cx| {
+        session.create_data_breakpoint(
+            original.context,
+            original.dap.data_id.clone(),
+            original.dap,
+            cx,
+        );
+        for _ in 0..3 {
+            session.toggle_data_breakpoint("order.total", cx);
+        }
+    });
+    cx.run_until_parked();
+    assert_eq!(changes.load(Ordering::SeqCst), 7);
+    assert!(session.read_with(cx, |session, _| {
+        session
+            .data_breakpoints()
+            .next()
+            .is_some_and(|point| !point.is_enabled && point.verified.is_none())
+    }));
+}
+
+#[gpui::test]
+async fn debug_toolbar_workspace_actions_focus_breakpoints_and_detach(cx: &mut TestAppContext) {
+    use crate::session::running::SubView;
+    use gpui::Focusable as _;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let detached = Arc::new(AtomicBool::new(false));
+    let session = start_debug_session_with(
+        &workspace,
+        cx,
+        DebugTaskDefinition {
+            adapter: "fake-adapter".into(),
+            label: "attached".into(),
+            config: json!({"request": "attach", "process_id": 10}),
+            tcp_connection: None,
+        },
+        {
+            let detached = detached.clone();
+            move |client| {
+                let detached = detached.clone();
+                client.on_request::<dap::requests::Attach, _>(|_, _| Ok(()));
+                client.on_request::<Disconnect, _>(move |_, args| {
+                    assert_eq!(args.terminate_debuggee, Some(false));
+                    detached.store(true, Ordering::SeqCst);
+                    Ok(())
+                });
+            }
+        },
+    )
+    .expect("attached session");
+    assert!(session.read_with(cx, |session, _| session.is_attached()));
+    workspace
+        .update(cx, |multi, window, cx| {
+            multi.workspace().update(cx, |workspace, cx| {
+                workspace.close_panel::<DebugPanel>(window, cx);
+                workspace.focus_center_pane(window, cx);
+            });
+        })
+        .expect("focus workspace");
+    cx.run_until_parked();
+    cx.dispatch_action(FocusBreakpointList);
+    cx.run_until_parked();
+    let active = active_debug_session_panel(workspace, cx);
+    cx.update(|window, cx| {
+        let pane = active.read(cx).running_state().read(cx).active_pane();
+        let list = pane
+            .read(cx)
+            .active_item()
+            .and_then(|item| item.downcast::<SubView>())
+            .expect("debugger pane");
+        assert_eq!(list.read(cx).view_kind(), DebuggerPaneItem::BreakpointList);
+        assert!(list.focus_handle(cx).contains_focused(window, cx));
+        let action = cx
+            .build_action("debugger::StopActiveExecution", None)
+            .expect("stop action");
+        window.dispatch_action(action, cx);
+    });
+    cx.run_until_parked();
+    assert!(detached.load(Ordering::SeqCst));
+}
+
+#[gpui::test]
+async fn debug_toolbar_hides_only_its_own_panel_and_keeps_the_session(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    cx.simulate_accessibility_activation();
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    for dock in [
+        settings::DockPosition::Bottom,
+        settings::DockPosition::Left,
+        settings::DockPosition::Right,
+    ] {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let debugger = settings.debugger.get_or_insert_default();
+                debugger.dock = Some(dock);
+                debugger.default_width = Some(260.0.into());
+            });
+        });
+        cx.run_until_parked();
+        workspace
+            .update(cx, |multi, window, cx| {
+                multi.workspace().update(cx, |workspace, cx| {
+                    workspace.focus_panel::<DebugPanel>(window, cx);
+                });
+            })
+            .expect("focus debug panel");
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+            let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+            let nodes = tree["nodes"].as_object().expect("tree nodes");
+            for (role, label) in [
+                ("Toolbar", ui::t("Debugger")),
+                ("Button", ui::t("Hide Tool Window")),
+                ("Button", ui::t("Terminate All Threads")),
+            ] {
+                assert!(
+                    nodes.values().any(|node| {
+                        node["aria"]["role"] == role && node["aria"]["label"] == label
+                    }),
+                    "missing {role} {label} in {dock:?}"
+                );
+            }
+        });
+        let stop = cx.debug_bounds("ICON-Stop").expect("stop button");
+        let hide = cx.debug_bounds("ICON-Dash").expect("hide button");
+        let header = cx.debug_bounds("debug-toolbar").expect("debug header");
+        assert_eq!(header.intersect(&hide), hide);
+        assert_eq!(header.intersect(&stop), stop);
+        assert_eq!(stop.top(), hide.top());
+        assert!(stop.right() <= hide.left());
+        cx.simulate_click(hide.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        workspace
+            .update(cx, |multi, window, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert!(!workspace.dock_at_position(dock.into()).read(cx).is_open());
+                assert!(!session.read(cx).is_terminated());
+                assert!(
+                    workspace
+                        .active_pane()
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
+                );
+            })
+            .expect("check hidden panel");
+    }
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+}
+
+#[gpui::test]
+async fn debug_toolbar_keyboard_reaches_overflow_and_restores_focus(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.bind_keys([gpui::KeyBinding::new("escape", menu::Cancel, Some("menu"))]);
+        settings::SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                let debugger = settings.debugger.get_or_insert_default();
+                debugger.dock = Some(settings::DockPosition::Right);
+                debugger.default_width = Some(152.0.into());
+            });
+        });
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    cx.simulate_accessibility_activation();
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    cx.run_until_parked();
+    let header = cx.debug_bounds("debug-toolbar").expect("narrow header");
+    assert!(header.size.width <= px(155.), "{header:?}");
+    assert!(cx.debug_bounds("ICON-DebugStepInto").is_none());
+
+    let trigger = cx
+        .update(|window, cx| {
+            let json = window.debug_a11y_tree_json().expect("debug toolbar");
+            let tree: serde_json::Value = serde_json::from_str(&json).expect("valid tree");
+            let count = tree["frame"]["tab_stop_count"].as_u64().expect("tab stops");
+            for _ in 0..=count {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+                let json = window.debug_a11y_tree_json().expect("focused toolbar");
+                let tree: serde_json::Value = serde_json::from_str(&json).expect("valid tree");
+                if let Some(id) = tree["gpui_focus"].as_str()
+                    && tree["nodes"][id]["aria"]["label"] == ui::t("More actions")
+                {
+                    return window.focused(cx);
+                }
+            }
+            None
+        })
+        .expect("keyboard access to overflow");
+    cx.simulate_keystrokes("right");
+    cx.update(|window, _| assert!(!trigger.is_focused(window)));
+    cx.simulate_keystrokes("left");
+    cx.update(|window, _| assert!(trigger.is_focused(window)));
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").expect("Enter"),
+    });
+    cx.run_until_parked();
+    for _ in 0..3 {
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+    for item in [
+        "MENU_ITEM-Step Into",
+        "MENU_ITEM-Smart Step Into",
+        "MENU_ITEM-Select a Debug Session",
+        "MENU_ITEM-Show Execution Point",
+        "MENU_ITEM-Choose Debug Configuration",
+        "MENU_ITEM-Open Debug Adapter Logs",
+        "MENU_ITEM-Open Documentation",
+    ] {
+        assert!(cx.debug_bounds(item).is_some(), "{item}");
+    }
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        let json = window.debug_a11y_tree_json().expect("overflow menu");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("valid tree");
+        let nodes = tree["nodes"].as_object().expect("menu nodes");
+        let menu_nodes = nodes
+            .values()
+            .map(|node| &node["aria"])
+            .filter(|aria| aria["role"] == "MenuItem")
+            .collect::<Vec<_>>();
+        let step = menu_nodes
+            .iter()
+            .find(|aria| aria["label"] == ui::t("Step Into"));
+        assert_eq!(
+            step.map(|item| &item["description"]),
+            Some(&json!(ui::t("No paused thread"))),
+            "{menu_nodes:?}"
+        );
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, _| assert!(trigger.is_focused(window)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.update(|window, _| assert!(!trigger.is_focused(window)));
+    assert!(!session.read_with(cx, |session, _| session.is_terminated()));
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+}
+
+#[gpui::test]
+async fn debug_toolbar_does_not_transfer_a_press_to_another_thread_or_session(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let session = start_debug_session(&workspace, cx, {
+            let resumes = resumes.clone();
+            move |client| {
+                let resumes = resumes.clone();
+                client.on_request::<Continue, _>(move |_, _| {
+                    resumes.fetch_add(1, Ordering::SeqCst);
+                    Ok(dap::ContinueResponse {
+                        all_threads_continued: Some(true),
+                    })
+                });
+                client.on_request::<Threads, _>(|_, _| {
+                    Ok(dap::ThreadsResponse {
+                        threads: (1..=2)
+                            .map(|id| dap::Thread {
+                                id,
+                                name: format!("Thread {id}"),
+                            })
+                            .collect(),
+                    })
+                });
+                client.on_request::<StackTrace, _>(|_, _| {
+                    Ok(dap::StackTraceResponse {
+                        stack_frames: Vec::new(),
+                        total_frames: None,
+                    })
+                });
+            }
+        })
+        .expect("session");
+        let client = session.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+        client
+            .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
+                reason: dap::StoppedEventReason::Pause,
+                description: None,
+                thread_id: Some(1),
+                preserve_focus_hint: None,
+                text: None,
+                all_threads_stopped: Some(true),
+                hit_breakpoint_ids: None,
+            }))
+            .await;
+        cx.run_until_parked();
+        sessions.push((session, active_debug_session_panel(workspace, cx)));
+    }
+    let [(first, first_item), (second, second_item)] = sessions.as_slice() else {
+        panic!("expected two sessions");
+    };
+    let panel = workspace
+        .read_with(cx, |workspace, cx| workspace.panel::<DebugPanel>(cx))
+        .expect("workspace")
+        .expect("panel");
+    let resume = cx
+        .debug_bounds("ICON-DebugContinue")
+        .expect("resume")
+        .center();
+    cx.simulate_mouse_down(resume, gpui::MouseButton::Left, gpui::Modifiers::none());
+    let client = second.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+    client
+        .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
+            reason: dap::StoppedEventReason::Breakpoint,
+            description: None,
+            thread_id: Some(1),
+            preserve_focus_hint: None,
+            text: None,
+            all_threads_stopped: Some(true),
+            hit_breakpoint_ids: None,
+        }))
+        .await;
+    cx.run_until_parked();
+    cx.simulate_mouse_up(resume, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        resumes.load(Ordering::SeqCst),
+        0,
+        "reused thread and frame IDs at another pause"
+    );
+    second.update(cx, |session, cx| {
+        let original = session.active_snapshot_index();
+        session.select_historic_snapshot(Some(session.historic_snapshots().len()), cx);
+        assert_eq!(
+            session.active_snapshot_index(),
+            original,
+            "invalid history selection"
+        );
+    });
+    for switch_session in [false, true] {
+        let resume = cx
+            .debug_bounds("ICON-DebugContinue")
+            .expect("resume")
+            .center();
+        cx.simulate_mouse_down(resume, gpui::MouseButton::Left, gpui::Modifiers::none());
+        panel.update_in(cx, |panel, window, cx| {
+            if switch_session {
+                panel.activate_session(first_item.clone(), window, cx);
+            } else {
+                let state = second_item.read(cx).running_state().clone();
+                state.update(cx, |state, cx| state.select_thread(ThreadId(2), window, cx));
+                cx.notify();
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("ICON-DebugContinue")
+                .expect("resume")
+                .center(),
+            resume
+        );
+        cx.simulate_mouse_up(resume, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            resumes.load(Ordering::SeqCst),
+            0,
+            "switch_session={switch_session}"
+        );
+    }
+    let resume = cx.debug_bounds("ICON-DebugContinue").expect("resume");
+    cx.simulate_click(resume.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(resumes.load(Ordering::SeqCst), 1);
+    for session in [first, second] {
+        session.update(cx, |session, cx| session.shutdown(cx)).await;
+    }
+}
 
 #[gpui::test]
 async fn test_debug_panel_default_size(cx: &mut TestAppContext) {
@@ -2747,7 +3484,28 @@ async fn test_restart_request_is_not_sent_more_than_once_until_response(
     )
     .await;
 
-    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    use project::trusted_worktrees::{self, PathTrust, TrustedWorktrees};
+    cx.update(|cx| trusted_worktrees::init(Default::default(), cx));
+    let project = Project::test_with_worktree_trust(fs, [path!("/project").as_ref()], cx).await;
+    let (store, tree, trust) = project.read_with(cx, |project, cx| {
+        (
+            project.worktree_store(),
+            project
+                .visible_worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id(),
+            TrustedWorktrees::try_get_global(cx).expect("trust"),
+        )
+    });
+    trust.update(cx, |trust, cx| {
+        trust.trust(
+            &store,
+            [PathTrust::Worktree(tree)].into_iter().collect(),
+            cx,
+        )
+    });
     let workspace = init_test_workspace(&project, cx).await;
     let cx = &mut VisualTestContext::from_window(*workspace, cx);
 
@@ -2799,6 +3557,26 @@ async fn test_restart_request_is_not_sent_more_than_once_until_response(
         restart_count.load(Ordering::SeqCst),
         2,
         "A second restart should be allowed after the first one completes"
+    );
+    trust.update(cx, |trust, cx| {
+        trust.restrict(
+            store.downgrade(),
+            [PathTrust::Worktree(tree)].into_iter().collect(),
+            cx,
+        );
+        trust.trust(
+            &store,
+            [PathTrust::Worktree(tree)].into_iter().collect(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    session.update(cx, |session, cx| session.restart(None, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        restart_count.load(Ordering::SeqCst),
+        2,
+        "Reauthorization must not revive an old debug session"
     );
 }
 
@@ -2879,4 +3657,532 @@ async fn test_debugger_terminal_pane_has_search_bar(
             );
         })
         .unwrap();
+}
+
+#[gpui::test]
+async fn step_into_selects_a_call_and_rejects_a_reused_frame_id(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.bind_keys([
+            gpui::KeyBinding::new("f7", StepInto, None),
+            gpui::KeyBinding::new("down", menu::SelectNext, Some("menu")),
+            gpui::KeyBinding::new("enter", menu::Confirm, Some("menu")),
+            gpui::KeyBinding::new("escape", menu::Cancel, Some("menu")),
+        ])
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({"main.rs":"fn main() { order(cost()); }"}),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |client| {
+        client.on_request::<dap::requests::Initialize, _>(|_, _| {
+            Ok(dap::Capabilities {
+                supports_step_in_targets_request: Some(true),
+                ..Default::default()
+            })
+        });
+    })
+    .expect("session");
+    let client = session.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+    client.on_request::<Threads, _>(|_, _| {
+        Ok(dap::ThreadsResponse {
+            threads: vec![dap::Thread {
+                id: 1,
+                name: "main".into(),
+            }],
+        })
+    });
+    client.on_request::<dap::requests::Scopes, _>(|_, _| {
+        Ok(dap::ScopesResponse { scopes: Vec::new() })
+    });
+    client.on_request::<StackTrace, _>(|_, _| Ok(dap::StackTraceResponse {
+        stack_frames: vec![serde_json::from_value(json!({
+            "id":44, "name":"main", "source":{"path":path!("/project/main.rs")}, "line":1, "column":13
+        })).expect("frame")],
+        total_frames: Some(1),
+    }));
+    let requested = Arc::new(AtomicUsize::new(0));
+    client.on_request::<dap::requests::StepInTargets, _>({
+        let requested = requested.clone();
+        move |_, args| {
+            assert_eq!(args.frame_id, 44);
+            requested.fetch_add(1, Ordering::SeqCst);
+            Ok(serde_json::from_value(json!({"targets":[
+                {"id":7,"label":"order","line":1,"column":13},
+                {"id":19,"label":"cost","line":1,"column":19}
+            ]}))
+            .expect("targets"))
+        }
+    });
+    let stepped = Arc::new(AtomicUsize::new(0));
+    client.on_request::<StepIn, _>({
+        let stepped = stepped.clone();
+        move |_, args| {
+            assert_eq!(args.thread_id, 1);
+            assert_eq!(args.target_id, Some(19));
+            stepped.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    });
+    let running = active_debug_session_panel(workspace, cx)
+        .read_with(cx, |item, _| item.running_state().clone());
+    let stopped = || {
+        dap::messages::Events::Stopped(dap::StoppedEvent {
+            reason: dap::StoppedEventReason::Breakpoint,
+            description: None,
+            thread_id: Some(1),
+            preserve_focus_hint: None,
+            text: None,
+            all_threads_stopped: Some(true),
+            hit_breakpoint_ids: None,
+        })
+    };
+    let mut previous: Option<gpui::Entity<ui::ContextMenu>> = None;
+    for iteration in 1..=3 {
+        client.fake_event(stopped()).await;
+        cx.run_until_parked();
+        session.update(cx, |session, cx| session.threads(cx));
+        cx.run_until_parked();
+        let list = running.read_with(cx, |running, _| running.stack_frame_list().clone());
+        list.update_in(cx, |list, window, cx| list.build_entries(true, window, cx));
+        cx.run_until_parked();
+        list.update_in(cx, |list, window, cx| list.build_entries(true, window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            running.read_with(cx, |state, cx| state.selected_stack_frame_id(cx)),
+            Some(44)
+        );
+        cx.simulate_keystrokes("f7");
+        assert_eq!(requested.load(Ordering::SeqCst), iteration);
+        let menu = running
+            .read_with(cx, |running, _| running.step_into_menu())
+            .expect("chooser");
+        assert_eq!(stepped.load(Ordering::SeqCst), 0);
+        if let Some(old) = previous.take() {
+            old.update_in(cx, |menu, window, cx| {
+                assert!(menu.select_last(window, cx).is_some());
+                menu.confirm(&menu::Confirm, window, cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(stepped.load(Ordering::SeqCst), 0);
+        }
+        if iteration == 3 {
+            assert_eq!(menu.read_with(cx, |menu, _| menu.selected_index()), Some(1));
+            cx.simulate_keystrokes("escape");
+            assert!(
+                running
+                    .read_with(cx, |state, _| state.step_into_menu())
+                    .is_none()
+            );
+            assert_eq!(stepped.load(Ordering::SeqCst), 0);
+            cx.simulate_keystrokes("f7");
+            let reopened = running
+                .read_with(cx, |state, _| state.step_into_menu())
+                .expect("reopened chooser");
+            cx.simulate_keystrokes("down");
+            assert_eq!(
+                reopened.read_with(cx, |menu, _| menu.selected_index()),
+                Some(2)
+            );
+            cx.simulate_keystrokes("enter");
+            assert_eq!(stepped.load(Ordering::SeqCst), 1);
+        } else {
+            if iteration == 2 {
+                running.update_in(cx, |state, window, cx| {
+                    state.select_thread(ThreadId(2), window, cx);
+                    state.select_thread(ThreadId(1), window, cx);
+                });
+                assert!(
+                    running
+                        .read_with(cx, |state, _| state.step_into_menu())
+                        .is_none()
+                );
+            }
+            previous = Some(menu);
+        }
+    }
+}
+
+#[gpui::test]
+async fn debug_layout_keeps_the_last_failed_process_visible_without_stealing_focus(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Focusable as _;
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    for code in [0, 17] {
+        let session = start_debug_session(&workspace, cx, |_| {}).expect("launch");
+        let focus = workspace
+            .update(cx, |multi, window, cx| {
+                let target = multi.workspace().read(cx).active_pane().focus_handle(cx);
+                target.focus(window, cx);
+                target
+            })
+            .expect("focus editor");
+        let client = session.read_with(cx, |session, _| session.adapter_client().expect("DAP"));
+        client
+            .fake_event(dap::messages::Events::Exited(dap::ExitedEvent {
+                exit_code: code,
+            }))
+            .await;
+        client
+            .fake_event(dap::messages::Events::Terminated(None))
+            .await;
+        cx.run_until_parked();
+        workspace
+            .update(cx, |multi, window, cx| {
+                let workspace = multi.workspace().read(cx);
+                let panel = workspace.panel::<DebugPanel>(cx).expect("debugger");
+                assert_eq!(workspace.is_panel_visible(panel.entity_id(), cx), code != 0);
+                assert!(focus.is_focused(window));
+            })
+            .expect("final layout");
+    }
+}
+
+#[gpui::test]
+async fn debug_layout_restores_only_the_automatically_opened_dock(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    for (manually_open, reopen) in [(false, false), (true, false), (false, true)] {
+        let before = workspace
+            .update(cx, |multi, window, cx| {
+                multi.workspace().update(cx, |workspace, cx| {
+                    if manually_open {
+                        workspace.open_panel::<DebugPanel>(window, cx);
+                    } else {
+                        workspace.close_panel::<DebugPanel>(window, cx);
+                    }
+                    use gpui::Focusable as _;
+                    let focus = workspace.active_pane().focus_handle(cx);
+                    focus.focus(window, cx);
+                    focus
+                })
+            })
+            .expect("initial state");
+        let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+        cx.run_until_parked();
+        if reopen {
+            for open in [false, true] {
+                workspace
+                    .update(cx, |multi, window, cx| {
+                        multi.workspace().update(cx, |workspace, cx| {
+                            if open {
+                                workspace.open_panel::<DebugPanel>(window, cx);
+                                before.focus(window, cx);
+                            } else {
+                                workspace.close_panel::<DebugPanel>(window, cx);
+                            }
+                        });
+                    })
+                    .expect("manual layout");
+                cx.run_until_parked();
+            }
+        }
+        session.update(cx, |session, cx| session.shutdown(cx)).await;
+        cx.run_until_parked();
+        workspace
+            .update(cx, |multi, window, cx| {
+                let workspace = multi.workspace().read(cx);
+                let panel = workspace.panel::<DebugPanel>(cx).expect("debug panel");
+                let position = panel.read(cx).position(window, cx);
+                assert_eq!(
+                    workspace.dock_at_position(position).read(cx).is_open(),
+                    manually_open || reopen
+                );
+                assert!(before.is_focused(window));
+            })
+            .expect("restored dock");
+    }
+}
+
+async fn split_debug_workspace(
+    cx: &mut TestAppContext,
+) -> (
+    gpui::WindowHandle<MultiWorkspace>,
+    gpui::Entity<Workspace>,
+    VisualTestContext,
+) {
+    use gpui::Focusable as _;
+
+    init_test(cx);
+    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.debugger.get_or_insert_default().dock = Some(settings::DockPosition::Right);
+        });
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":""}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let mut visual = VisualTestContext::from_window(*workspace, cx);
+    let cx = &mut visual;
+    cx.simulate_resize(gpui::size(px(1250.), px(890.)));
+    let right = DockPosition::Right;
+    let secondary = TestAgentPanel::persistent_name().to_owned();
+    let before = DockData {
+        visible: true,
+        active_panel: Some(secondary.clone()),
+        zoom: false,
+        split: Some(DockSplitData {
+            secondary_panels: vec![secondary.clone()],
+            primary: Some(TestPanel::persistent_name().to_owned()),
+            secondary: Some(secondary),
+            primary_open: true,
+            secondary_open: true,
+            active_secondary: true,
+            proportion: 0.4,
+        }),
+    };
+    let owner = workspace
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .expect("workspace");
+    let (primary, peer) = owner.update_in(cx, |workspace, window, cx| {
+        let primary = cx.new(|cx| TestPanel::new(right, 100, cx));
+        let peer = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+        workspace.add_panel(primary.clone(), window, cx);
+        workspace.add_panel(peer.clone(), window, cx);
+        workspace.restore_dock_state(right, before.clone(), window, cx);
+        workspace.focus_panel::<TestAgentPanel>(window, cx);
+        (primary, peer)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(primary.read(cx).active);
+        assert!(peer.focus_handle(cx).is_focused(window));
+        assert_eq!(owner.read(cx).dock_state(right, cx), before);
+    });
+    (workspace, owner, visual)
+}
+
+#[gpui::test]
+async fn debug_layout_restores_both_groups_and_the_previously_focused_peer(
+    cx: &mut TestAppContext,
+) {
+    use gpui::Focusable as _;
+
+    let (workspace, owner, mut visual) = split_debug_workspace(cx).await;
+    let cx = &mut visual;
+    let (before, primary, peer) = owner.read_with(cx, |workspace, cx| {
+        (
+            workspace.dock_state(DockPosition::Right, cx),
+            workspace.panel::<TestPanel>(cx).expect("primary"),
+            workspace.panel::<TestAgentPanel>(cx).expect("peer"),
+        )
+    });
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let workspace = owner.read(cx);
+        let debug = workspace.panel::<DebugPanel>(cx).expect("debug panel");
+        assert!(debug.focus_handle(cx).contains_focused(window, cx));
+        assert!(workspace.is_panel_visible(peer.entity_id(), cx));
+        assert!(!primary.read(cx).active);
+    });
+    let other = owner.update_in(cx, |workspace, window, cx| {
+        let other = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+        workspace.add_panel(other.clone(), window, cx);
+        workspace.restore_dock_state(
+            DockPosition::Left,
+            DockData {
+                visible: true,
+                active_panel: Some(TestPanel::persistent_name().into()),
+                ..Default::default()
+            },
+            window,
+            cx,
+        );
+        other
+    });
+    cx.run_until_parked();
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(owner.read(cx).dock_state(DockPosition::Right, cx), before);
+        assert!(peer.focus_handle(cx).is_focused(window));
+        assert!(primary.read(cx).active);
+        assert!(other.read(cx).active);
+    });
+}
+
+#[gpui::test]
+async fn debug_layout_waits_for_the_last_session_and_keeps_editor_focus(cx: &mut TestAppContext) {
+    use gpui::Focusable as _;
+
+    let (workspace, owner, mut visual) = split_debug_workspace(cx).await;
+    let cx = &mut visual;
+    let right = DockPosition::Right;
+    let before = owner.read_with(cx, |workspace, cx| workspace.dock_state(right, cx));
+    let first = start_debug_session(&workspace, cx, |_| {}).expect("first");
+    let second = start_debug_session(&workspace, cx, |_| {}).expect("second");
+    first.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+    let editor = owner.update_in(cx, |workspace, window, cx| {
+        assert_eq!(
+            workspace.dock_state(right, cx).active_panel.as_deref(),
+            Some(DebugPanel::persistent_name())
+        );
+        let editor = workspace.active_pane().focus_handle(cx);
+        editor.focus(window, cx);
+        editor
+    });
+    second.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(owner.read(cx).dock_state(right, cx), before);
+        assert!(editor.is_focused(window));
+    });
+}
+
+#[gpui::test]
+async fn debug_layout_leaves_the_hidden_classic_dock_alone_in_agent_mode(cx: &mut TestAppContext) {
+    let (workspace, owner, mut visual) = split_debug_workspace(cx).await;
+    let cx = &mut visual;
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    owner.update_in(cx, |workspace, window, cx| {
+        workspace.set_agent_mode(true, window, cx)
+    });
+    cx.run_until_parked();
+    let (hidden, focus) = cx.update(|window, cx| {
+        let workspace = owner.read(cx);
+        assert!(workspace.is_agent_mode());
+        (
+            workspace.dock_state(DockPosition::Right, cx),
+            window.focused(cx).expect("agent focus"),
+        )
+    });
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(owner.read(cx).is_agent_mode());
+        assert_eq!(owner.read(cx).dock_state(DockPosition::Right, cx), hidden);
+        assert!(focus.is_focused(window));
+    });
+}
+
+async fn assert_manual_debug_layout(
+    cx: &mut TestAppContext,
+    edit: impl FnOnce(&gpui::Entity<Workspace>, &mut VisualTestContext),
+) {
+    let (workspace, owner, mut visual) = split_debug_workspace(cx).await;
+    let cx = &mut visual;
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    let state = |cx: &VisualTestContext| {
+        owner.read_with(cx, |workspace, cx| {
+            workspace.dock_state(DockPosition::Right, cx)
+        })
+    };
+    let automatic = state(cx);
+    edit(&owner, cx);
+    cx.run_until_parked();
+    let manual = state(cx);
+    assert_ne!(manual, automatic);
+    assert_eq!(
+        manual.active_panel.as_deref(),
+        Some(DebugPanel::persistent_name())
+    );
+    session.update(cx, |session, cx| session.shutdown(cx)).await;
+    cx.run_until_parked();
+    assert_eq!(state(cx), manual);
+}
+
+#[gpui::test]
+async fn debug_layout_keeps_a_manually_closed_peer(cx: &mut TestAppContext) {
+    assert_manual_debug_layout(cx, |owner, cx| {
+        owner.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<TestAgentPanel>(window, cx);
+        });
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn debug_layout_keeps_a_manually_resized_split(cx: &mut TestAppContext) {
+    assert_manual_debug_layout(cx, |_, cx| {
+        let divider = cx.debug_bounds("dock-Right-divider").expect("divider");
+        cx.simulate_click(divider.center(), gpui::Modifiers::none());
+        cx.simulate_keystrokes("down");
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn debug_layout_keeps_manually_swapped_groups(cx: &mut TestAppContext) {
+    assert_manual_debug_layout(cx, |_, cx| {
+        let button = cx
+            .debug_bounds("tool-button-DebugPanel")
+            .expect("debug button")
+            .center();
+        cx.simulate_mouse_down(button, gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.simulate_mouse_up(button, gpui::MouseButton::Right, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let swap = cx
+            .debug_bounds("MENU_ITEM-Swap Tool Window Groups")
+            .expect("swap");
+        cx.simulate_click(swap.center(), gpui::Modifiers::none());
+    })
+    .await;
+}
+
+#[gpui::test]
+async fn step_into_keeps_plain_stepping_when_targets_are_unsupported(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs":"fn main() {}"}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let workspace = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    let session = start_debug_session(&workspace, cx, |_| {}).expect("session");
+    let client = session.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+    let steps = Arc::new(AtomicUsize::new(0));
+    client
+        .on_request::<dap::requests::StepInTargets, _>(|_, _| panic!("capability not advertised"));
+    client.on_request::<StepIn, _>({
+        let steps = steps.clone();
+        move |_, step| {
+            assert_eq!(step.thread_id, 1);
+            assert_eq!(step.target_id, None);
+            steps.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    });
+    client
+        .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
+            reason: dap::StoppedEventReason::Pause,
+            description: None,
+            thread_id: Some(1),
+            preserve_focus_hint: None,
+            text: None,
+            all_threads_stopped: Some(true),
+            hit_breakpoint_ids: None,
+        }))
+        .await;
+    cx.run_until_parked();
+    let running = active_debug_session_panel(workspace, cx)
+        .read_with(cx, |item, _| item.running_state().clone());
+    running.update_in(cx, |state, window, cx| state.step_into(window, cx));
+    cx.run_until_parked();
+    assert_eq!(steps.load(Ordering::SeqCst), 1);
+    assert!(
+        running
+            .read_with(cx, |state, _| state.step_into_menu())
+            .is_none()
+    );
 }

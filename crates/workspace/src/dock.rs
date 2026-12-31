@@ -1,5 +1,8 @@
+mod groups;
+
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
-use crate::persistence::model::DockData;
+use crate::pane_group::PaneGroup;
+use crate::persistence::model::{DockData, DockSplitData};
 use crate::status_bar::HideStatusItem;
 use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
 use crate::{Workspace, status_bar::StatusItemView};
@@ -18,7 +21,10 @@ use settings::{
     Settings, SettingsStore, TerminalDockPosition, ToolWindowButton, ToolWindowPosition,
 };
 use std::sync::Arc;
-use ui::{ContextMenu, CountBadge, Divider, DividerColor, Tooltip, prelude::*, right_click_menu};
+use ui::{
+    CommonAnimationExt as _, ContextMenu, CountBadge, Divider, DividerColor, Tooltip, prelude::*,
+    right_click_menu,
+};
 use util::ResultExt as _;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
@@ -36,7 +42,188 @@ pub enum PanelEvent {
 
 pub use proto::PanelId;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelActivity {
+    #[default]
+    Idle,
+    Running,
+    Completed,
+    Incomplete,
+    Unknown,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelCount {
+    Changes(usize),
+    Terminals(usize),
+    Issues(usize),
+}
+
+/// A terminal can ring during a task and a scan can fail with earlier results
+/// still available. Keep those signals independent of the visible badge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelStatus {
+    pub activity: PanelActivity,
+    pub count: Option<PanelCount>,
+    pub unread: bool,
+}
+
+impl PanelActivity {
+    fn label(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Idle => return None,
+            Self::Running => ui::t("Running"),
+            Self::Completed => ui::t("Completed"),
+            Self::Incomplete => ui::t("Partial results"),
+            Self::Unknown => ui::t("Exit status unknown"),
+            Self::Failed => ui::t("Failed"),
+            Self::Stopped => ui::t("Stopped"),
+        })
+    }
+
+    fn marker(self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let (icon, color) = match self {
+            Self::Idle => return None,
+            Self::Running if cx.reduce_motion() => (IconName::Clock, Color::Accent),
+            Self::Running => (IconName::LoadCircle, Color::Accent),
+            Self::Completed => (IconName::Check, Color::Success),
+            Self::Incomplete => (IconName::Warning, Color::Warning),
+            Self::Unknown => (IconName::CircleHelp, Color::Muted),
+            Self::Failed => (IconName::Close, Color::Error),
+            Self::Stopped => (IconName::Stop, Color::Muted),
+        };
+        let fill = color.color(cx);
+        let glyph = Icon::new(icon)
+            .size(IconSize::Custom(rems_from_px(10_f32)))
+            .color(Color::Custom(ui::utils::icon_on_accent(fill)))
+            .when(self == Self::Running && !cx.reduce_motion(), |icon| {
+                icon.with_rotate_animation(1)
+            });
+        Some(
+            h_flex()
+                .absolute()
+                .bottom_neg_0p5()
+                .right_neg_0p5()
+                .size_3p5()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(cx.theme().colors().panel_background)
+                .bg(fill)
+                .child(glyph),
+        )
+    }
+}
+
+impl PanelCount {
+    fn details(self) -> (&'static str, usize) {
+        match self {
+            Self::Changes(count) => (ui::t("Changes"), count),
+            Self::Terminals(count) => (ui::t("Open terminals"), count),
+            Self::Issues(count) => (ui::t("Problems"), count),
+        }
+    }
+}
+
+impl PanelStatus {
+    fn visible_activity(self) -> PanelActivity {
+        // A successful scan with findings is not an all-clear. The issue
+        // count takes precedence, but the tooltip still reports completion.
+        if self.activity == PanelActivity::Completed
+            && matches!(self.count, Some(PanelCount::Issues(_)))
+        {
+            PanelActivity::Idle
+        } else {
+            self.activity
+        }
+    }
+
+    fn description(self) -> Option<SharedString> {
+        let count = self.count.map(|count| {
+            let (label, value) = count.details();
+            format!("{label} {value}")
+        });
+        let mut parts = [
+            self.activity.label(),
+            self.unread.then(|| ui::t("Unread terminal bell")),
+            count.as_deref(),
+        ]
+        .into_iter()
+        .flatten();
+        let mut description = parts.next()?.to_owned();
+        for part in parts {
+            description.push_str(" · ");
+            description.push_str(part);
+        }
+        Some(description.into())
+    }
+
+    // Keep the overlays out of flex layout so changing status cannot move the icon.
+    fn decorate<T: ParentElement>(self, button: T, cx: &App) -> T {
+        button
+            .children(self.count.map(|count| {
+                let badge = CountBadge::new(count.details().1);
+                if matches!(count, PanelCount::Issues(_)) {
+                    badge.tint(Color::Warning)
+                } else {
+                    badge
+                }
+            }))
+            .children(self.visible_activity().marker(cx))
+            .children(self.unread.then(|| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_2()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(cx.theme().colors().panel_background)
+                    .bg(cx.theme().colors().icon_accent)
+            }))
+    }
+}
+
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
+    /// Panels with live item views opt in even when collapsed. Returning an
+    /// error keeps the original window intact during a pending operation.
+    fn validate_window_restore(&self, _id: crate::WorkspaceId, _cx: &App) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn window_panes(&self, _cx: &App) -> anyhow::Result<Option<(PaneGroup, Entity<Pane>)>> {
+        Ok(None)
+    }
+
+    fn create_window_pane(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> anyhow::Result<Entity<Pane>> {
+        anyhow::bail!("This panel cannot recreate a split")
+    }
+
+    fn set_window_panes(
+        &mut self,
+        _center: PaneGroup,
+        _active: Entity<Pane>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("This panel cannot restore its tabs")
+    }
+
+    fn window_binding_changed(
+        &mut self,
+        _attached: bool,
+        _previous: Option<Entity<Self>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
     fn persistent_name() -> &'static str;
     fn panel_key() -> &'static str;
     /// The `Focusable::focus_handle` root identifies the panel's subtree for containment checks
@@ -74,8 +261,8 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn icon(&self, window: &Window, cx: &App) -> Option<ui::IconName>;
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
     fn toggle_action(&self) -> Box<dyn Action>;
-    fn icon_label(&self, _window: &Window, _: &App) -> Option<String> {
-        None
+    fn button_status(&self, _cx: &App) -> PanelStatus {
+        PanelStatus::default()
     }
     fn is_zoomed(&self, _window: &Window, _cx: &App) -> bool {
         false
@@ -112,6 +299,24 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
 }
 
 pub trait PanelHandle: Send + Sync {
+    fn validate_window_restore(&self, id: crate::WorkspaceId, cx: &App) -> anyhow::Result<()>;
+    fn window_panes(&self, cx: &App) -> anyhow::Result<Option<(PaneGroup, Entity<Pane>)>>;
+    fn create_window_pane(&self, window: &mut Window, cx: &mut App)
+    -> anyhow::Result<Entity<Pane>>;
+    fn set_window_panes(
+        &self,
+        center: PaneGroup,
+        active: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()>;
+    fn window_binding_changed(
+        &self,
+        attached: bool,
+        previous: Option<&Entity<Workspace>>,
+        window: &mut Window,
+        cx: &mut App,
+    );
     fn panel_id(&self) -> EntityId;
     fn persistent_name(&self) -> &'static str;
     fn panel_key(&self) -> &'static str;
@@ -134,7 +339,7 @@ pub trait PanelHandle: Send + Sync {
     fn icon(&self, window: &Window, cx: &App) -> Option<ui::IconName>;
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
     fn toggle_action(&self, window: &Window, cx: &App) -> Box<dyn Action>;
-    fn icon_label(&self, window: &Window, cx: &App) -> Option<String>;
+    fn button_status(&self, cx: &App) -> PanelStatus;
     fn panel_focus_handle(&self, cx: &App) -> FocusHandle;
     /// See `Panel::activation_focus_handle`.
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle;
@@ -163,6 +368,47 @@ impl<T> PanelHandle for Entity<T>
 where
     T: Panel,
 {
+    fn validate_window_restore(&self, id: crate::WorkspaceId, cx: &App) -> anyhow::Result<()> {
+        self.read(cx).validate_window_restore(id, cx)
+    }
+
+    fn window_panes(&self, cx: &App) -> anyhow::Result<Option<(PaneGroup, Entity<Pane>)>> {
+        self.read(cx).window_panes(cx)
+    }
+
+    fn create_window_pane(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Pane>> {
+        self.update(cx, |panel, cx| panel.create_window_pane(window, cx))
+    }
+
+    fn set_window_panes(
+        &self,
+        center: PaneGroup,
+        active: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
+        self.update(cx, |panel, cx| {
+            panel.set_window_panes(center, active, window, cx)
+        })
+    }
+
+    fn window_binding_changed(
+        &self,
+        attached: bool,
+        previous: Option<&Entity<Workspace>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let previous = previous.and_then(|previous| previous.read(cx).panel::<T>(cx));
+        self.update(cx, |panel, cx| {
+            panel.window_binding_changed(attached, previous, window, cx)
+        })
+    }
+
     fn panel_id(&self) -> EntityId {
         Entity::entity_id(self)
     }
@@ -253,8 +499,8 @@ where
         self.read(cx).toggle_action()
     }
 
-    fn icon_label(&self, window: &Window, cx: &App) -> Option<String> {
-        self.read(cx).icon_label(window, cx)
+    fn button_status(&self, cx: &App) -> PanelStatus {
+        self.read(cx).button_status(cx)
     }
 
     fn to_any(&self) -> AnyView {
@@ -297,7 +543,12 @@ pub struct Dock {
     is_open: bool,
     // A viewport constraint must not be serialized as the user closing the panel.
     hidden_for_width: bool,
-    active_panel_index: Option<usize>,
+    single_panel_index: Option<usize>,
+    split: Option<DockSplitData>,
+    split_extent: Pixels,
+    split_minimum: Pixels,
+    divider_focus: FocusHandle,
+    pending_split_zoom: Option<String>,
     focus_handle: FocusHandle,
     restoration: DockRestoreState,
     zoom_layer_open: bool,
@@ -395,7 +646,9 @@ pub struct PanelSizeState {
 struct PanelEntry {
     panel: Arc<dyn PanelHandle>,
     size_state: PanelSizeState,
-    _subscriptions: [Subscription; 4],
+    active: bool,
+    presented: bool,
+    _subscriptions: [Subscription; 5],
 }
 
 pub struct PanelButtons {
@@ -463,7 +716,12 @@ impl Dock {
                 position,
                 workspace: workspace.downgrade(),
                 panel_entries: Default::default(),
-                active_panel_index: None,
+                single_panel_index: None,
+                split: None,
+                split_extent: px(0.),
+                split_minimum: px(0.),
+                divider_focus: cx.focus_handle().tab_stop(true),
+                pending_split_zoom: None,
                 is_open: false,
                 hidden_for_width: false,
                 focus_handle: focus_handle.clone(),
@@ -586,16 +844,16 @@ impl Dock {
         cx: &mut Context<Self>,
     ) {
         self.restoration.discard_pending();
+        self.pending_split_zoom = None;
         if let Some(index) = target {
-            if self.is_open {
-                self.activate_panel(index, window, cx);
-            } else {
-                // Opening first would activate the previously selected panel, which
-                // can have side effects such as launching a terminal.
-                self.active_panel_index = Some(index);
+            if let Some(split) = &mut self.split {
+                split.primary_open = false;
+                split.secondary_open = false;
             }
+            self.select_panel(index);
         }
-        self.set_open(target.is_some(), window, cx);
+        self.set_open_internal(target.is_some(), window, cx);
+        cx.notify();
     }
 
     pub fn panel_index_for_proto_id(&self, panel_id: PanelId) -> Option<usize> {
@@ -624,34 +882,37 @@ impl Dock {
     }
 
     fn active_panel_entry(&self) -> Option<&PanelEntry> {
-        self.active_panel_index
+        self.active_panel_index()
             .and_then(|index| self.panel_entries.get(index))
     }
 
     fn active_panel_entry_mut(&mut self) -> Option<&mut PanelEntry> {
-        self.active_panel_index
+        self.active_panel_index()
             .and_then(|index| self.panel_entries.get_mut(index))
-    }
-
-    pub fn active_panel_index(&self) -> Option<usize> {
-        self.active_panel_index
     }
 
     pub fn set_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open != self.is_open {
             self.restoration.discard_pending();
+            self.pending_split_zoom = None;
         }
         self.set_open_internal(open, window, cx);
     }
 
     fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.set_hidden_for_width(false, cx);
-        if open != self.is_open {
-            self.is_open = open;
-            if let Some(active_panel) = self.active_panel_entry() {
-                active_panel.panel.set_active(open, window, cx);
-            }
-
+        let changed = self.is_open != open;
+        self.is_open = open;
+        if open
+            && let Some(split) = &mut self.split
+            && !split.primary_open
+            && !split.secondary_open
+        {
+            split.primary_open = !split.active_secondary && split.primary.is_some();
+            split.secondary_open = split.active_secondary && split.secondary.is_some();
+        }
+        self.sync_active_panels(window, cx);
+        if changed {
             cx.notify();
         }
     }
@@ -696,7 +957,26 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
+        let priority = panel.read(cx).activation_priority();
+        let duplicate = self.panel_entries.iter().position(|entry| {
+            entry.panel.activation_priority(cx) == priority
+                && (entry.panel.persistent_name() == T::persistent_name()
+                    || entry.panel.panel_key() == T::panel_key())
+        });
+        debug_assert!(
+            duplicate.is_none(),
+            "Panel `{}` is already registered at priority {priority}",
+            T::panel_key()
+        );
+        if let Some(index) = duplicate {
+            return index;
+        }
+
+        let id = panel.entity_id();
         let subscriptions = [
+            cx.on_focus_in(&panel.focus_handle(cx), window, move |dock, window, cx| {
+                dock.focus_group(id, window, cx)
+            }),
             cx.observe(&panel, |_, _, cx| cx.notify()),
             cx.observe_global_in::<SettingsStore>(window, {
                 let workspace = workspace.clone();
@@ -705,6 +985,15 @@ impl Dock {
                 move |this, window, cx| {
                     let new_position = panel.read(cx).position(window, cx);
                     if new_position == this.position {
+                        if this.is_grouped()
+                            && !panel.enabled(cx)
+                            && let Some(index) = this
+                                .panel_entries
+                                .iter()
+                                .position(|entry| entry.panel.panel_id() == panel.entity_id())
+                        {
+                            this.close_panel_at(index, window, cx);
+                        }
                         return;
                     }
 
@@ -723,10 +1012,10 @@ impl Dock {
                     };
 
                     let panel_id = Entity::entity_id(&panel);
-                    let was_visible = this.is_open()
-                        && this
-                            .visible_panel()
-                            .is_some_and(|active_panel| active_panel.panel_id() == panel_id);
+                    let was_visible = this
+                        .panel_entries
+                        .iter()
+                        .any(|entry| entry.panel.panel_id() == panel_id && entry.active);
                     let size_state = this
                         .panel_entries
                         .iter()
@@ -754,8 +1043,8 @@ impl Dock {
                             new_dock.set_panel_size_state(added_panel.as_ref(), size_state, cx);
                         }
                         if was_visible {
-                            new_dock.set_open(true, window, cx);
                             new_dock.activate_panel(index, window, cx);
+                            new_dock.set_open(true, window, cx);
                         }
                     });
 
@@ -815,6 +1104,13 @@ impl Dock {
                 }
                 match event {
                     PanelEvent::ZoomIn => {
+                        if let Some(index) = this
+                            .panel_entries
+                            .iter()
+                            .position(|entry| entry.panel.panel_id() == panel.entity_id())
+                        {
+                            this.activate_panel(index, window, cx);
+                        }
                         this.set_panel_zoomed(&panel.to_any(), true, window, cx);
                         if !PanelHandle::panel_focus_handle(panel, cx).contains_focused(window, cx)
                         {
@@ -854,35 +1150,69 @@ impl Dock {
                         }
                     }
                     PanelEvent::Close => {
-                        if this
-                            .visible_panel()
-                            .is_some_and(|p| p.panel_id() == Entity::entity_id(panel))
-                        {
-                            this.set_open(false, window, cx);
+                        if let Some(index) = this.panel_entries.iter().position(|entry| {
+                            entry.panel.panel_id() == panel.entity_id() && entry.active
+                        }) {
+                            let focus = PanelHandle::panel_focus_handle(panel, cx);
+                            let panel = panel.downgrade().into();
+                            let workspace = workspace.clone();
+                            let dock = cx.weak_entity();
+                            this.close_panel_at(index, window, cx);
+                            // The workspace may need to read this dock. Let the
+                            // originating control finish before checking focus.
+                            window.defer(cx, move |window, cx| {
+                                let Some(workspace) = workspace.upgrade() else {
+                                    return;
+                                };
+                                if dock.upgrade().is_none_or(|dock| dock.read(cx).is_open()) {
+                                    return;
+                                }
+                                workspace.update(cx, |workspace, cx| {
+                                    if workspace.is_agent_mode() {
+                                        return;
+                                    }
+                                    let was_zoomed = workspace.zoomed.as_ref() == Some(&panel);
+                                    if was_zoomed {
+                                        workspace.zoomed = None;
+                                        workspace.zoomed_position = None;
+                                        cx.emit(Event::ZoomChanged);
+                                        cx.notify();
+                                    }
+                                    if !workspace.owns_window_chrome()
+                                        || !focus.contains_focused(window, cx)
+                                    {
+                                        return;
+                                    }
+                                    if let Some(pane) = workspace.navigation_pane(window, cx) {
+                                        workspace.focus_navigation_pane(&pane, window, cx);
+                                    } else if was_zoomed {
+                                        // The editor subtree is mounted again on the next draw.
+                                        let pane = workspace
+                                            .maximized_pane
+                                            .as_ref()
+                                            .or(workspace.last_active_center_pane.as_ref())
+                                            .and_then(WeakEntity::upgrade)
+                                            .filter(|pane| workspace.panes.contains(pane))
+                                            .unwrap_or_else(|| workspace.active_pane().clone());
+                                        workspace.focus_navigation_pane(&pane, window, cx);
+                                    }
+                                });
+                            });
                         }
                     }
                 }
             }),
         ];
 
-        let index = match self
-            .panel_entries
-            .binary_search_by_key(&panel.read(cx).activation_priority(), |entry| {
-                entry.panel.activation_priority(cx)
-            }) {
-            Ok(ix) => {
-                if cfg!(debug_assertions) {
-                    panic!(
-                        "Panels `{}` and `{}` have the same activation priority. Each panel must have a unique priority so the status bar order is deterministic.",
-                        T::panel_key(),
-                        self.panel_entries[ix].panel.panel_key()
-                    );
-                }
-                ix
-            }
-            Err(ix) => ix,
-        };
-        if let Some(active_index) = self.active_panel_index.as_mut()
+        // Panels can load concurrently or move between docks. Break ties with the same
+        // name used to restore a selection, independent of registration order.
+        let index = self.panel_entries.partition_point(|entry| {
+            (
+                entry.panel.activation_priority(cx),
+                entry.panel.persistent_name(),
+            ) < (priority, T::persistent_name())
+        });
+        if let Some(active_index) = self.single_panel_index.as_mut()
             && *active_index >= index
         {
             *active_index += 1;
@@ -893,6 +1223,8 @@ impl Dock {
             index,
             PanelEntry {
                 panel: Arc::new(panel.clone()),
+                active: false,
+                presented: false,
                 size_state,
                 _subscriptions: subscriptions,
             },
@@ -900,7 +1232,9 @@ impl Dock {
 
         self.replay_pending_serialized_state(window, cx);
 
-        if panel.read(cx).starts_open(window, cx) {
+        if self.split.is_some() {
+            self.sync_active_panels(window, cx);
+        } else if panel.read(cx).starts_open(window, cx) {
             self.activate_panel_internal(index, window, cx);
             self.set_open_internal(true, window, cx);
         }
@@ -915,6 +1249,12 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if serialized.split.is_some() {
+            self.restore_groups(serialized, window, cx);
+            return;
+        }
+        self.pending_split_zoom = None;
+        self.split = None;
         match &mut self.restoration {
             DockRestoreState::Restoring { pending } => {
                 *pending = Some(serialized);
@@ -972,7 +1312,8 @@ impl Dock {
         self.set_open_internal(serialized.visible, window, cx);
     }
 
-    pub(crate) fn finish_restoration(&mut self) {
+    pub(crate) fn finish_restoration(&mut self, cx: &App) {
+        self.finish_groups(cx);
         self.restoration = DockRestoreState::Finished;
     }
 
@@ -987,13 +1328,14 @@ impl Dock {
             .iter()
             .position(|entry| entry.panel.panel_id() == Entity::entity_id(panel))
         {
-            if let Some(active_panel_index) = self.active_panel_index.as_mut() {
+            self.detach_from_groups(panel_ix, window, cx);
+            if let Some(active_panel_index) = self.single_panel_index.as_mut() {
                 match panel_ix.cmp(active_panel_index) {
                     std::cmp::Ordering::Less => {
                         *active_panel_index -= 1;
                     }
                     std::cmp::Ordering::Equal => {
-                        self.active_panel_index = None;
+                        self.single_panel_index = None;
                         self.set_open(false, window, cx);
                     }
                     std::cmp::Ordering::Greater => {}
@@ -1018,8 +1360,9 @@ impl Dock {
     }
 
     pub fn activate_panel(&mut self, panel_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if Some(panel_ix) != self.active_panel_index {
+        if Some(panel_ix) != self.selected_index() {
             self.restoration.discard_pending();
+            self.pending_split_zoom = None;
         }
         self.activate_panel_internal(panel_ix, window, cx);
     }
@@ -1030,16 +1373,15 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if Some(panel_ix) != self.active_panel_index {
-            if let Some(active_panel) = self.active_panel_entry() {
-                active_panel.panel.set_active(false, window, cx);
+        if self.panel_entries.get(panel_ix).is_none() {
+            return;
+        }
+        if self.selected_index() != Some(panel_ix) || !self.group_open(panel_ix) {
+            if self.split.is_some() && self.selected_index() != Some(panel_ix) {
+                self.zoom_out(window, cx);
             }
-
-            self.active_panel_index = Some(panel_ix);
-            if let Some(active_panel) = self.active_panel_entry() {
-                active_panel.panel.set_active(true, window, cx);
-            }
-
+            self.select_panel(panel_ix);
+            self.sync_active_panels(window, cx);
             cx.notify();
         }
     }
@@ -1112,16 +1454,11 @@ impl Dock {
     }
 
     pub fn stored_active_panel_size(&self, window: &Window, cx: &App) -> Option<Pixels> {
-        if self.is_open {
-            self.active_panel_entry().map(|entry| {
-                entry
-                    .size_state
-                    .size
-                    .unwrap_or_else(|| entry.panel.default_size(window, cx))
-            })
-        } else {
-            None
+        if !self.is_visible() {
+            return None;
         }
+        let panel = self.sizing_panel(window, cx)?;
+        self.stored_panel_size(panel.as_ref(), window, cx)
     }
 
     pub fn set_panel_size_state(
@@ -1214,7 +1551,7 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.should_resize_all_panels(cx) {
+        if self.should_resize_all_panels(cx) || self.open_pair().is_some() {
             self.resize_all_panels(size, flex, window, cx);
         } else {
             self.resize_active_panel(size, flex, window, cx);
@@ -1224,7 +1561,7 @@ impl Dock {
     /// Resets the active panel and, when this dock is included in
     /// `resize_all_panels_in_dock`, all panels using the same sizing mode.
     pub fn reset_panel_sizes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.should_resize_all_panels(cx) {
+        if self.should_resize_all_panels(cx) || self.open_pair().is_some() {
             self.reset_all_panel_sizes(window, cx);
         } else {
             self.reset_active_panel_size(window, cx);
@@ -1259,7 +1596,7 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(active_panel_index) = self.active_panel_index else {
+        let Some(active_panel_index) = self.active_panel_index() else {
             return;
         };
 
@@ -1270,9 +1607,12 @@ impl Dock {
             panel_uses_flexible_width(self.position, active_entry.panel.as_ref(), window, cx)
         };
         let mut size_states_to_persist = Vec::new();
+        let all = self.should_resize_all_panels(cx);
         for entry in &mut self.panel_entries {
-            if panel_uses_flexible_width(self.position, entry.panel.as_ref(), window, cx)
-                == active_panel_uses_flexible_width
+            if entry.active
+                || (all
+                    && panel_uses_flexible_width(self.position, entry.panel.as_ref(), window, cx)
+                        == active_panel_uses_flexible_width)
             {
                 size_states_to_persist.push(resize_panel_entry(
                     self.position,
@@ -1315,6 +1655,11 @@ impl Dock {
     }
 
     pub fn clamp_panel_size(&mut self, max_size: Pixels, window: &Window, cx: &mut Context<Self>) {
+        if self.is_grouped() {
+            // Grouped tools are capped by their container, without overwriting
+            // their saved size when the window temporarily shrinks.
+            return;
+        }
         let max_size = (max_size - RESIZE_HANDLE_SIZE).abs();
         let mut clamped = false;
         for entry in &mut self.panel_entries {
@@ -1459,19 +1804,7 @@ impl Render for Dock {
                     Axis::Horizontal => this.w_full().h_full().flex_row(),
                     Axis::Vertical => this.h_full().w_full().flex_col(),
                 })
-                .child(
-                    div()
-                        .map(|this| match self.position().axis() {
-                            Axis::Horizontal => this.w_full().h_full(),
-                            Axis::Vertical => this.h_full().w_full(),
-                        })
-                        .child(
-                            entry
-                                .panel
-                                .to_any()
-                                .cached(StyleRefinement::default().v_flex().size_full()),
-                        ),
-                )
+                .child(self.render_contents(entry, cx))
                 .when(self.resizable(cx), |this| {
                     this.child(create_resize_handle())
                 })
@@ -1753,8 +2086,17 @@ impl Render for PanelButtons {
             .into_iter()
             .filter_map(|(_, dock_entity, i, entry, icon)| {
                 let dock = dock_entity.read(cx);
-                let active_index = dock.active_panel_index;
-                let is_open = dock.is_visible();
+                let grouped = dock.split.is_some();
+                let panel_id = entry.panel.panel_id();
+                let is_active_button = dock.group_visible(i)
+                    && dock.workspace.upgrade().is_some_and(|workspace| {
+                        workspace
+                            .read(cx)
+                            .zoomed_item()
+                            .and_then(|view| view.upgrade())
+                            .is_none_or(|view| view.entity_id() == panel_id)
+                    });
+                let dock_for_click = dock_entity.downgrade();
                 let dock_position = dock.position;
                 let workspace = dock.workspace.clone();
                 let order = visible.clone();
@@ -1777,7 +2119,6 @@ impl Render for PanelButtons {
                     workspace: workspace.clone(),
                 };
 
-                let is_active_button = Some(i) == active_index && is_open;
                 let luma_button = slot.is_some() && cx.theme().is_luma();
                 let focused = luma_button
                     && is_active_button
@@ -1785,7 +2126,16 @@ impl Render for PanelButtons {
                         .panel
                         .panel_focus_handle(cx)
                         .contains_focused(window, cx);
-                let (action, tooltip) = if is_active_button {
+                let (action, tooltip) = if is_active_button && grouped {
+                    let action = entry.panel.toggle_action(window, cx);
+                    let tooltip: SharedString = if ui::is_chinese() {
+                        format!("隐藏{icon_tooltip}")
+                    } else {
+                        format!("Hide {icon_tooltip}")
+                    }
+                    .into();
+                    (action, tooltip)
+                } else if is_active_button {
                     let action = dock.toggle_action();
 
                     let tooltip: SharedString = if ui::is_chinese() {
@@ -1803,7 +2153,8 @@ impl Render for PanelButtons {
                 };
 
                 let focus_handle = dock.panel_button_focus_handle(window, cx);
-                let icon_label = entry.panel.icon_label(window, cx);
+                let status = entry.panel.button_status(cx);
+                let description = status.description();
 
                 Some(
                     right_click_menu(name)
@@ -1820,6 +2171,7 @@ impl Render for PanelButtons {
                                     menu = button_menu(menu, workspace.clone(), name, slot)
                                         .separator();
                                 }
+                                menu = Dock::group_menu(menu, &dock_for_menu, panel_id, cx);
                                 let mut has_position_entries = false;
                                 for position in POSITIONS {
                                     if panel.position_is_valid(position, cx) {
@@ -1921,36 +2273,113 @@ impl Render for PanelButtons {
                                 (Color::Muted, Color::Accent, colors.ghost_element_selected)
                             };
                             let icon_size = if slot.is_some() {
-                                IconSize::Custom(rems_from_px(17_f32))
+                                if theme::theme_settings(cx).ui_density(cx)
+                                    == theme::UiDensity::Compact
+                                {
+                                    IconSize::Medium
+                                } else {
+                                    IconSize::Custom(rems_from_px(20_f32))
+                                }
                             } else if rail {
                                 IconSize::Custom(rems_from_px(19_f32))
                             } else {
                                 IconSize::Small
                             };
+                            let shortcut = ui::KeyBinding::for_action(&*action, cx)
+                                .keyboard_shortcut_text(window, cx);
                             let button = IconButton::new((name, is_active_button as u64), icon)
                                 .icon_size(icon_size)
                                 .icon_color(icon_color)
                                 .selected_icon_color(selected_icon)
                                 .tab_index(0isize)
                                 .aria_label(icon_tooltip)
+                                .when_some(description.clone(), |button, text| {
+                                    button.aria_description(text)
+                                })
+                                .when_some(shortcut, |button, shortcut| {
+                                    button.aria_keyshortcuts(shortcut)
+                                })
                                 .toggle_state(is_active_button)
                                 .on_click({
                                     let action = action.boxed_clone();
+                                    let dock = dock_for_click.clone();
                                     move |_, window, cx| {
+                                        let Some(dock) = dock.upgrade() else { return };
+                                        let Some(index) =
+                                            dock.read(cx).panel_entries.iter().position(|entry| {
+                                                entry.panel.panel_id() == panel_id
+                                                    && entry.panel.enabled(cx)
+                                            })
+                                        else {
+                                            return;
+                                        };
+                                        if grouped {
+                                            let Some(workspace) = dock.read(cx).workspace.upgrade()
+                                            else {
+                                                return;
+                                            };
+                                            let owner = workspace.read(cx);
+                                            if !owner.owns_window_chrome()
+                                                || owner.is_agent_mode()
+                                                || !dock.read(cx).is_grouped()
+                                            {
+                                                return;
+                                            }
+                                            let covered = owner
+                                                .zoomed_item()
+                                                .and_then(|item| item.upgrade())
+                                                .is_some_and(|item| item.entity_id() != panel_id);
+                                            if covered {
+                                                workspace.update(cx, |workspace, cx| {
+                                                    workspace.dismiss_zoomed_items_to_reveal(
+                                                        None, window, cx,
+                                                    );
+                                                    dock.update(cx, |dock, cx| {
+                                                        dock.activate_panel(index, window, cx);
+                                                        dock.set_open(true, window, cx);
+                                                        if let Some(panel) = dock.active_panel() {
+                                                            panel
+                                                                .activation_focus_handle(cx)
+                                                                .focus(window, cx);
+                                                        }
+                                                    });
+                                                    workspace.serialize_workspace(window, cx);
+                                                    cx.notify();
+                                                });
+                                                return;
+                                            }
+                                            if is_active_button {
+                                                dock.update(cx, |dock, cx| {
+                                                    if dock.group_visible(index) {
+                                                        dock.close_panel_at(index, window, cx);
+                                                    }
+                                                });
+                                                return;
+                                            }
+                                        }
                                         window.focus(&focus_handle, cx);
                                         window.dispatch_action(action.boxed_clone(), cx)
                                     }
                                 })
                                 .when(!is_active, |this| {
                                     this.tooltip(move |_window, cx| {
-                                        Tooltip::for_action(tooltip.clone(), &*action, cx)
+                                        if let Some(description) = &description {
+                                            Tooltip::with_meta(
+                                                tooltip.clone(),
+                                                Some(&*action),
+                                                description.clone(),
+                                                cx,
+                                            )
+                                        } else {
+                                            Tooltip::for_action(tooltip.clone(), &*action, cx)
+                                        }
                                     })
                                 })
                                 .render(window, cx)
                                 .when(slot.is_some(), |button| {
                                     button
-                                        .width(crate::workbench::stripe_button_size())
-                                        .height(crate::workbench::stripe_button_size().into())
+                                        .width(crate::workbench::stripe_button_size(cx))
+                                        .height(crate::workbench::stripe_button_size(cx).into())
                                 })
                                 .when(rail && slot.is_none(), |button| {
                                     button
@@ -2020,13 +2449,7 @@ impl Render for PanelButtons {
                                         ))
                                     }
                                 })
-                                .when_some(
-                                    icon_label
-                                        .clone()
-                                        .filter(|_| !is_active_button)
-                                        .and_then(|label| label.parse::<usize>().ok()),
-                                    |this, count| this.child(CountBadge::new(count)),
-                                )
+                                .map(|button| status.decorate(button, cx))
                         }),
                 )
             })
@@ -2110,6 +2533,320 @@ impl StatusItemView for PanelButtons {
 pub mod test {
     use super::*;
     use gpui::{App, Context, Window, actions, div};
+
+    #[cfg(test)]
+    #[gpui::test]
+    async fn dock_same_priority_keeps_registration_order_independent_and_selection_stable(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        for agent_first in [false, true] {
+            let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+            let (workspace, cx) =
+                cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+            workspace.update_in(cx, |workspace, window, cx| {
+                let agent = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+                let other = cx.new(|cx| TestPanel::new(DockPosition::Right, 0, cx));
+                let dock = workspace.right_dock().clone();
+                let active = if agent_first {
+                    workspace.add_panel(agent.clone(), window, cx);
+                    agent.entity_id()
+                } else {
+                    workspace.add_panel(other.clone(), window, cx);
+                    other.entity_id()
+                };
+                dock.update(cx, |dock, cx| {
+                    dock.activate_panel(0, window, cx);
+                    dock.set_open(true, window, cx);
+                });
+                let before = dock.read(cx).snapshot(false);
+                if agent_first {
+                    workspace.add_panel(other.clone(), window, cx);
+                } else {
+                    workspace.add_panel(agent, window, cx);
+                }
+                let dock = dock.read(cx);
+                assert_eq!(
+                    dock.panels()
+                        .map(|panel| panel.persistent_name())
+                        .collect::<Vec<_>>(),
+                    [
+                        TestAgentPanel::persistent_name(),
+                        TestPanel::persistent_name()
+                    ]
+                );
+                assert_eq!(
+                    dock.active_panel().expect("selected panel").panel_id(),
+                    active
+                );
+                assert_eq!(dock.snapshot(false), before);
+                assert_eq!(dock.panel_index_for_type::<TestPanel>(), Some(1));
+                assert_eq!(dock.panel_index_for_type::<TestAgentPanel>(), Some(0));
+                if !agent_first {
+                    assert_eq!(other.read(cx).activation_history, [true]);
+                }
+            });
+        }
+    }
+
+    #[cfg(test)]
+    #[gpui::test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "`TestPanel`"))]
+    async fn dock_same_priority_rejects_duplicate_panel_identity(cx: &mut gpui::TestAppContext) {
+        crate::tests::init_test(cx);
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            for _ in 0..2 {
+                let panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 7, cx));
+                workspace.add_panel(panel, window, cx);
+            }
+            assert_eq!(workspace.bottom_dock().read(cx).panels_len(), 1);
+        });
+    }
+
+    #[cfg(test)]
+    #[gpui::test]
+    async fn dock_same_priority_restores_split_names_after_a_position_change(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let secondary = TestPanel::persistent_name().to_owned();
+        let saved = DockData {
+            visible: true,
+            active_panel: Some(secondary.clone()),
+            zoom: false,
+            split: Some(DockSplitData {
+                primary: Some(TestAgentPanel::persistent_name().to_owned()),
+                secondary: Some(secondary.clone()),
+                secondary_panels: vec![secondary],
+                primary_open: true,
+                secondary_open: true,
+                active_secondary: true,
+                proportion: 0.6,
+            }),
+        };
+        let other = workspace.update_in(cx, |workspace, window, cx| {
+            let agent = cx.new(|cx| TestAgentPanel(cx.focus_handle()));
+            let other = cx.new(|cx| TestPanel::new(DockPosition::Left, 0, cx));
+            workspace.add_panel(agent, window, cx);
+            workspace.add_panel(other.clone(), window, cx);
+            workspace.restore_dock_state(DockPosition::Right, saved.clone(), window, cx);
+            other
+        });
+        other.update_in(cx, |panel, window, cx| {
+            panel.set_position(DockPosition::Right, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |workspace, cx| {
+            workspace.finish_dock_restoration(cx);
+            let dock = workspace.right_dock().read(cx);
+            assert_eq!(dock.snapshot(false), saved);
+            assert_eq!(dock.group_indices(), [Some(0), Some(1)]);
+            assert_eq!(
+                dock.active_panel().expect("restored panel").panel_id(),
+                other.entity_id()
+            );
+            assert!(
+                workspace
+                    .left_dock()
+                    .read(cx)
+                    .panel::<TestPanel>()
+                    .is_none()
+            );
+        });
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    #[gpui::test]
+    async fn panel_toolbar_follows_density_without_moving_the_glyph_on_activation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| crate::MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let mut panel = TestPanel::new(DockPosition::Left, 0, cx);
+            panel.status = Some(PanelStatus::default());
+            let panel = cx.new(|_| panel);
+            workspace.add_panel(panel, window, cx);
+        });
+        for (density, button_size) in [
+            (settings::UiDensity::Compact, 24_f32),
+            (settings::UiDensity::Default, 28_f32),
+            (settings::UiDensity::Comfortable, 32_f32),
+        ] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .update_user_settings(cx, |settings| settings.theme.ui_density = Some(density));
+            });
+            cx.run_until_parked();
+            let extent =
+                cx.update(|window, _| rems_from_px(button_size).to_pixels(window.rem_size()));
+            let bounds = cx
+                .debug_bounds("tool-button-TestPanel")
+                .expect("tool button");
+            assert_eq!(bounds.size, gpui::size(extent, extent));
+            let rail = cx.debug_bounds("left-tool-windows").expect("left sidebar");
+            assert_eq!(bounds.size.width, rail.size.width);
+            for open in [true, false] {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    if open {
+                        workspace
+                            .focus_panel::<TestPanel>(window, cx)
+                            .expect("visible panel");
+                    } else {
+                        workspace.close_panel::<TestPanel>(window, cx);
+                    }
+                });
+                cx.run_until_parked();
+                assert_eq!(cx.debug_bounds("tool-button-TestPanel"), Some(bounds));
+            }
+        }
+    }
+
+    #[cfg(all(test, debug_assertions))]
+    #[gpui::test]
+    async fn panel_badge_survives_collapse_and_never_moves_its_button(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        let project = project::Project::test(fs::FakeFs::new(cx.executor()), [], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| crate::MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        cx.simulate_accessibility_activation();
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.register_action(|workspace, _: &ToggleTestPanel, window, cx| {
+                workspace.toggle_panel_focus::<TestPanel>(window, cx);
+            });
+            let panel = cx.new(|cx| {
+                let mut panel = TestPanel::new(DockPosition::Bottom, 0, cx);
+                panel.status = Some(PanelStatus::default());
+                panel
+            });
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.close_panel::<TestPanel>(window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        let bounds = cx.debug_bounds("tool-button-TestPanel").expect("button");
+        for (activity, description) in [
+            (PanelActivity::Running, ui::t("Running")),
+            (PanelActivity::Unknown, ui::t("Exit status unknown")),
+            (PanelActivity::Incomplete, ui::t("Partial results")),
+            (PanelActivity::Failed, ui::t("Failed")),
+            (PanelActivity::Stopped, ui::t("Stopped")),
+            (PanelActivity::Completed, ui::t("Completed")),
+            (PanelActivity::Idle, ""),
+        ] {
+            panel.update(cx, |panel, cx| {
+                panel.status = Some(PanelStatus {
+                    activity,
+                    ..Default::default()
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("tool-button-TestPanel"), Some(bounds));
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(!workspace.bottom_dock().read(cx).is_open());
+                let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+                let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+                let nodes = tree["nodes"].as_object().expect("tree nodes");
+                let button = nodes
+                    .values()
+                    .find(|node| node["aria"]["label"] == "TestPanel")
+                    .expect("named panel button");
+                assert_eq!(
+                    button["aria"]["description"].as_str().unwrap_or_default(),
+                    description
+                );
+            });
+        }
+        panel.update(cx, |panel, cx| {
+            panel.status = Some(PanelStatus {
+                activity: PanelActivity::Failed,
+                count: Some(PanelCount::Terminals(152)),
+                unread: true,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("tool-button-TestPanel"), Some(bounds));
+        let detail = format!(
+            "{} · {} · {} 152",
+            ui::t("Failed"),
+            ui::t("Unread terminal bell"),
+            ui::t("Open terminals")
+        );
+        for sidebars in [true, false] {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .workspace
+                        .tool_windows
+                        .get_or_insert_default()
+                        .sidebars = Some(sidebars);
+                });
+            });
+            cx.run_until_parked();
+            let bounds = cx
+                .debug_bounds("tool-button-TestPanel")
+                .expect("tool button");
+            for open in [true, false] {
+                cx.simulate_click(
+                    bounds.top_right() + gpui::point(px(-4.), px(4.)),
+                    gpui::Modifiers::none(),
+                );
+                cx.run_until_parked();
+                workspace.update_in(cx, |workspace, window, cx| {
+                    assert_eq!(
+                        workspace.bottom_dock().read(cx).is_visible(),
+                        open,
+                        "click at the badge, sidebars={sidebars}, bounds={bounds:?}"
+                    );
+                    let tree = window.debug_a11y_tree_json().expect("accessibility tree");
+                    let tree: serde_json::Value = serde_json::from_str(&tree).expect("valid tree");
+                    let nodes = tree["nodes"].as_object().expect("tree nodes");
+                    assert_eq!(
+                        nodes
+                            .values()
+                            .filter(|node| {
+                                node["aria"]["label"] == "TestPanel"
+                                    && node["aria"]["description"] == detail
+                            })
+                            .count(),
+                        1
+                    );
+                });
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn panel_badge_does_not_signal_all_clear_with_issues() {
+        let mut status = PanelStatus {
+            activity: PanelActivity::Completed,
+            ..Default::default()
+        };
+        assert_eq!(status.visible_activity(), PanelActivity::Completed);
+        status.count = Some(PanelCount::Issues(1));
+        assert_eq!(status.visible_activity(), PanelActivity::Idle);
+        assert_eq!(
+            status.description().as_deref(),
+            Some(format!("{} · {} 1", ui::t("Completed"), ui::t("Problems")).as_str())
+        );
+        status.activity = PanelActivity::Failed;
+        assert_eq!(status.visible_activity(), PanelActivity::Failed);
+    }
 
     #[cfg(test)]
     #[test]
@@ -2226,6 +2963,7 @@ pub mod test {
     }
 
     pub struct TestPanel {
+        pub status: Option<PanelStatus>,
         pub position: DockPosition,
         pub zoomed: bool,
         pub active: bool,
@@ -2246,6 +2984,7 @@ pub mod test {
     impl TestPanel {
         pub fn new(position: DockPosition, activation_priority: u32, cx: &mut App) -> Self {
             Self {
+                status: None,
                 position,
                 zoomed: false,
                 active: false,
@@ -2350,11 +3089,15 @@ pub mod test {
         }
 
         fn icon(&self, _window: &Window, _: &App) -> Option<ui::IconName> {
-            None
+            self.status.map(|_| IconName::ListTodo)
         }
 
         fn icon_tooltip(&self, _window: &Window, _cx: &App) -> Option<&'static str> {
-            None
+            self.status.map(|_| "TestPanel")
+        }
+
+        fn button_status(&self, _: &App) -> PanelStatus {
+            self.status.unwrap_or_default()
         }
 
         fn toggle_action(&self) -> Box<dyn Action> {

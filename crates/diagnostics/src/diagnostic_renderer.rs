@@ -210,6 +210,17 @@ impl DiagnosticBlock {
         let status_colors = cx.theme().status();
 
         let max_width = bcx.em_width * 120.;
+        let (max_width, line_height) = if self.diagnostics_editor.is_some() {
+            // Near blocks are measured at min-content width. The scrollable
+            // width can include very long source lines outside the viewport.
+            let viewport = bcx.window.content_mask().bounds.size.width;
+            let available = viewport - bcx.margins.gutter.full_width() - bcx.margins.extended_right;
+            (max_width.min(available.max(px(0.))), bcx.line_height)
+        } else {
+            let settings = ThemeSettings::get_global(cx);
+            let line_height = (settings.line_height() * settings.buffer_font_size(cx)).round();
+            (max_width, line_height)
+        };
 
         let (background_color, border_color) = match self.severity {
             DiagnosticSeverity::ERROR => (status_colors.error_background, status_colors.error),
@@ -220,9 +231,6 @@ impl DiagnosticBlock {
             DiagnosticSeverity::HINT => (status_colors.hint_background, status_colors.hint),
             _ => (status_colors.ignored_background, status_colors.ignored),
         };
-        let settings = ThemeSettings::get_global(cx);
-        let editor_line_height = (settings.line_height() * settings.buffer_font_size(cx)).round();
-        let line_height = editor_line_height;
         let diagnostics_editor = self.diagnostics_editor.clone();
 
         let copy_button_id = format!(
@@ -265,10 +273,11 @@ impl DiagnosticBlock {
                     }),
                 ),
             )
-            .child(
+            .child(crate::measure_in_tests(
+                "copy-diagnostic",
                 CopyButton::new(copy_button_id, self.copy_message.clone())
                     .tooltip_label(ui::t("Copy Diagnostic")),
-            )
+            ))
             .into_any_element()
     }
 

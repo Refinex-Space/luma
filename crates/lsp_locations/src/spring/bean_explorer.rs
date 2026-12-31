@@ -1,5 +1,5 @@
 use super::{State, editor_source};
-use editor::actions::{SelectSpringLanguageServer, ShowSpringBeanGraph};
+use editor::actions::ShowSpringBeanGraph;
 use gpui::{
     ClickEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
     PathBuilder, ScrollHandle, ScrollStrategy, Task, UniformListScrollHandle, WeakEntity, canvas,
@@ -250,7 +250,7 @@ impl BeanExplorer {
                     .tab_index(0)
             }),
             properties: cx.new(|cx| {
-                InputField::new(window, cx, ui::t("feature.enabled=true"))
+                InputField::new(window, cx, ui::t("feature.enabled=true, !legacy.mode"))
                     .label(ui::t("Non-sensitive properties"))
                     .tab_index(0)
             }),
@@ -1756,8 +1756,7 @@ impl BeanExplorer {
         match &self.state {
             State::Message(message) => message,
             State::Stale => ui::t("Spring results are out of date"),
-            State::Configure => ui::t("Set lsp.spring-boot.settings.server_jar or select a JAR"),
-            State::Failed => ui::t("Spring Tools failed"),
+            State::Setup(issue) => issue.message(),
             State::Indexed(..) => match &self.graph {
                 None if self.loading.is_some() => ui::t("Building bean graph…"),
                 None => ui::t("Could not build the bean graph"),
@@ -1788,33 +1787,7 @@ impl BeanExplorer {
                     .text_center()
                     .line_clamp(3),
             )
-            .when(
-                matches!(self.state, State::Configure | State::Failed),
-                |column| {
-                    column.child(
-                        Button::new("bean-select-spring", ui::t("Select Spring Tools JAR"))
-                            .tab_index(0_isize)
-                            .style(ButtonStyle::Outlined)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(SelectSpringLanguageServer), cx)
-                            }),
-                    )
-                },
-            )
-            .when(matches!(self.state, State::Failed), |column| {
-                column.child(
-                    Button::new("bean-retry-spring", ui::t("Retry"))
-                        .tab_index(0_isize)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(tree) = this.tree {
-                                this.project.update(cx, |project, cx| {
-                                    project.restart_spring_tools(tree, cx)
-                                });
-                                this.sync(cx);
-                            }
-                        })),
-                )
-            })
+            .children(self.state.setup_controls(&self.project, self.tree))
             .when(
                 self.searching.is_none() && (!self.query.is_empty() || self.filter != Filter::All),
                 |column| {
@@ -1872,10 +1845,12 @@ impl BeanExplorer {
             )
             .when(self.invalid_scenario, |column| {
                 column.child(
-                    Label::new(ui::t("Check profiles and non-sensitive key=value pairs."))
-                        .size(LabelSize::Small)
-                        .color(Color::Error)
-                        .line_clamp(2),
+                    Label::new(ui::t(
+                        "Check profiles and use non-sensitive key=value or !key entries.",
+                    ))
+                    .size(LabelSize::Small)
+                    .color(Color::Error)
+                    .line_clamp(2),
                 )
             })
     }
@@ -2092,10 +2067,7 @@ pub fn ready(workspace: &Workspace, cx: &App) -> anyhow::Result<Option<Snapshot>
     }
     let Some(graph) = this.graph.clone() else {
         anyhow::ensure!(
-            !matches!(
-                this.state,
-                State::Failed | State::Configure | State::Indexed(..)
-            ),
+            !matches!(this.state, State::Setup(_) | State::Indexed(..)),
             "{}",
             this.message()
         );

@@ -191,8 +191,38 @@ impl DapCommand for NextCommand {
 }
 
 #[derive(Debug, Hash, PartialEq, Eq)]
+pub(crate) struct StepInTargetsCommand {
+    pub frame_id: dap::StackFrameId,
+}
+
+impl LocalDapCommand for StepInTargetsCommand {
+    type Response = Vec<dap::StepInTarget>;
+    type DapRequest = dap::requests::StepInTargets;
+
+    fn is_supported(capabilities: &Capabilities) -> bool {
+        capabilities.supports_step_in_targets_request == Some(true)
+    }
+
+    fn to_dap(&self) -> dap::StepInTargetsArguments {
+        dap::StepInTargetsArguments {
+            frame_id: self.frame_id,
+        }
+    }
+
+    fn response_from_dap(&self, message: dap::StepInTargetsResponse) -> Result<Self::Response> {
+        let mut seen = collections::HashSet::default();
+        anyhow::ensure!(
+            message.targets.iter().all(|target| seen.insert(target.id)),
+            "Duplicate step-in target"
+        );
+        Ok(message.targets)
+    }
+}
+
+#[derive(Debug, Hash, PartialEq, Eq)]
 pub(crate) struct StepInCommand {
     pub inner: StepCommand,
+    pub target_id: Option<u64>,
 }
 
 impl LocalDapCommand for StepInCommand {
@@ -203,7 +233,7 @@ impl LocalDapCommand for StepInCommand {
         StepInArguments {
             thread_id: self.inner.thread_id,
             single_thread: self.inner.single_thread,
-            target_id: None,
+            target_id: self.target_id,
             granularity: self.inner.granularity,
         }
     }
@@ -226,6 +256,7 @@ impl DapCommand for StepInCommand {
 
     fn from_proto(request: &Self::ProtoRequest) -> Self {
         Self {
+            target_id: request.target_id,
             inner: StepCommand::from_proto(proto::DapNextRequest {
                 project_id: request.project_id,
                 client_id: request.client_id,
@@ -254,7 +285,7 @@ impl DapCommand for StepInCommand {
             thread_id: self.inner.thread_id,
             single_thread: self.inner.single_thread,
             granularity: self.inner.granularity.map(|gran| gran.to_proto() as i32),
-            target_id: None,
+            target_id: self.target_id,
         }
     }
 

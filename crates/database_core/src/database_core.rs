@@ -11,7 +11,7 @@ mod orm_catalog;
 mod redis_driver;
 mod sql;
 pub use elastic::discover as elastic_discover;
-pub use orm_catalog::{MappingStatus, MappingTarget};
+pub use orm_catalog::{MappingStatus, MappingTarget, ResolvedMapping};
 pub use redis_driver::key as redis_key;
 pub use sql::admin;
 pub use sql::completion::{

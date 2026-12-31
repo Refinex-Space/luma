@@ -6,6 +6,8 @@ use crate::spring::beans::{Annotation, AttributeValue, Bean, Location};
 
 const PROFILE: &str = "org.springframework.context.annotation.Profile";
 const PROPERTY: &str = "org.springframework.boot.autoconfigure.condition.ConditionalOnProperty";
+const BOOLEAN_PROPERTY: &str =
+    "org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty";
 const CONDITIONAL: &str = "org.springframework.context.annotation.Conditional";
 const AUTO_CONFIGURATION: &str = "org.springframework.boot.autoconfigure.AutoConfiguration";
 const BOOT_CONDITION: &str = "org.springframework.boot.autoconfigure.condition.ConditionalOn";
@@ -47,7 +49,9 @@ pub struct Condition {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Scenario {
     profiles: BTreeSet<String>,
-    properties: BTreeMap<String, String>,
+    // An entry with no value records an explicitly absent key. Unmentioned
+    // keys stay unknown because a scenario is only a partial environment.
+    properties: BTreeMap<String, Option<String>>,
 }
 
 impl Scenario {
@@ -70,21 +74,25 @@ impl Scenario {
             if entry.is_empty() {
                 continue;
             }
-            let (key, value) = entry
-                .split_once('=')
-                .context("Expected a Spring property assignment")?;
-            let (key, value) = (key.trim(), value.trim());
+            let (key, value) = if let Some(key) = entry.strip_prefix('!') {
+                (key.trim(), None)
+            } else {
+                let (key, value) = entry
+                    .split_once('=')
+                    .context("Expected a Spring property assignment")?;
+                (key.trim(), Some(value.trim()))
+            };
             ensure!(
                 scenario.properties.len() < MAX_ITEMS
                     && safe_key(key)
-                    && value.len() <= MAX_EXPRESSION
-                    && value.chars().all(literal_character),
+                    && value.is_none_or(|value| value.len() <= MAX_EXPRESSION
+                        && value.chars().all(literal_character)),
                 "Use non-sensitive Spring property keys and simple literal values"
             );
             ensure!(
                 scenario
                     .properties
-                    .insert(key.to_owned(), value.to_owned())
+                    .insert(key.to_owned(), value.map(str::to_owned))
                     .is_none(),
                 "Duplicate Spring property assignment"
             );
@@ -102,7 +110,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn safe_key(name: &str) -> bool {
-    valid_name(name) && !sensitive_key(name)
+    valid_name(name) && !crate::spring::configuration::sensitive(name)
 }
 
 pub(in crate::spring) fn sensitive_key(name: &str) -> bool {
@@ -169,8 +177,15 @@ pub(super) fn evaluate(bean: &Bean, scenario: &Scenario) -> Vec<Condition> {
                 }
                 continue;
             }
-            PROPERTY => property_condition(annotation, scenario)
-                .unwrap_or_else(|| ("@ConditionalOnProperty".into(), Unknown)),
+            PROPERTY | BOOLEAN_PROPERTY => {
+                let label = if annotation.ty == BOOLEAN_PROPERTY {
+                    "@ConditionalOnBooleanProperty"
+                } else {
+                    "@ConditionalOnProperty"
+                };
+                property_condition(annotation, scenario, label)
+                    .unwrap_or_else(|| (label.into(), Unknown))
+            }
             AUTO_CONFIGURATION => {
                 auto_configuration = false;
                 ("@AutoConfiguration".into(), Unknown)
@@ -239,7 +254,7 @@ fn repeated_condition(bean: &Bean, annotation: &Annotation) -> bool {
     let has_property = bean
         .annotations
         .iter()
-        .any(|candidate| candidate.ty == PROPERTY);
+        .any(|candidate| matches!(candidate.ty.as_str(), PROPERTY | BOOLEAN_PROPERTY));
     classes.iter().all(|class| match class.name.as_str() {
         PROFILE_CLASS => has_profile,
         PROPERTY_CLASS => has_property,
@@ -358,6 +373,7 @@ fn equals_ignore_case(left: &str, right: &str) -> bool {
 fn property_condition(
     annotation: &Annotation,
     scenario: &Scenario,
+    label: &str,
 ) -> Option<(String, Availability)> {
     let names = match (values(annotation, "name"), values(annotation, "value")) {
         ([], []) => return None,
@@ -373,10 +389,21 @@ fn property_condition(
     if !prefix.is_empty() && !prefix.ends_with('.') {
         prefix.push('.');
     }
-    let required = scalar("havingValue")?;
-    if !matches!(scalar("matchIfMissing")?, "" | "true" | "false") {
-        return None;
-    }
+    let boolean = |key: &str, default| match annotation.attributes.get(key).map(Vec::as_slice) {
+        None => Some(default),
+        Some([value]) => value.name.parse::<bool>().ok(),
+        _ => None,
+    };
+    let required = if annotation.ty == BOOLEAN_PROPERTY {
+        if boolean("havingValue", true)? {
+            "true"
+        } else {
+            "false"
+        }
+    } else {
+        scalar("havingValue")?
+    };
+    let match_if_missing = boolean("matchIfMissing", false)?;
     let mut state = Included;
     let mut keys = Vec::new();
     for name in names {
@@ -387,18 +414,21 @@ fn property_condition(
         if !safe_key(&key) {
             return None;
         }
-        // matchIfMissing only applies to a confirmed absence. This scenario is partial,
-        // and an explicit "key=" is present with an empty value.
         let matched = match scenario.properties.get(&key) {
             None => Unknown,
-            Some(value) if required.is_empty() && !equals_ignore_case(value, "false") => Included,
-            Some(value) if !required.is_empty() && equals_ignore_case(value, required) => Included,
+            Some(None) if match_if_missing => Included,
+            Some(Some(value)) if required.is_empty() && !equals_ignore_case(value, "false") => {
+                Included
+            }
+            Some(Some(value)) if !required.is_empty() && equals_ignore_case(value, required) => {
+                Included
+            }
             Some(_) => Excluded,
         };
         state = state.and(matched);
         keys.push(key);
     }
-    let mut label = "@ConditionalOnProperty".to_owned();
+    let mut label = label.to_owned();
     if keys.iter().map(String::len).sum::<usize>() <= MAX_NAME {
         label.push_str(&format!("({})", keys.join(", ")));
     }
@@ -525,6 +555,130 @@ mod tests {
                 availability(&evaluate(&route, &Scenario::parse("", "mode=dev")?)),
                 Unknown
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_conditions_distinguish_false_missing_empty_and_unknown() -> Result<()> {
+        let condition =
+            "org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty";
+        let default = bean(vec![annotation(
+            condition,
+            &[("value", &["feature.enabled"])],
+        )]);
+        let disabled = bean(vec![annotation(
+            condition,
+            &[
+                ("prefix", &["feature."]),
+                ("name", &["enabled"]),
+                ("havingValue", &["false"]),
+                ("matchIfMissing", &["true"]),
+            ],
+        )]);
+        for (input, expected, reversed) in [
+            ("", Unknown, Unknown),
+            ("feature.enabled=true", Included, Excluded),
+            ("feature.enabled=FALSE", Excluded, Included),
+            ("feature.enabled=on", Excluded, Excluded),
+            ("feature.enabled=", Excluded, Excluded),
+            ("!feature.enabled", Excluded, Included),
+        ] {
+            let scenario = Scenario::parse("", input)?;
+            assert_eq!(availability(&evaluate(&default, &scenario)), expected);
+            assert_eq!(availability(&evaluate(&disabled, &scenario)), reversed);
+        }
+        let regular = bean(vec![annotation(
+            PROPERTY,
+            &[
+                ("name", &["feature.enabled"]),
+                ("matchIfMissing", &["true"]),
+            ],
+        )]);
+        assert_eq!(
+            availability(&evaluate(
+                &regular,
+                &Scenario::parse("", "!feature.enabled")?
+            )),
+            Included
+        );
+        assert_eq!(
+            availability(&evaluate(&regular, &Scenario::default())),
+            Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_property_requires_every_key_and_rejects_ambiguous_values() -> Result<()> {
+        let condition =
+            "org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty";
+        let group = bean(vec![
+            annotation(
+                condition,
+                &[("prefix", &["feature"]), ("name", &["one", "two"])],
+            ),
+            annotation(
+                condition,
+                &[("value", &["third"]), ("havingValue", &["false"])],
+            ),
+        ]);
+        for (input, expected) in [
+            ("feature.one=true, feature.two=TrUe,third=false", Included),
+            ("feature.one=true, third=false", Unknown),
+            ("feature.one=false", Excluded),
+            ("feature.one=true, feature.two=true, third=true", Excluded),
+        ] {
+            let choices = evaluate(&group, &Scenario::parse("", input)?);
+            assert_eq!(availability(&choices), expected);
+            assert_eq!(choices.len(), 2);
+            assert_eq!(
+                choices.first().context("first")?.name,
+                "@ConditionalOnBooleanProperty(feature.one, feature.two)"
+            );
+        }
+        for unproven in [
+            annotation(
+                condition,
+                &[("name", &["feature.one"]), ("havingValue", &["dynamic"])],
+            ),
+            annotation(
+                condition,
+                &[("name", &["feature.one"]), ("havingValue", &[""])],
+            ),
+            annotation(
+                condition,
+                &[("name", &["feature.one"]), ("matchIfMissing", &["1"])],
+            ),
+            annotation(
+                condition,
+                &[("name", &["feature.one"]), ("value", &["two"])],
+            ),
+            annotation(condition, &[("name", &["${profile}.enabled"])]),
+            annotation(condition, &[("name", &["feature.jwt"])]),
+            annotation(condition, &[("name", &["feature.pin"])]),
+            annotation(condition, &[("name", &["feature.dsn"])]),
+        ] {
+            let conditions = evaluate(
+                &bean(vec![unproven]),
+                &Scenario::parse("", "feature.one=true")?,
+            );
+            assert_eq!(availability(&conditions), Unknown);
+            assert_eq!(
+                conditions.first().context("condition")?.name,
+                "@ConditionalOnBooleanProperty"
+            );
+        }
+        for input in [
+            "!feature.one,feature.one=true",
+            "!feature.pin",
+            "!feature.jwt",
+            "!feature.dsn",
+            "!",
+            "feature.passcode=test",
+            "!feature.one=false",
+        ] {
+            assert!(Scenario::parse("", input).is_err());
         }
         Ok(())
     }
