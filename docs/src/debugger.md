@@ -156,19 +156,29 @@ Automatic scenario creation is currently supported for Rust, Go, Python, JavaScr
 
 ## Breakpoints
 
-To set a breakpoint, simply click next to the line number in the editor gutter.
-Breakpoints can be tweaked depending on your needs; to access additional options of a given breakpoint, right-click on the breakpoint icon in the gutter and select the desired option.
-At present, you can:
+Click next to a line number or press {#kb editor::ToggleBreakpoint} to set a line breakpoint.
+Right-click the marker to set a condition or a hit count. The debug adapter determines
+the expression syntax. To record a value without stopping, set a logpoint on a separate line.
 
-- Add a log to a breakpoint, which will output a log message whenever that breakpoint is hit.
-- Make the breakpoint conditional, which will only stop at the breakpoint when the condition is met. The syntax for conditions is adapter-specific.
-- Add a hit count to a breakpoint, which will only stop at the breakpoint after it's hit a certain number of times.
-- Disable a breakpoint, which will prevent it from being hit while leaving it visible in the gutter.
+Open **Breakpoints** with {#kb debugger::FocusBreakpointList}. Select a row and press
+`Space` to disable or re-enable it. The list also shows the exception filters supported
+by the active debugger.
 
-Some debug adapters (e.g. CodeLLDB and JavaScript) will also _verify_ whether your breakpoints can be hit; breakpoints that cannot be hit are surfaced more prominently in the UI.
+### Stop once in a loop
 
-All breakpoints enabled for a given project are also listed in "Breakpoints" item in your debugging session UI. From "Breakpoints" item in your UI you can also manage exception breakpoints.
-The debug adapter will then stop whenever an exception of a given kind occurs. Which exception types are supported depends on the debug adapter.
+In a saved file in a local, unshared workspace, choose **Run → Toggle Temporary Line Breakpoint**
+or press {#kb editor::ToggleTemporaryBreakpoint}. You can also hold `Option` on macOS or
+`Alt` on Windows and Linux and click an empty spot in the gutter. A clock marks the line.
+Repeat the action to cancel it. An existing regular breakpoint keeps its settings.
+
+Setting the marker leaves execution where it is. Once the program stops at this line,
+inspect the variables and press {#kb debugger::Continue}. The clock disappears and later
+iterations pass through. Ending the session after a hit also removes the marker.
+If the adapter cannot identify the hit unambiguously, the marker stays in place.
+
+With **Save Breakpoints** enabled, Luma restores temporary breakpoints that have
+yet to fire when you reopen the workspace. To resume a paused program immediately
+and stop at the caret, use {#kb debugger::RunToCursor}.
 
 ## Working with Split Panes
 

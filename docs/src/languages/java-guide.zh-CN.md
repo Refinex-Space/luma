@@ -248,6 +248,12 @@ description: "按操作目标查找 Luma 的 20 项 Java 功能，涵盖项目�
 4. 按 {#kb debugger::StepOver} 执行赋值语句并观察变量变化。在调用栈中查看上层方法或切换文件后，按 {#kb debugger::ShowExecutionPoint} 返回当前线程的执行点。按 {#kb debugger::StepOut} 跳出当前方法。可在 **断点** 中选择未捕获异常，按 {#kb debugger::Continue} 继续运行。
 5. 修改并保存后，可对 Luma 启动的应用尝试 {#action java::HotCodeReplace}。JVM 拒绝热替换时重新启动应用。
 
+**在循环中只停一次**
+
+打开本机未共享工程中已保存的 Java 文件。在循环体内选一行可执行代码，按 {#kb editor::ToggleTemporaryBreakpoint}，或按住 `Option`（macOS）或 `Alt`（Windows 和 Linux）点击空白的行号边栏。时钟图标表示临时断点。再次执行可取消，已有的普通断点和条件保持不变。
+
+程序先停在其他位置时，时钟仍然保留。命中后查看局部变量，按 {#kb debugger::Continue} 继续，后续迭代会越过这一行。命中后结束会话也会移除标记。按 {#kb debugger::FocusBreakpointList} 可以查看断点，用空格键禁用或重新启用所选项。若要从当前暂停处立即运行到光标，按 {#kb debugger::RunToCursor}。
+
 若进程由你在外部启动，并已启用本地 JDWP 调试，执行 {#action java::AttachJavaDebugger}。核实进程和 `127.0.0.1` 上的调试端口再确认。停止附加会话只会断开调试器。
 
 **运行 Maven 测试**

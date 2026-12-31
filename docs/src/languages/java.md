@@ -1350,6 +1350,12 @@ watches. Edit a breakpoint to add a condition. Choose exception filters in
 the debugger and use the debug console to evaluate an expression in the
 selected frame. Evaluation can call methods and change application state.
 
+To inspect just the first call inside a loop, place the caret on an executable
+line and press {#kb editor::ToggleTemporaryBreakpoint}. Look for a clock in the
+gutter. After the first hit, press {#kb debugger::Continue} to run the remaining
+iterations. A stop on a different line leaves the clock in place.
+See [Breakpoints](../debugger.md#breakpoints) for conditions and hit counts.
+
 To enter the second call in `debit(base) + credit(base)`, pause on that line
 and press {#kb debugger::SmartStepInto}. Choose `credit` with the arrow keys
 and press `Enter`. Press {#kb debugger::StepOver} to see a local value after
