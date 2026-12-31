@@ -197,6 +197,33 @@ keeps generated Eclipse metadata in the server workspace. An explicit
 launcher argument takes precedence. Existing project descriptors remain in
 place. For a custom launcher, set the equivalent JVM option yourself if needed.
 
+## Go to related symbols {#java-related}
+
+In a trusted, local, unshared project, wait for Java import to finish and
+save the file. Place the caret on a declaration and press {#kb java::GoToRelated}.
+You can also choose **Navigate → Go to Related Symbol** or use the editor
+context menu.
+
+- On a Spring injection point, follow the matching Bean definitions. From a
+  Bean declaration, look up its injection sites.
+- On a request mapping or a controller method, switch between the handler,
+  inherited interface method and mapping annotation.
+- On a property key in YAML or a properties file, find Java bindings and
+  other definitions. From the Java field, follow the same links back.
+- On a MyBatis method or XML statement ID, navigate between the declaration
+  and mapping. Entity fields can also lead to a
+  [cached database column](../database.md#java-mapping-cache).
+
+A single verified result opens directly. If there are alternatives, uncertain
+matches or partial results, filter by symbol, module or file. Check the
+owning module and line before pressing Enter. Use **Back** to return.
+Esc cancels a pending lookup or closes the list.
+
+Spring links use the [Spring Tools](#spring-tools) index.
+[Persistence mappings](#java-persistence) use the local JDK reader.
+The lookup does not start your application, send HTTP requests or run SQL.
+If the index, source or active database changes, run the command again.
+
 ## Explore Java persistence mappings {#java-persistence}
 
 Save the Java or XML file in a trusted local project. Wait for JDT LS to import

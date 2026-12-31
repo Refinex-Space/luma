@@ -215,6 +215,13 @@ connection, an incomplete catalog, an unverified schema or a production
 connection cannot establish a match. An object missing from a complete
 cached page may still exist outside the account's visibility.
 
+When a table or column is already loaded and matches an explicit mapping,
+choose **Show in Database**. You can also select the table or column from
+[Go to Related Symbol](languages/java.md#java-related) at its Java declaration.
+Luma selects the existing tree entry without changing filters or opening
+a data grid. Press Esc to return to the editor. If you disconnect or switch
+databases, repeat the lookup after loading the new catalog.
+
 To update the comparison, refresh the catalog in the Database panel and
 expand the table to load its columns. After a database switch or session
 change, the view waits for metadata from the new selection. Inferred names
