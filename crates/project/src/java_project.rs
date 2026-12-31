@@ -30,6 +30,17 @@ pub use store::{
     JavaImportStatus, JavaModelReload, JavaProjectState, JavaSemanticState, JavaSemanticVersion,
 };
 
+pub(crate) fn identifier(value: &str) -> bool {
+    value.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+}
+
+pub(crate) fn qualified(value: &str) -> bool {
+    value.len() <= 512 && value.split('.').all(identifier)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JavaProjectKind {
     Plain,

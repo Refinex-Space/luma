@@ -378,6 +378,46 @@ async fn verify(
         "A different entry point must bind fresh positions without repeating javac"
     );
     println!("T16 stable compiler input, one launch and fresh XML navigation");
+    let links = project
+        .update(cx, |project, cx| {
+            project.java_related_symbols(
+                tree,
+                crate::spring::beans::Location {
+                    path: mapper.clone(),
+                    range: method.range,
+                },
+                cx,
+            )
+        })
+        .await?;
+    let mapped = links
+        .items()
+        .iter()
+        .position(|item| {
+            item.relation == crate::spring::related::Relation::Statement
+                && item.location() == Some((xml.as_path(), statement.primary.range))
+        })
+        .context("Related symbol did not find the matching XML statement")?;
+    ensure!(
+        links
+            .items()
+            .iter()
+            .all(|item| !item.name.contains("SELECT"))
+    );
+    let resolved = project
+        .update(cx, |project, cx| {
+            project.open_related_symbol(&links, mapped, cx)
+        })
+        .await?;
+    ensure!(
+        resolved.buffer == jump.buffer
+            && project.read_with(cx, |project, cx| {
+                project.orm_current(&second, cx) && links.current(project, cx)
+            }),
+        "Related symbols invalidated active persistence navigation"
+    );
+    ensure!(reader.launches.load(std::sync::atomic::Ordering::Relaxed) == 1);
+    println!("T16 related Mapper retained both consumers and reused Java analysis");
     let back = second.counterparts(&xml, statement.primary.range.start);
     ensure!(
         back.as_slice() == std::slice::from_ref(method),
@@ -402,6 +442,14 @@ async fn verify(
         "Stale report"
     );
     ensure!(load(&xml, cx).await.is_err(), "Dirty XML was accepted");
+    ensure!(
+        project
+            .update(cx, |project, cx| project
+                .open_related_symbol(&links, mapped, cx))
+            .await
+            .is_err(),
+        "Dirty mapping was reachable through a stale related symbol"
+    );
     let archive = load(&hidden, cx).await?;
     ensure!(
         archive.rows.iter().any(|r| r

@@ -16,6 +16,10 @@ const VALUE: &str = "org.springframework.beans.factory.annotation.Value";
 const OBJECT: &str = "java.lang.Object";
 const PROPERTIES: &str = "org.springframework.boot.context.properties.ConfigurationProperties";
 
+pub(crate) fn bean_name(value: &str) -> bool {
+    value.len() <= 512 && value.split(['.', '-']).all(crate::java_project::identifier)
+}
+
 #[derive(Clone, Default)]
 pub struct BeanIndex {
     pub revision: u64,
@@ -210,7 +214,7 @@ impl Location {
                 || (self.range.start..self.range.end).contains(&position))
     }
 
-    fn hit(&self, annotations: &[Annotation], path: &Path, position: Position) -> bool {
+    pub(super) fn hit(&self, annotations: &[Annotation], path: &Path, position: Position) -> bool {
         self.contains(path, position)
             || annotations.iter().any(|annotation| {
                 annotation

@@ -77,6 +77,7 @@ struct Handler {
     location: Span,
     declaration: Span,
     contract: Option<Span>,
+    contract_declaration: Option<Span>,
     type_mapping: Option<Span>,
     mapping: Span,
 }
@@ -438,6 +439,22 @@ impl Session<'_> {
         let location = self.location(h.location, group)?;
         let declaration = self.location(h.declaration, group)?;
         let mapping = self.location(h.mapping, group)?;
+        let (contract, contract_declaration) = match (h.contract, h.contract_declaration) {
+            (None, None) => (None, None),
+            (Some(name), Some(declaration)) => {
+                let name = self.location(name, group)?;
+                let declaration = self.location(declaration, group)?;
+                if name.path != declaration.path
+                    || name.range.start < declaration.range.start
+                    || name.range.start >= name.range.end
+                    || name.range.end > declaration.range.end
+                {
+                    return None;
+                }
+                (Some(name), Some(declaration))
+            }
+            _ => return None,
+        };
         if location.path != declaration.path
             || location.range.start < declaration.range.start
             || location.range.end > declaration.range.end
@@ -496,7 +513,8 @@ impl Session<'_> {
             conflicts: Vec::new(),
             location,
             declaration,
-            contract: h.contract.and_then(|span| self.location(span, group)),
+            contract,
+            contract_declaration,
             type_mapping: h.type_mapping.and_then(|span| self.location(span, group)),
             mapping,
             controller_location: controller.location.clone(),

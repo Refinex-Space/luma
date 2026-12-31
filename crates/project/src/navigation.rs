@@ -28,14 +28,14 @@ pub enum NavigationScope {
 }
 
 #[derive(Clone, PartialEq)]
-struct Root {
+pub(crate) struct Root {
     tree: EntityId,
     path: Arc<Path>,
     trust: Option<(EntityId, WorktreeTrustVersion)>,
 }
 
 impl Root {
-    fn capture(project: &Project, id: WorktreeId, cx: &App) -> Option<Self> {
+    pub(crate) fn capture(project: &Project, id: WorktreeId, cx: &App) -> Option<Self> {
         let handle = project.worktree_for_id(id, cx)?;
         let tree = handle.read(cx);
         if !tree.is_local() || !tree.is_visible() {

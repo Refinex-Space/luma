@@ -467,6 +467,74 @@ impl Choice<'_> {
 }
 
 impl ConfigurationIndex {
+    // Only visit the selected properties. A full profile comparison clones
+    // defaults and documentation that have no place in navigation results.
+    pub(super) fn visit_related(
+        &self,
+        source: &Location,
+        mut visit: impl FnMut(&str, &Location, bool, bool) -> bool,
+    ) {
+        let keys = self.at(&source.path, source.range.start);
+        if keys.is_empty() {
+            return;
+        }
+        let anchored = |location: &Location| {
+            location.path == source.path
+                && (location.range.start..location.range.end).contains(&source.range.start)
+        };
+        for module in self.modules_for(&source.path) {
+            let Some(model) = self.models.get(&module) else {
+                continue;
+            };
+            for key in &keys {
+                let Some(property) = model.keys.get(&uniform(key)) else {
+                    continue;
+                };
+                let setting = &property.setting;
+                if setting.sensitive() || !valid_key(&setting.key) {
+                    continue;
+                }
+                if !property
+                    .definitions
+                    .iter()
+                    .filter_map(|definition| definition.source.location.as_ref())
+                    .any(anchored)
+                    && !setting
+                        .bindings
+                        .iter()
+                        .any(|binding| anchored(&binding.location))
+                {
+                    continue;
+                }
+                let uncertain = setting.uncertain
+                    || model.incomplete
+                    || setting
+                        .problems
+                        .iter()
+                        .any(|issue| !matches!(issue.kind, IssueKind::Deprecated));
+                for definition in &property.definitions {
+                    if let Some(location) = &definition.source.location
+                        && !visit(
+                            &setting.key,
+                            location,
+                            false,
+                            uncertain
+                                || definition.file_profile.is_some()
+                                || definition.condition.is_some(),
+                        )
+                    {
+                        return;
+                    }
+                }
+                for binding in &setting.bindings {
+                    if !visit(&setting.key, &binding.location, true, uncertain) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn module_for(&self, path: &Path) -> Option<&str> {
         match self.consumers.get(path).map(Vec::as_slice) {
             Some([name]) => Some(name),

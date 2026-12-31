@@ -4,11 +4,12 @@ use super::{Batch, Fact, Operation, Query, Scope};
 use crate::{
     Project, WorktreeId,
     java_orm::{self, Confidence as MappingConfidence, Kind, OrmIndex, Row, Site},
+    java_project::{identifier, qualified},
     spring::{
         SpringStatus,
-        beans::{Bean, Location},
+        beans::{Bean, Location, bean_name},
         configuration::{BindingKind, ConfigurationIndex, IssueKind, Setting},
-        endpoints::{EndpointIndex, Filter, Origin as EndpointOrigin},
+        endpoints::{EndpointIndex, Filter, Origin as EndpointOrigin, route_template},
         graph::{Availability, BeanGraph, Confidence, Origin, Reason},
     },
 };
@@ -212,21 +213,6 @@ struct Selection<'a> {
     position: Option<Position>,
     allows: &'a dyn Fn(&Path) -> bool,
     allows_module: &'a dyn Fn(&str) -> bool,
-}
-
-fn identifier(value: &str) -> bool {
-    value.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '$'))
-        && value
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
-}
-
-fn qualified(value: &str) -> bool {
-    value.len() <= 512 && value.split('.').all(identifier)
-}
-
-fn bean_name(value: &str) -> bool {
-    value.len() <= 512 && value.split(['.', '-']).all(identifier)
 }
 
 fn matches_type(ty: &str, name: &str) -> bool {
@@ -474,21 +460,6 @@ impl Selection<'_> {
             }
         }
     }
-}
-
-fn route_template(value: &str) -> bool {
-    if value.len() > 512 || !value.starts_with('/') || value.contains("//") {
-        return false;
-    }
-    value.split('/').all(|segment| {
-        if let Some(variable) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            return identifier(variable.strip_prefix('*').unwrap_or(variable));
-        }
-        !matches!(segment, "." | "..")
-            && segment
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '*'))
-    })
 }
 
 const HTTP_METHODS: &[&str] = &[

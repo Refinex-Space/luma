@@ -636,6 +636,39 @@ fn java_name(name: &str) -> bool {
     })
 }
 
+pub(crate) fn supports_mapping(model: &JavaProjectSnapshot, path: &Path) -> bool {
+    let Some((module, test)) = file_module(model, path) else {
+        return false;
+    };
+    if path.extension().is_some_and(|extension| extension == "xml") {
+        return true;
+    }
+    if !path
+        .extension()
+        .is_some_and(|extension| extension == "java")
+    {
+        return false;
+    }
+    super::resolver::related_modules(model, module)
+        .iter()
+        .filter_map(|directory| model.module(directory))
+        .flat_map(|module| &module.libraries)
+        .any(|library| {
+            (test || !library.test)
+                && matches!(
+                    api_jar(&library.binary),
+                    Some(
+                        "jakarta.persistence-api"
+                            | "javax.persistence-api"
+                            | "hibernate-jpa-2.1-api"
+                            | "spring-data-jpa"
+                            | "spring-data-commons"
+                            | "mybatis"
+                    )
+                )
+        })
+}
+
 fn api_jar(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?.strip_suffix(".jar")?;
     [
@@ -668,7 +701,15 @@ impl Project {
         path: PathBuf,
         cx: &mut Context<Self>,
     ) -> Task<Result<Arc<OrmIndex>>> {
-        self.load_orm(path, None, cx)
+        self.load_orm(path, Consumer::Explorer, None, cx)
+    }
+
+    pub(crate) fn related_orm(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Arc<OrmIndex>>> {
+        self.load_orm(path, Consumer::Related, None, cx)
     }
 
     pub(crate) fn java_context_orm(
@@ -677,20 +718,16 @@ impl Project {
         filter: InputFilter,
         cx: &mut Context<Self>,
     ) -> Task<Result<Arc<OrmIndex>>> {
-        self.load_orm(path, Some(filter), cx)
+        self.load_orm(path, Consumer::JavaContext, Some(filter), cx)
     }
 
     fn load_orm(
         &mut self,
         path: PathBuf,
+        consumer: Consumer,
         filter: Option<InputFilter>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Arc<OrmIndex>>> {
-        let consumer = if filter.is_some() {
-            Consumer::JavaContext
-        } else {
-            Consumer::Explorer
-        };
         let scope = match Scope::new(self, &path, filter.clone(), cx) {
             Ok(s) => s,
             Err(error) => return Task::ready(Err(error)),

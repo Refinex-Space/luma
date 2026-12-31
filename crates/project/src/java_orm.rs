@@ -1,6 +1,7 @@
 //! Persistence declarations are resolved in the imported Java module graph.
 //! Connection state is deliberately absent from this index.
 mod loader;
+pub(crate) use loader::supports_mapping;
 mod query;
 mod resolver;
 #[cfg(test)]
@@ -272,6 +273,7 @@ impl Drop for Request {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Consumer {
     Explorer,
+    Related,
     JavaContext,
 }
 
@@ -440,14 +442,19 @@ mod context_tests {
             cancel
         };
         let explorer = begin(Consumer::Explorer);
+        let previous = begin(Consumer::Related);
+        let related = begin(Consumer::Related);
         let older = begin(Consumer::JavaContext);
         let current = begin(Consumer::JavaContext);
         assert!(older.load(Ordering::Acquire));
+        assert!(previous.load(Ordering::Acquire));
         assert!(!explorer.load(Ordering::Acquire));
+        assert!(!related.load(Ordering::Acquire));
         assert!(!current.load(Ordering::Acquire));
         assert!(state.active(tree));
         state.remove(tree);
         assert!(explorer.load(Ordering::Acquire));
+        assert!(related.load(Ordering::Acquire));
         assert!(current.load(Ordering::Acquire));
         assert!(!state.active(tree));
     }

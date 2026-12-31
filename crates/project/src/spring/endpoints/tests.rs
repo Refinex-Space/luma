@@ -158,6 +158,10 @@ async fn verify_live(
         .as_ref()
         .context("Missing interface method")?;
     ensure!(
+        interface.range == lsp::Range::new(Position::new(19, 11), Position::new(19, 18)),
+        "The contract jump must select only the inherited method name"
+    );
+    ensure!(
         endpoints
             .at(&interface.path, Position::new(19, 13))
             .contains(id),
@@ -172,6 +176,84 @@ async fn verify_live(
         "Controller prefix missed a path"
     );
     println!("Reverse locations: interface method name and all 20 controller paths");
+    let related = project
+        .update(cx, |project, cx| {
+            project.java_related_symbols(tree, interface.clone(), cx)
+        })
+        .await?;
+    let handler = related
+        .items()
+        .iter()
+        .position(|item| {
+            item.relation == crate::spring::related::Relation::Handler
+                && item.location()
+                    == Some((endpoint.location.path.as_path(), endpoint.location.range))
+        })
+        .context("No related controller for the inherited contract")?;
+    let owner = |related: &crate::spring::related::RelatedSymbols, site: &super::Location| {
+        related
+            .items()
+            .iter()
+            .find(|item| item.location() == Some((site.path.as_path(), site.range)))
+            .map(|item| item.module.clone())
+    };
+    println!(
+        "Handler module {:?}, inherited mapping module {:?}",
+        owner(&related, &endpoint.location),
+        owner(&related, &endpoint.mapping)
+    );
+    ensure!(
+        owner(&related, &endpoint.location).as_deref() == Some("multi-module-application-complete")
+            && owner(&related, &endpoint.mapping).as_deref() == Some("library-complete"),
+        "Related handler and mapping must display the owning module of each target"
+    );
+    let resolved = project
+        .update(cx, |project, cx| {
+            project.open_related_symbol(&related, handler, cx)
+        })
+        .await?;
+    ensure!(
+        resolved.buffer.read_with(cx, |buffer, _| {
+            buffer.text_for_range(resolved.range).collect::<String>() == "history"
+        }),
+        "Incorrect related handler selection"
+    );
+    println!("Related symbols verified cross-module contract to handler");
+    let reverse = project
+        .update(cx, |project, cx| {
+            project.java_related_symbols(tree, endpoint.location.clone(), cx)
+        })
+        .await?;
+    ensure!(
+        owner(&reverse, interface).as_deref() == Some("library-complete")
+            && owner(&reverse, &endpoint.mapping).as_deref() == Some("library-complete"),
+        "The inherited contract belongs to the library, not its consuming controller"
+    );
+    let contract = reverse
+        .items()
+        .iter()
+        .position(|item| {
+            item.relation == crate::spring::related::Relation::Contract
+                && item.location() == Some((interface.path.as_path(), interface.range))
+        })
+        .context("Expected a separate contract target")?;
+    let resolved = project
+        .update(cx, |project, cx| {
+            project.open_related_symbol(&reverse, contract, cx)
+        })
+        .await?;
+    ensure!(
+        resolved.buffer.read_with(cx, |buffer, _| {
+            buffer.text_for_range(resolved.range).collect::<String>() == "history"
+        }),
+        "Reverse jump must not include the mapping annotation"
+    );
+    ensure!(
+        endpoints
+            .at(&interface.path, Position::new(19, 37))
+            .contains(id),
+        "Full contract range no longer locates the handler"
+    );
 
     ensure!(
         endpoint

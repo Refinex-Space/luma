@@ -405,12 +405,6 @@ async fn live_graph_refresh(cx: &mut gpui::TestAppContext) {
 
 #[cfg(target_os = "macos")]
 async fn run_live_graph(cx: &mut gpui::TestAppContext) -> Result<()> {
-    use crate::{
-        spring::{SpringStatus, fixture::BEAN_PROBE},
-        trusted_worktrees::{PathTrust, TrustedWorktrees},
-    };
-    use gpui::Entity;
-    use std::time::Duration;
     cx.executor().allow_parking();
     let folder = PathBuf::from(
         std::env::var_os("LUMA_T11_REAL").context("Explicit isolated Spring fixture required")?,
@@ -421,6 +415,29 @@ async fn run_live_graph(cx: &mut gpui::TestAppContext) -> Result<()> {
     );
     let (project, tree, server) =
         crate::debugger::java::integration::isolated_project(&folder, cx).await?;
+    let result = check_live_graph(folder, project.clone(), tree, &server, cx).await;
+    project.update(cx, |project, cx| project.stop_spring_tree(tree, cx));
+    if let Some(shutdown) = server.shutdown() {
+        shutdown.await.context("JDT shutdown failed")?;
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+async fn check_live_graph(
+    folder: PathBuf,
+    project: gpui::Entity<Project>,
+    tree: WorktreeId,
+    server: &Arc<lsp::LanguageServer>,
+    cx: &mut gpui::TestAppContext,
+) -> Result<()> {
+    use crate::{
+        spring::{SpringStatus, fixture::BEAN_PROBE},
+        trusted_worktrees::{PathTrust, TrustedWorktrees},
+    };
+    use gpui::Entity;
+    use std::time::Duration;
+
     async fn wait(
         project: &Entity<Project>,
         tree: WorktreeId,
@@ -503,6 +520,80 @@ async fn run_live_graph(cx: &mut gpui::TestAppContext) -> Result<()> {
     let client = id(&graph.index, "routeClient");
     let first = graph.index.beans[client].location.clone();
     ensure!(first.path == source, "Unexpected source");
+    let point = graph.index.beans[client]
+        .injections
+        .iter()
+        .find(|injection| injection.name == "direct")
+        .context("Direct injection")?;
+    project.read_with(cx, |project, cx| {
+        let file = project
+            .find_project_path(&point.location.path, cx)
+            .expect("injection path");
+        println!(
+            "Injection before lookup, loaded {} deferred {}",
+            project.entry_for_path(&file, cx).is_some(),
+            crate::symbol_index::pending_source_directory(project, &file, cx).is_some()
+        );
+    });
+    let related = project
+        .update(cx, |project, cx| {
+            project.java_related_symbols(tree, point.location.clone(), cx)
+        })
+        .await?;
+    let primary = &graph.index.beans[id(&graph.index, "primaryRoute")].location;
+    let target = related
+        .items()
+        .iter()
+        .position(|item| {
+            item.relation == crate::spring::related::Relation::Bean
+                && item.location() == Some((primary.path.as_path(), primary.range))
+        })
+        .context("Missing primary bean at the injection point")?;
+    project
+        .update(cx, |project, cx| {
+            project.open_related_symbol(&related, target, cx)
+        })
+        .await?;
+    println!("Related symbols reached the primary Bean at the exact injection site");
+    // JDT can already be ready while Spring is still discovering its modules.
+    // Keep that interval deterministic without depending on filesystem speed.
+    let (status, modules) = project.update(cx, |project, _| {
+        let slot = project
+            .spring
+            .slots
+            .values_mut()
+            .find(|slot| slot.tree == tree)
+            .expect("isolated Spring project");
+        (
+            std::mem::replace(&mut slot.status, SpringStatus::Importing),
+            std::mem::take(&mut slot.modules),
+        )
+    });
+    let pending = project
+        .update(cx, |project, cx| {
+            project.java_related_symbols(tree, point.location.clone(), cx)
+        })
+        .await;
+    project.update(cx, |project, _| {
+        let slot = project
+            .spring
+            .slots
+            .values_mut()
+            .find(|slot| slot.tree == tree)
+            .expect("isolated Spring project");
+        slot.modules = modules;
+        slot.status = status;
+    });
+    let pending = pending?;
+    ensure!(
+        pending.incomplete && pending.items().is_empty(),
+        "Unfinished Spring discovery was reported as a complete empty query"
+    );
+    ensure!(
+        !project.read_with(cx, |project, cx| pending.current(project, cx)),
+        "An incomplete query survived Spring discovery"
+    );
+    println!("Spring discovery withheld a complete answer and invalidated it on readiness");
     project
         .update(cx, |project, cx| {
             project.load_spring_sites(tree, graph.clone(), (0..graph.edges.len()).collect(), cx)
@@ -558,6 +649,14 @@ async fn run_live_graph(cx: &mut gpui::TestAppContext) -> Result<()> {
         ensure!(
             obsolete.await.is_err(),
             "Saved Java source still accepted the previous graph"
+        );
+        ensure!(
+            project
+                .update(cx, |project, cx| project
+                    .open_related_symbol(&related, target, cx))
+                .await
+                .is_err(),
+            "Saved source still accepted a previous related Bean"
         );
         let refreshed = wait(&project, tree, cx).await?;
         ensure!(
@@ -707,9 +806,10 @@ async fn run_live_graph(cx: &mut gpui::TestAppContext) -> Result<()> {
             .is_err(),
         "Graph returned after revocation"
     );
-    if let Some(shutdown) = server.shutdown() {
-        shutdown.await.context("JDT shutdown failed")?;
-    }
+    ensure!(
+        !project.read_with(cx, |project, cx| related.usable(target, project, cx)),
+        "Related location remained visible after revocation"
+    );
     println!("Access rejected after trust revocation");
     result
 }

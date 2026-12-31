@@ -11,6 +11,7 @@ pub mod graph;
 mod integration;
 mod main_class;
 pub mod microservices;
+pub mod related;
 mod service;
 
 pub(crate) use classpath::validate_boot_paths;

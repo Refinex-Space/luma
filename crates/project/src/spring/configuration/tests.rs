@@ -414,6 +414,33 @@ async fn check_editor(
                 .iter()
                 .any(|key| key.starts_with("demo.client."))
         );
+        let related = project
+            .update(cx, |project, cx| {
+                project.java_related_symbols(tree, source.clone(), cx)
+            })
+            .await?;
+        let binding = related
+            .items()
+            .iter()
+            .position(|item| item.location() == Some((target.path.as_path(), target.range)))
+            .with_context(|| format!("Missing related configuration location for {token}"))?;
+        let owner = if target.path.ends_with("sample/ClientProperties.java") {
+            "library-complete"
+        } else {
+            "multi-module-application-complete"
+        };
+        ensure!(
+            related
+                .items()
+                .get(binding)
+                .is_some_and(|item| item.module == owner),
+            "Incorrect module for related configuration target from {token}"
+        );
+        project
+            .update(cx, |project, cx| {
+                project.open_related_symbol(&related, binding, cx)
+            })
+            .await?;
         let link = project
             .update(cx, |project, cx| {
                 project.open_configuration_location(tree, index, source.clone(), cx)
