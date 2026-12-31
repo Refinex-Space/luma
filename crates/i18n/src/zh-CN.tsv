@@ -4663,6 +4663,7 @@ Toggle All Docks	切换所有停靠栏
 Toggle Bottom Dock	切换底部停靠栏
 Toggle Branch Picker	切换分支选择器
 Toggle Breakpoint	切换断点
+Toggle Case	切换大小写
 Toggle Chromium DevTools	切换 Chromium 开发者工具
 Toggle Code Actions	切换代码操作
 Toggle Data Breakpoint	切换数据断点

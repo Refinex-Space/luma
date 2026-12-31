@@ -187,7 +187,7 @@
       "cmd-d": "editor::DuplicateSelection",
       "cmd-backspace": "editor::DeleteLine",
       "ctrl-shift-j": "editor::JoinLines",
-      "ctrl-shift-u": "editor::ToggleCase",
+      "cmd-shift-u": "editor::ToggleCase",
       "alt-up": "editor::SelectLargerSyntaxNode",
       "alt-down": "editor::SelectSmallerSyntaxNode",
       "cmd-/": "editor::ToggleComments",

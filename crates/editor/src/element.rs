@@ -765,7 +765,9 @@ impl EditorElement {
             register_action(editor, window, Editor::convert_to_lower_camel_case);
             register_action(editor, window, Editor::convert_to_opposite_case);
             register_action(editor, window, Editor::convert_to_sentence_case);
-            register_action(editor, window, Editor::toggle_case);
+            if editor.read(cx).mode().is_full() {
+                register_action(editor, window, Editor::toggle_case);
+            }
             register_action(editor, window, Editor::convert_to_rot13);
             register_action(editor, window, Editor::convert_to_rot47);
             register_action(editor, window, Editor::convert_to_base64);

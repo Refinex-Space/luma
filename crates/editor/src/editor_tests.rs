@@ -9786,6 +9786,109 @@ async fn test_toggle_case(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_toggle_case_shares_direction_and_undo_across_carets(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    for (before, after) in [
+        ("«ˇalready» «MiXedˇ»", "«ˇalready» «mixedˇ»"),
+        ("«ßˇ» «ˇﬀ»", "«SSˇ» «ˇFF»"),
+        ("«İˇ» «lowerˇ»", "«i\u{307}ˇ» «lowerˇ»"),
+        ("sˇtraße «ˇmädchen»", "«STRASSEˇ» «ˇMÄDCHEN»"),
+        ("ˇfoˇo BˇAR", "«fooˇ» «barˇ»"),
+        ("«ǅˇ» «firstˇ»", "«ǆˇ» «firstˇ»"),
+    ] {
+        cx.set_state(before);
+        cx.update_editor(|editor, window, cx| {
+            editor.finalize_last_transaction(cx);
+            editor.toggle_case(&ToggleCase, window, cx);
+        });
+        cx.assert_editor_state(after);
+        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.assert_editor_state(before);
+    }
+}
+
+#[gpui::test]
+fn test_toggle_case_rejects_cross_excerpt_edits_without_partially_writing(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new_multibuffer(cx, ["«abc»", "«def»"]);
+    cx.set_selections_state("«abc\ndefˇ»");
+    cx.dispatch_action(ToggleCase);
+    cx.assert_editor_state("«abc\ndefˇ»");
+    cx.update_multibuffer(|buffer, cx| {
+        let source = buffer
+            .all_buffers_iter()
+            .find(|source| source.read(cx).text() == "abc")
+            .expect("first document");
+        source.update(cx, |source, cx| source.set_capability(ReadOnly, cx));
+    });
+    cx.set_selections_state("«abcˇ»\n«defˇ»");
+    cx.dispatch_action(ToggleCase);
+    cx.assert_editor_state("«abcˇ»\n«defˇ»");
+}
+
+#[gpui::test]
+async fn test_toggle_case_protects_escapes_while_loading_java(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let java = crate::test::editor_lsp_test_context::java_test_language(false);
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(Arc::new(java)), cx));
+    cx.set_state(r#"class A { String s = "«one\ntwoˇ»"; }"#);
+    cx.dispatch_action(ToggleCase);
+    cx.assert_editor_state(r#"class A { String s = "«ONE\nTWOˇ»"; }"#);
+    cx.set_state(r#"class A { String s = "\u0«0af abcˇ»"; }"#);
+    cx.dispatch_action(ToggleCase);
+    cx.assert_editor_state(r#"class A { String s = "\u0«0af ABCˇ»"; }"#);
+}
+
+#[gpui::test]
+async fn test_toggle_case_preserves_java_escapes_only_inside_literals(cx: &mut TestAppContext) {
+    if std::env::var_os("LUMA_JAVA_TEST_GRAMMAR").is_none() {
+        return;
+    }
+    init_test(cx, |_| {});
+    let mut cx = EditorTestContext::new(cx).await;
+    let java = crate::test::editor_lsp_test_context::java_test_language(true);
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(Arc::new(java)), cx));
+    for (before, after) in [
+        (
+            r#"class A { String s = "«one\ntwo\u00af\\threeˇ»"; }"#,
+            r#"class A { String s = "«ONE\nTWO\u00af\\THREEˇ»"; }"#,
+        ),
+        (
+            r#"class A { String s = "«\uu00AF aˇ»"; char c = '«\tˇ»'; }"#,
+            r#"class A { String s = "«\uu00AF Aˇ»"; char c = '«\tˇ»'; }"#,
+        ),
+        (
+            r#"class A { String s = "\«nwordˇ»"; } // «\nwordˇ»"#,
+            r#"class A { String s = "\«nWORDˇ»"; } // «\NWORDˇ»"#,
+        ),
+        (
+            r#"class A { String s = "«\u00AF FIRSTˇ»"; }"#,
+            r#"class A { String s = "«\u00AF firstˇ»"; }"#,
+        ),
+        (
+            r#"class A { String s = "\«\nwordˇ»"; }"#,
+            r#"class A { String s = "\«\NWORDˇ»"; }"#,
+        ),
+        (
+            r#"class A { String s = "\uu00«af mix\u00ˇ»af"; }"#,
+            r#"class A { String s = "\uu00«af MIX\u00ˇ»af"; }"#,
+        ),
+    ] {
+        cx.set_state(before);
+        cx.run_until_parked();
+        cx.update_editor(|editor, window, cx| {
+            editor.finalize_last_transaction(cx);
+            editor.toggle_case(&ToggleCase, window, cx);
+        });
+        cx.assert_editor_state(after);
+        cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+        cx.assert_editor_state(before);
+    }
+}
+
+#[gpui::test]
 async fn test_convert_to_sentence_case(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

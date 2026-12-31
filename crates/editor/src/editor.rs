@@ -64,6 +64,7 @@ mod signature_help;
 pub(crate) mod smart_enter;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
+mod toggle_case;
 
 mod clipboard;
 mod code_actions;
@@ -7632,17 +7633,6 @@ impl Editor {
         })
     }
 
-    pub fn toggle_case(&mut self, _: &ToggleCase, window: &mut Window, cx: &mut Context<Self>) {
-        self.manipulate_text(window, cx, |text| {
-            let has_upper_case_characters = text.chars().any(|c| c.is_uppercase());
-            if has_upper_case_characters {
-                text.to_lowercase()
-            } else {
-                text.to_uppercase()
-            }
-        })
-    }
-
     pub fn convert_to_rot13(
         &mut self,
         _: &ConvertToRot13,
@@ -7730,9 +7720,24 @@ impl Editor {
 
         let snapshot = self.display_snapshot(cx);
         let buffer = &snapshot.buffer;
+        let changes = self
+            .text_transform_ranges(&snapshot)
+            .into_iter()
+            .map(|selection| {
+                let old_text = buffer.text_for_range(selection.range()).collect::<String>();
+                let replacement = callback(&old_text);
+                (selection, (old_text != replacement).then_some(replacement))
+            });
+        self.apply_text_transform(buffer, changes, window, cx);
+    }
 
+    fn text_transform_ranges(
+        &self,
+        snapshot: &DisplaySnapshot,
+    ) -> Vec<Selection<MultiBufferOffset>> {
+        let buffer = &snapshot.buffer;
         let mut selections = Vec::new();
-        for selection in self.selections.all_adjusted(&snapshot) {
+        for selection in self.selections.all_adjusted(snapshot) {
             let (start, end) = if selection.is_empty() {
                 let (word_range, _) = buffer.surrounding_word(selection.start, None);
                 (word_range.start, word_range.end)
@@ -7766,14 +7771,19 @@ impl Editor {
             }
         }
 
+        merged_selections
+    }
+
+    fn apply_text_transform(
+        &mut self,
+        buffer: &MultiBufferSnapshot,
+        changes: impl IntoIterator<Item = (Selection<MultiBufferOffset>, Option<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut new_selections = Vec::new();
         let mut edits = Vec::new();
-        for selection in merged_selections {
-            let old_text = buffer
-                .text_for_range(selection.start..selection.end)
-                .collect::<String>();
-            let new_text = callback(&old_text);
-
+        for (selection, replacement) in changes {
             new_selections.push(Selection {
                 start: buffer.anchor_before(selection.start),
                 end: buffer.anchor_after(selection.end),
@@ -7782,8 +7792,8 @@ impl Editor {
                 reversed: selection.reversed,
             });
 
-            if new_text != old_text {
-                edits.push((selection.start..selection.end, new_text));
+            if let Some(replacement) = replacement {
+                edits.push((selection.range(), replacement));
             }
         }
 

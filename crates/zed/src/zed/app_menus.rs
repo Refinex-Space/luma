@@ -290,6 +290,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     ui::t("Duplicate Selection"),
                     editor::actions::DuplicateSelection,
                 ),
+                MenuItem::action(ui::t("Toggle Case"), editor::actions::ToggleCase),
             ],
         },
         Menu {

@@ -55,6 +55,46 @@ fn commands(keymap: &gpui::Keymap, key: &str, context: &str, cx: &App) -> Vec<St
 const FULL_EDITOR: &str = "Workspace > Pane > Editor mode=full";
 
 #[gpui::test]
+fn native_keymap_toggle_case_uses_the_platform_modifier_only_in_editors(cx: &mut TestAppContext) {
+    let _app = init_keymap_test(cx);
+    cx.update(|cx| {
+        for platform in ["macos", "windows", "linux"] {
+            let keymap = platform_keymap(platform, cx);
+            let key = if platform == "macos" {
+                "cmd-shift-u"
+            } else {
+                "ctrl-shift-u"
+            };
+            let action = "editor::ToggleCase";
+            assert_eq!(
+                commands(&keymap, key, FULL_EDITOR, cx)
+                    .first()
+                    .map(String::as_str),
+                Some(action),
+                "{platform} {key}"
+            );
+            if platform == "macos" {
+                assert!(
+                    !commands(&keymap, "ctrl-shift-u", FULL_EDITOR, cx)
+                        .iter()
+                        .any(|name| name == action)
+                );
+            }
+            for context in [
+                "Workspace > Picker > Editor mode=single_line",
+                "Workspace > Editor mode=auto_height",
+            ] {
+                assert!(
+                    !commands(&keymap, key, context, cx)
+                        .iter()
+                        .any(|name| name == action)
+                );
+            }
+        }
+    });
+}
+
+#[gpui::test]
 fn native_keymap_java_parent_and_method_hierarchy_follow_the_platform(cx: &mut TestAppContext) {
     let _app = init_keymap_test(cx);
     cx.update(|cx| {
@@ -725,6 +765,7 @@ fn assert_native_menu_bindings(cx: &mut App) {
             ("File", "Project Structure…", "cmd-;", "ctrl-alt-shift-s"),
             ("Edit", "Find", "cmd-f", "ctrl-f"),
             ("Edit", "Duplicate Selection", "cmd-d", "ctrl-d"),
+            ("Edit", "Toggle Case", "cmd-shift-u", "ctrl-shift-u"),
             ("Edit", "Select Next Occurrence", "ctrl-g", "alt-j"),
             ("Navigate", "Go to Class", "cmd-o", "ctrl-n"),
             ("Navigate", "Go to File...", "cmd-shift-o", "ctrl-shift-n"),
