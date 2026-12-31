@@ -905,3 +905,616 @@ async fn temporary_breakpoint_restore_rechecks_file_after_async_open(cx: &mut Te
         assert_eq!(restored.iter().map(|bp| bp.row).collect::<Vec<_>>(), [1]);
     });
 }
+
+fn stop_event(reason: dap::StoppedEventReason, hit_ids: Option<Vec<i64>>) -> dap::StoppedEvent {
+    dap::StoppedEvent {
+        reason,
+        description: None,
+        thread_id: Some(1),
+        preserve_focus_hint: None,
+        text: None,
+        all_threads_stopped: Some(true),
+        hit_breakpoint_ids: hit_ids,
+    }
+}
+
+fn stop_with(ids: Option<Vec<i64>>) -> Box<dap::messages::Events> {
+    Box::new(dap::messages::Events::Stopped(stop_event(
+        dap::StoppedEventReason::Breakpoint,
+        ids,
+    )))
+}
+
+fn frame(path: &Path, line: u64) -> dap::StackFrame {
+    serde_json::from_value(
+        json!({"id":11,"name":"main","source":{"path":path},"line":line,"column":1}),
+    )
+    .expect("frame")
+}
+
+impl Fixture {
+    fn rows(&self, cx: &TestAppContext) -> Vec<u32> {
+        self.store.read_with(cx, |store, cx| {
+            store
+                .source_breakpoints_from_path(&self.file, cx)
+                .into_iter()
+                .map(|bp| bp.row + 1)
+                .collect()
+        })
+    }
+
+    fn persistent_rows(&self, cx: &TestAppContext) -> Vec<u32> {
+        self.store.read_with(cx, |store, cx| {
+            store
+                .persistent_source_breakpoints(cx)
+                .get(&self.file)
+                .into_iter()
+                .flatten()
+                .map(|bp| bp.row + 1)
+                .collect()
+        })
+    }
+
+    fn add_pair(&self, cx: &mut TestAppContext) {
+        self.edit(self.point(1, cx), BreakpointEditAction::Toggle, cx);
+        self.edit(self.point(4, cx), BreakpointEditAction::ToggleTemporary, cx);
+    }
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_only_a_verified_hit_is_consumed_on_resume(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let (session, sent) = fixture.start(cx).await;
+    for ids in [vec![2], vec![6], vec![-1], vec![5, 5], vec![]] {
+        session.update(cx, |session, cx| {
+            session.handle_dap_event(stop_with(Some(ids)), cx);
+            session.continue_program(ThreadId(1), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fixture.rows(cx), [2, 5]);
+    }
+    for reason in [
+        dap::StoppedEventReason::Exception,
+        dap::StoppedEventReason::Step,
+        dap::StoppedEventReason::Pause,
+    ] {
+        session.update(cx, |session, cx| {
+            session.handle_dap_event(
+                Box::new(dap::messages::Events::Stopped(stop_event(
+                    reason,
+                    Some(vec![5]),
+                ))),
+                cx,
+            );
+            session.continue_program(ThreadId(1), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fixture.persistent_rows(cx), [2, 5]);
+    }
+    session.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(Some(vec![5, 2])), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(fixture.rows(cx), [2, 5], "visible while paused");
+    assert_eq!(
+        fixture.persistent_rows(cx),
+        [2],
+        "consumed targets are never restored"
+    );
+    assert_eq!(sent.lock().last().expect("disarm").1, [2]);
+    session.update(cx, |session, cx| session.continue_program(ThreadId(1), cx));
+    cx.run_until_parked();
+    assert_eq!(fixture.rows(cx), [2]);
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_hit_is_retired_on_exit_even_without_continue(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    fixture.edit(
+        fixture.point(5, cx),
+        BreakpointEditAction::ToggleTemporary,
+        cx,
+    );
+    let (session, _sent) = fixture.start(cx).await;
+    session.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(Some(vec![5])), cx);
+        session.record_process_exit(0, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(fixture.rows(cx), [2, 6]);
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_one_thread_cannot_consume_another_threads_hit(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let (session, _sent) = fixture.start(cx).await;
+    session.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(Some(vec![5])), cx)
+    });
+    cx.run_until_parked();
+    for (thread, expected) in [(2, vec![2, 5]), (1, vec![2])] {
+        session.update(cx, |session, cx| {
+            session.handle_dap_event(
+                Box::new(dap::messages::Events::Continued(dap::ContinuedEvent {
+                    thread_id: thread,
+                    all_threads_continued: Some(false),
+                })),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(fixture.rows(cx), expected);
+    }
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_java_style_stop_checks_actual_source_line_and_lifetime(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let session = SessionId(7);
+    let event = stop_event(dap::StoppedEventReason::Breakpoint, None);
+    let other = Path::new(path!("/another/run.java"));
+    let prepare = |store: &mut BreakpointStore,
+                   cx: &mut Context<BreakpointStore>,
+                   rows: [u64; 2]| {
+        let (submission, _) = store.prepare_submission(session, fixture.file.clone(), false, cx);
+        store.finish_submission(
+            submission,
+            vec![response(None, rows[0]), response(None, rows[1])],
+            cx,
+        );
+    };
+    fixture.store.update(cx, |store, cx| {
+        prepare(store, cx, [2, 6]);
+        assert!(store.stop_targets(SessionId(8), &event, None, cx).is_none());
+        assert!(
+            store
+                .stop_targets(
+                    session,
+                    &stop_event(dap::StoppedEventReason::Breakpoint, Some(vec![5])),
+                    None,
+                    cx
+                )
+                .is_none()
+        );
+        for invalid in [
+            frame(other, 6),
+            frame(&fixture.file, 5),
+            frame(&fixture.file, 0),
+        ] {
+            let targets = store
+                .stop_targets(session, &event, None, cx)
+                .expect("frame lookup");
+            assert!(
+                store
+                    .mark_temporary_hits(targets, Some(&invalid), cx)
+                    .is_empty()
+            );
+        }
+        let old = store
+            .stop_targets(session, &event, None, cx)
+            .expect("pending lookup");
+        prepare(store, cx, [6, 6]);
+        assert!(
+            store.stop_targets(session, &event, None, cx).is_none(),
+            "ambiguous relocation"
+        );
+        prepare(store, cx, [2, 6]);
+        assert!(
+            store
+                .mark_temporary_hits(old, Some(&frame(&fixture.file, 6)), cx)
+                .is_empty()
+        );
+        let hit = store
+            .stop_targets(session, &event, None, cx)
+            .expect("new submission");
+        assert_eq!(
+            store.mark_temporary_hits(hit, Some(&frame(&fixture.file, 6)), cx),
+            std::slice::from_ref(&fixture.file)
+        );
+        store.retire_temporary_hits(SessionId(8), None, cx);
+    });
+    assert_eq!(fixture.rows(cx), [2, 5]);
+    fixture
+        .store
+        .update(cx, |store, cx| store.forget_session(session, cx));
+    assert_eq!(fixture.rows(cx), [2]);
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_frame_lookup_does_not_consume_a_new_marker(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let session = SessionId(8);
+    let event = stop_event(dap::StoppedEventReason::Breakpoint, None);
+    let submit = |store: &mut BreakpointStore, cx: &mut Context<BreakpointStore>| {
+        let (submission, _) = store.prepare_submission(session, fixture.file.clone(), false, cx);
+        store.finish_submission(
+            submission,
+            vec![response(Some(2), 2), response(Some(5), 5)],
+            cx,
+        );
+    };
+    let targets = fixture.store.update(cx, |store, cx| {
+        submit(store, cx);
+        store
+            .stop_targets(session, &event, None, cx)
+            .expect("pending stop")
+    });
+    for _ in 0..2 {
+        fixture.edit(
+            fixture.point(4, cx),
+            BreakpointEditAction::ToggleTemporary,
+            cx,
+        );
+    }
+    fixture.store.update(cx, |store, cx| {
+        submit(store, cx);
+        assert!(
+            store
+                .mark_temporary_hits(targets, Some(&frame(&fixture.file, 5)), cx)
+                .is_empty()
+        );
+        assert!(
+            store
+                .stop_targets(
+                    session,
+                    &stop_event(dap::StoppedEventReason::Breakpoint, Some(vec![5])),
+                    None,
+                    cx
+                )
+                .is_none()
+        );
+        store.forget_session(session, cx);
+    });
+    assert_eq!(fixture.rows(cx), [2, 5]);
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_fast_step_waits_for_top_frame_and_replacement(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let (session, sent) = fixture.start(cx).await;
+    let client = session.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+    #[expect(
+        clippy::result_large_err,
+        reason = "DAP callbacks return the protocol error by value"
+    )]
+    {
+        let file = fixture.file.clone();
+        client.on_request::<dap::requests::StackTrace, _>(move |_, request| {
+            assert_eq!(request.thread_id, 1);
+            assert_eq!(request.start_frame, Some(0));
+            assert_eq!(request.levels, Some(1));
+            Ok(dap::StackTraceResponse {
+                stack_frames: vec![frame(&file, 5)],
+                total_frames: Some(2),
+            })
+        });
+        client.on_request::<dap::requests::Next, _>(move |_, _| {
+            assert_eq!(sent.lock().last().expect("disarmed before stepping").1, [2]);
+            Ok(())
+        });
+    }
+    session.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(None), cx);
+        session.step_over(ThreadId(1), dap::SteppingGranularity::Line, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(fixture.rows(cx), [2]);
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_replacement_failure_prevents_resume_until_it_succeeds(
+    cx: &mut TestAppContext,
+) {
+    use crate::debugger::session::ThreadStatus;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let (session, _sent) = fixture.start(cx).await;
+    let client = session.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    #[expect(
+        clippy::result_large_err,
+        reason = "DAP callbacks return the protocol error by value"
+    )]
+    {
+        client.on_request::<dap::requests::SetBreakpoints, _>({
+            let attempts = attempts.clone();
+            move |_, request| {
+                let lines = request
+                    .breakpoints
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|bp| bp.line)
+                    .collect::<Vec<_>>();
+                assert_eq!(lines, [2]);
+                if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                    return Err(dap::ErrorResponse {
+                        error: Some(dap::Message {
+                            id: 1,
+                            format: "cannot change breakpoint".into(),
+                            variables: None,
+                            send_telemetry: None,
+                            show_user: None,
+                            url: None,
+                            url_label: None,
+                        }),
+                    });
+                }
+                Ok(dap::SetBreakpointsResponse {
+                    breakpoints: vec![response(Some(2), 2)],
+                })
+            }
+        });
+        client.on_request::<dap::requests::Continue, _>({
+            let resumes = resumes.clone();
+            move |_, _| {
+                resumes.fetch_add(1, Ordering::SeqCst);
+                Ok(dap::ContinueResponse {
+                    all_threads_continued: Some(true),
+                })
+            }
+        });
+    }
+    session.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(Some(vec![5])), cx);
+        session.continue_program(ThreadId(1), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(resumes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        session.read_with(cx, |session, _| session.thread_status(ThreadId(1))),
+        ThreadStatus::Stopped
+    );
+    assert_eq!(fixture.rows(cx), [2, 5]);
+    session.update(cx, |session, cx| session.continue_program(ThreadId(1), cx));
+    cx.run_until_parked();
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.rows(cx), [2]);
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_stale_frame_is_ignored_if_another_pause_arrives(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let (session, _sent) = fixture.start(cx).await;
+    let client = session.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+    #[expect(
+        clippy::result_large_err,
+        reason = "DAP callbacks return the protocol error by value"
+    )]
+    {
+        let path = fixture.file.clone();
+        client.on_request::<dap::requests::StackTrace, _>(move |_, _| {
+            Ok(dap::StackTraceResponse {
+                stack_frames: vec![frame(&path, 5)],
+                total_frames: Some(1),
+            })
+        });
+    }
+    session.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(None), cx);
+        session.handle_dap_event(stop_with(Some(vec![2])), cx);
+        session.continue_program(ThreadId(1), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(fixture.rows(cx), [2, 5]);
+    assert_eq!(fixture.persistent_rows(cx), [2, 5]);
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_disarms_even_if_a_second_stop_arrives_before_dispatch(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let (session, sent) = fixture.start(cx).await;
+    session.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(Some(vec![5])), cx);
+        session.handle_dap_event(stop_with(Some(vec![2])), cx);
+        session.continue_program(ThreadId(1), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(sent.lock().last().expect("disarmed").1, [2]);
+    assert_eq!(fixture.rows(cx), [2]);
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_next_stop_can_precede_the_continue_response(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let (session, sent) = fixture.start(cx).await;
+    session.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(Some(vec![5])), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(sent.lock().last().expect("disarmed").1, [2]);
+    session.update(cx, |session, cx| {
+        session.continue_program(ThreadId(1), cx);
+        session.handle_dap_event(stop_with(Some(vec![2])), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(fixture.rows(cx), [2]);
+    assert!(session.read_with(cx, |session, _| session.any_stopped_thread()));
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_new_thread_pause_cancels_queued_global_continue(
+    cx: &mut TestAppContext,
+) {
+    use crate::debugger::session::ThreadStatus;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let (session, _sent) = fixture.start(cx).await;
+    let client = session.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+    let resumed = Arc::new(AtomicBool::new(false));
+    #[expect(
+        clippy::result_large_err,
+        reason = "DAP callbacks return the protocol error by value"
+    )]
+    {
+        client.on_request::<dap::requests::Continue, _>({
+            let resumed = resumed.clone();
+            move |_, _| {
+                resumed.store(true, Ordering::SeqCst);
+                Ok(dap::ContinueResponse {
+                    all_threads_continued: Some(true),
+                })
+            }
+        });
+        let file = fixture.file.clone();
+        client.on_request::<dap::requests::StackTrace, _>(move |_, _| {
+            Ok(dap::StackTraceResponse {
+                stack_frames: vec![frame(&file, 2)],
+                total_frames: Some(1),
+            })
+        });
+    }
+    session.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(None), cx);
+        session.continue_program(ThreadId(1), cx);
+        let mut stop = stop_event(dap::StoppedEventReason::Breakpoint, None);
+        stop.thread_id = Some(2);
+        stop.all_threads_stopped = Some(false);
+        session.handle_dap_event(Box::new(dap::messages::Events::Stopped(stop)), cx);
+    });
+    cx.run_until_parked();
+    assert!(!resumed.load(Ordering::SeqCst));
+    session.read_with(cx, |session, _| {
+        assert_eq!(session.thread_status(ThreadId(1)), ThreadStatus::Stopped);
+        assert_eq!(session.thread_status(ThreadId(2)), ThreadStatus::Stopped);
+    });
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_other_session_retries_disarm_before_resuming(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let (first, _sent) = fixture.start(cx).await;
+    let (second, _other) = fixture.start(cx).await;
+    let client = second.read_with(cx, |session, _| session.adapter_client().expect("adapter"));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    #[expect(
+        clippy::result_large_err,
+        reason = "DAP callbacks return the protocol error by value"
+    )]
+    {
+        client.on_request::<dap::requests::SetBreakpoints, _>({
+            let attempts = attempts.clone();
+            move |_, args| {
+                assert_eq!(args.breakpoints.unwrap_or_default().len(), 1);
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(dap::ErrorResponse {
+                        error: Some(dap::Message {
+                            id: 1,
+                            format: "retry".into(),
+                            variables: None,
+                            send_telemetry: None,
+                            show_user: None,
+                            url: None,
+                            url_label: None,
+                        }),
+                    });
+                }
+                Ok(dap::SetBreakpointsResponse {
+                    breakpoints: vec![response(Some(2), 2)],
+                })
+            }
+        });
+    }
+    second.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(Some(vec![2])), cx)
+    });
+    first.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(Some(vec![5])), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    first.update(cx, |session, cx| session.continue_program(ThreadId(1), cx));
+    cx.run_until_parked();
+    assert_eq!(fixture.rows(cx), [2]);
+    second.update(cx, |session, cx| session.continue_program(ThreadId(1), cx));
+    cx.run_until_parked();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_save_setting_applies_to_session_restore(cx: &mut TestAppContext) {
+    use gpui::BorrowAppContext as _;
+    use settings::{Settings as _, SettingsStore};
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let saved = fixture
+        .store
+        .read_with(cx, |store, cx| store.persistent_source_breakpoints(cx));
+    cx.update(|cx| {
+        dap::debugger_settings::DebuggerSettings::register(cx);
+        cx.update_global::<SettingsStore, _>(|settings, cx| {
+            settings
+                .set_user_settings(r#"{"debugger":{"save_breakpoints":false}}"#, cx)
+                .result()
+                .expect("settings");
+        });
+    });
+    assert_eq!(fixture.rows(cx), [2, 5]);
+    assert!(fixture.persistent_rows(cx).is_empty());
+    fixture
+        .store
+        .update(cx, |store, cx| store.clear_breakpoints(cx));
+    fixture
+        .store
+        .update(cx, |store, cx| store.with_serialized_breakpoints(saved, cx))
+        .await
+        .expect("restore");
+    assert!(fixture.rows(cx).is_empty());
+}
+
+#[gpui::test]
+async fn temporary_breakpoint_local_pause_before_global_continue_reply_keeps_other_threads_running(
+    cx: &mut TestAppContext,
+) {
+    use crate::debugger::session::ThreadStatus;
+    let fixture = Fixture::new(cx).await;
+    fixture.add_pair(cx);
+    let (session, sent) = fixture.start(cx).await;
+    session.update(cx, |session, cx| {
+        session.handle_dap_event(stop_with(Some(vec![5])), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(sent.lock().last().expect("disarmed").1, [2]);
+    session.update(cx, |session, cx| {
+        session.continue_program(ThreadId(1), cx);
+        let mut event = stop_event(dap::StoppedEventReason::Breakpoint, Some(vec![2]));
+        event.thread_id = Some(2);
+        event.all_threads_stopped = Some(false);
+        session.handle_dap_event(Box::new(dap::messages::Events::Stopped(event)), cx);
+    });
+    cx.run_until_parked();
+    session.read_with(cx, |session, _| {
+        assert_eq!(session.thread_status(ThreadId(1)), ThreadStatus::Running);
+        assert_eq!(session.thread_status(ThreadId(2)), ThreadStatus::Stopped);
+        assert_eq!(session.thread_status(ThreadId(3)), ThreadStatus::Running);
+    });
+    assert_eq!(fixture.rows(cx), [2]);
+}

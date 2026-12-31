@@ -8800,7 +8800,7 @@ impl Workspace {
                     project
                         .breakpoint_store()
                         .read(cx)
-                        .all_source_breakpoints(cx)
+                        .persistent_source_breakpoints(cx)
                 });
                 let user_toolchains = self
                     .project
@@ -8820,9 +8820,14 @@ impl Workspace {
                             bookmark.row
                         });
                     }
-                    add_saved_rows(&mut breakpoints, restoring_from.breakpoints, |breakpoint| {
-                        breakpoint.row
-                    });
+                    if project::debugger::breakpoint_store::BreakpointStore::persistence_enabled(cx)
+                    {
+                        add_saved_rows(
+                            &mut breakpoints,
+                            restoring_from.breakpoints,
+                            |breakpoint| breakpoint.row,
+                        );
+                    }
                 }
                 let window_bounds = Some(SerializedWindowBounds(window.window_bounds()));
                 let identity_paths_hint = self.project_group_key(cx).path_list().clone();

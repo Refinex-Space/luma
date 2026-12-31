@@ -15,6 +15,7 @@ use rpc::{
     AnyProtoClient, TypedEnvelope,
     proto::{self},
 };
+use settings::Settings as _;
 use std::{hash::Hash, ops::Range, path::Path, sync::Arc};
 use text::{Bias, Point, PointUtf16, Unclipped};
 use util::ResultExt as _;
@@ -24,6 +25,7 @@ use crate::{ProjectPath, buffer_store::BufferStore, worktree_store::WorktreeStor
 use super::session::ThreadId;
 
 mod delivery;
+mod hits;
 
 mod breakpoints_in_file {
     use collections::HashMap;
@@ -41,6 +43,7 @@ mod breakpoints_in_file {
     #[derive(Clone, Debug)]
     pub struct StatefulBreakpoint {
         pub(super) identity: Arc<()>,
+        pub(super) pending_hit: Option<hits::PendingHit>,
         pub bp: BreakpointWithPosition,
         pub session_state: HashMap<SessionId, BreakpointSessionState>,
     }
@@ -49,6 +52,7 @@ mod breakpoints_in_file {
         pub(super) fn new(bp: BreakpointWithPosition) -> Self {
             Self {
                 identity: Arc::new(()),
+                pending_hit: None,
                 bp,
                 session_state: Default::default(),
             }
@@ -57,6 +61,7 @@ mod breakpoints_in_file {
             // Reinstalling on the same line can reuse the old adapter ID.
             // Keep unchanged siblings eligible for later verification events.
             self.identity = Arc::new(());
+            self.pending_hit = None;
             &mut self.bp.bp
         }
 
@@ -864,7 +869,30 @@ impl BreakpointStore {
             .collect()
     }
 
+    pub fn persistence_enabled(cx: &App) -> bool {
+        dap::debugger_settings::DebuggerSettings::try_get(cx)
+            .is_none_or(|settings| settings.save_breakpoints)
+    }
+
+    pub fn persistent_source_breakpoints(
+        &self,
+        cx: &App,
+    ) -> BTreeMap<Arc<Path>, Vec<SourceBreakpoint>> {
+        if !Self::persistence_enabled(cx) {
+            return BTreeMap::new();
+        }
+        self.collect_source_breakpoints(false, cx)
+    }
+
     pub fn all_source_breakpoints(&self, cx: &App) -> BTreeMap<Arc<Path>, Vec<SourceBreakpoint>> {
+        self.collect_source_breakpoints(true, cx)
+    }
+
+    fn collect_source_breakpoints(
+        &self,
+        include_consumed: bool,
+        cx: &App,
+    ) -> BTreeMap<Arc<Path>, Vec<SourceBreakpoint>> {
         self.breakpoints
             .iter()
             .map(|(path, bp)| {
@@ -873,6 +901,7 @@ impl BreakpointStore {
                     path.clone(),
                     bp.breakpoints
                         .iter()
+                        .filter(|breakpoint| include_consumed || breakpoint.pending_hit.is_none())
                         .map(|breakpoint| {
                             let position = snapshot
                                 .summary_for_anchor::<PointUtf16>(breakpoint.position())
@@ -890,6 +919,7 @@ impl BreakpointStore {
                         .collect(),
                 )
             })
+            .filter(|(_, points): &(_, Vec<SourceBreakpoint>)| !points.is_empty())
             .collect()
     }
 
@@ -898,7 +928,9 @@ impl BreakpointStore {
         breakpoints: BTreeMap<Arc<Path>, Vec<SourceBreakpoint>>,
         cx: &mut Context<BreakpointStore>,
     ) -> Task<Result<()>> {
-        if let BreakpointStoreMode::Local = &self.mode {
+        if let BreakpointStoreMode::Local = &self.mode
+            && Self::persistence_enabled(cx)
+        {
             let worktree_store = self.worktree_store.downgrade();
             let buffer_store = self.buffer_store.downgrade();
             cx.spawn(async move |this, cx| {
@@ -953,6 +985,9 @@ impl BreakpointStore {
                     new_breakpoints.insert(path, breakpoints_for_file);
                 }
                 this.update(cx, |this, cx| {
+                    if !Self::persistence_enabled(cx) {
+                        return;
+                    }
                     // File privacy and sharing may change while buffers open.
                     // Recheck the actual handle at publication, not the saved path.
                     new_breakpoints.retain(|path, file| {
@@ -994,6 +1029,7 @@ impl BreakpointStore {
 
 #[derive(Clone, Copy)]
 pub enum BreakpointUpdatedReason {
+    TemporaryHit(SessionId),
     Toggled,
     FileSaved,
 }

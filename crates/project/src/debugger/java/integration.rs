@@ -377,6 +377,7 @@ enum ExpectedStop<'a> {
     Boot,
     Test,
     Journey,
+    Breakpoints,
     Probe {
         directory: &'a Path,
         version: &'static str,
@@ -510,6 +511,7 @@ async fn validate_stop(
         ExpectedStop::Test => ("MyServiceTest.contextLoads", 19, "17"),
         ExpectedStop::Boot => ("DemoApplication.main", 25, "17"),
         ExpectedStop::Journey => ("DebugJourney.main", 24, "17"),
+        ExpectedStop::Breakpoints => ("BreakpointJourney.main", 22, "17"),
         ExpectedStop::Probe { directory, version } => {
             let path = frame["source"]["path"]
                 .as_str()
@@ -550,6 +552,9 @@ async fn validate_stop(
     println!("Stopped at {method}:{line}, local scopes and JDK {version} evaluation passed");
     match expected {
         ExpectedStop::Journey => journey::select_and_continue(session, id, &stops, cx).await?,
+        ExpectedStop::Breakpoints => {
+            journey::check_breakpoint_stops(session, id, &stops, cx).await?
+        }
         ExpectedStop::Boot => {
             // Lose the transport while paused. No terminate event or explicit stop.
             client.kill();
@@ -573,6 +578,9 @@ async fn validate_stop(
     }
     if matches!(expected, ExpectedStop::Journey) {
         journey::check_output(session, cx).await?;
+    } else if matches!(expected, ExpectedStop::Breakpoints) {
+        ensure!(stops.is_empty(), "Unexpected additional Java stop");
+        journey::check_breakpoint_exit(session, cx).await?;
     }
     if let ExpectedStop::Probe { directory, version } = expected {
         let module = directory

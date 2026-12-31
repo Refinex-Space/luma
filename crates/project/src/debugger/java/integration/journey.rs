@@ -6,29 +6,59 @@ rpc!(Variables, "variables");
 rpc!(ExceptionInfo, "exceptionInfo");
 
 const SOURCE: &str = "application/src/main/java/sample/launch/DebugJourney.java";
+const BREAKPOINTS: &str = "application/src/main/java/sample/launch/BreakpointJourney.java";
 
 #[gpui::test]
 #[ignore = "Requires the isolated T20 Spring Guides reactor with real JDT LS and Java Debug Server"]
 async fn real_java_step_into_and_exception(cx: &mut TestAppContext) {
-    exercise(cx).await.expect("Java debugger controls");
+    exercise(ExpectedStop::Journey, cx)
+        .await
+        .expect("Java debugger controls");
 }
 
-async fn exercise(cx: &mut TestAppContext) -> Result<()> {
+#[gpui::test]
+#[ignore = "Requires an isolated Maven reactor with real JDT LS and Java Debug Server"]
+async fn real_java_temporary_breakpoint(cx: &mut TestAppContext) {
+    exercise(ExpectedStop::Breakpoints, cx)
+        .await
+        .expect("temporary Java line breakpoint");
+}
+
+async fn exercise(expected: ExpectedStop<'_>, cx: &mut TestAppContext) -> Result<()> {
     cx.executor().allow_parking();
-    let folder =
-        PathBuf::from(std::env::var_os("LUMA_T20_JOURNEY").context("Isolated T20 fixture")?);
-    let file = folder.join("reactor").join(SOURCE);
+    let (key, prefix, source, contents, main, lines): (&str, &str, &str, &[u8], &str, &[u32]) =
+        match expected {
+            ExpectedStop::Breakpoints => (
+                "LUMA_T33_BREAKPOINTS",
+                "luma-t33-breakpoints-",
+                BREAKPOINTS,
+                include_bytes!("../fixtures/launch/BreakpointJourney.java"),
+                "sample.launch.BreakpointJourney",
+                &[22, 26, 40],
+            ),
+            ExpectedStop::Journey => (
+                "LUMA_T20_JOURNEY",
+                "luma-t20-journey-",
+                SOURCE,
+                include_bytes!("../fixtures/launch/DebugJourney.java"),
+                "sample.launch.DebugJourney",
+                &[24],
+            ),
+            _ => anyhow::bail!("Unknown test journey"),
+        };
+    let folder = PathBuf::from(std::env::var_os(key).context("Isolated Java fixture")?);
+    let file = folder.join("reactor").join(source);
     ensure!(
         folder.parent() == Some(Path::new("/private/tmp"))
             && folder
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("luma-t20-journey-"))
+                .is_some_and(|name| name.starts_with(prefix))
             && std::env::current_dir()? == folder
             && paths::home_dir() == &folder.join("home")
             && std::env::temp_dir() == folder.join("tmp")
             && file.canonicalize()? == file
-            && std::fs::read(&file)? == include_bytes!("../fixtures/launch/DebugJourney.java"),
+            && std::fs::read(&file)? == contents,
         "Use the verified debug sample and a temporary workspace"
     );
     let (project, tree, server) = isolated_project(&folder, cx).await?;
@@ -38,12 +68,13 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
                 project.java_main_in_file(tree, file.clone(), cx)
             })
             .await?
-            .context("Missing DebugJourney entry point")?;
+            .context("Missing Java entry point")?;
         ensure!(
-            launch.config["moduleDirectory"] == "application"
-                && launch.config["mainClass"] == "sample.launch.DebugJourney"
+            launch.config["moduleDirectory"] == "application" && launch.config["mainClass"] == main
         );
-        launch.config["args"] = json!(["--uncaught"]);
+        if matches!(expected, ExpectedStop::Journey) {
+            launch.config["args"] = json!(["--uncaught"]);
+        }
         launch.config["vmArgs"] = json!([
             "-Djava.awt.headless=true",
             "-XX:ActiveProcessorCount=2",
@@ -53,23 +84,28 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
         let buffer = project
             .update(cx, |project, cx| project.open_local_buffer(&file, cx))
             .await?;
-        let position =
-            buffer.read_with(cx, |source, _| source.anchor_after(text::Point::new(23, 0)));
-        let store = project.read_with(cx, |project, cx| {
-            project.dap_store().read(cx).breakpoint_store().clone()
-        });
-        store.update(cx, |store, cx| {
-            store.toggle_breakpoint(
-                buffer.clone(),
-                BreakpointWithPosition {
-                    position,
-                    bp: Breakpoint::new_standard(),
-                },
-                BreakpointEditAction::Toggle,
-                cx,
-            );
-        });
-        run_session(&project, tree, launch, ExpectedStop::Journey, cx).await
+        let store = project.read_with(cx, |project, _| project.breakpoint_store());
+        for &line in lines {
+            let position = buffer.read_with(cx, |source, _| {
+                source.anchor_after(text::Point::new(line - 1, 0))
+            });
+            store.update(cx, |store, cx| {
+                store.toggle_breakpoint(
+                    buffer.clone(),
+                    BreakpointWithPosition {
+                        position,
+                        bp: Breakpoint::new_standard(),
+                    },
+                    if line == 40 {
+                        BreakpointEditAction::ToggleTemporary
+                    } else {
+                        BreakpointEditAction::Toggle
+                    },
+                    cx,
+                );
+            });
+        }
+        run_session(&project, tree, launch, expected, cx).await
     }
     .await;
     if let Some(task) = server.shutdown() {
@@ -81,6 +117,7 @@ async fn exercise(cx: &mut TestAppContext) -> Result<()> {
 async fn frame_at(
     session: &Entity<Session>,
     thread: ThreadId,
+    expected_source: &str,
     method: &str,
     line: u64,
     cx: &mut TestAppContext,
@@ -111,7 +148,11 @@ async fn frame_at(
             let path = crate::java_project::parse_java_uri(source)
                 .and_then(|uri| uri.to_file_path().ok())
                 .unwrap_or_else(|| PathBuf::from(source));
-            ensure!(path == std::env::current_dir()?.join("reactor").join(SOURCE));
+            ensure!(
+                path == std::env::current_dir()?
+                    .join("reactor")
+                    .join(expected_source)
+            );
             return Ok(frame.clone());
         }
         ensure!(
@@ -148,7 +189,7 @@ pub(super) async fn select_and_continue(
     stops: &async_channel::Receiver<ThreadId>,
     cx: &mut TestAppContext,
 ) -> Result<()> {
-    let main = frame_at(session, thread, "DebugJourney.main", 24, cx).await?;
+    let main = frame_at(session, thread, SOURCE, "DebugJourney.main", 24, cx).await?;
     let targets = session
         .update(cx, |state, cx| state.step_in_targets(thread, main.id, cx))
         .context("The Java adapter did not advertise stepInTargets")?
@@ -187,7 +228,7 @@ pub(super) async fn select_and_continue(
         state.step_in_selected(&targets, credit, SteppingGranularity::Line, cx);
     });
     next_stop(stops, thread, cx).await?;
-    let second = frame_at(session, thread, "DebugJourney.credit", 49, cx).await?;
+    let second = frame_at(session, thread, SOURCE, "DebugJourney.credit", 49, cx).await?;
     ensure!(!cx.update(|cx| targets.is_current(session, Some(thread), Some(main.id), cx)));
     let scopes = client
         .request::<Scopes>(json!({"frameId":second.id}))
@@ -212,7 +253,7 @@ pub(super) async fn select_and_continue(
         state.step_over(thread, SteppingGranularity::Line, cx)
     });
     next_stop(stops, thread, cx).await?;
-    let updated = frame_at(session, thread, "DebugJourney.credit", 50, cx).await?;
+    let updated = frame_at(session, thread, SOURCE, "DebugJourney.credit", 50, cx).await?;
     let value = client
         .request::<Evaluate>(
             json!({"expression":"adjusted", "frameId":updated.id, "context":"watch"}),
@@ -242,10 +283,10 @@ pub(super) async fn select_and_continue(
         session.step_out(thread, SteppingGranularity::Line, cx);
     });
     next_stop(stops, thread, cx).await?;
-    frame_at(session, thread, "DebugJourney.main", 24, cx).await?;
+    frame_at(session, thread, SOURCE, "DebugJourney.main", 24, cx).await?;
     session.update(cx, |state, cx| state.continue_program(thread, cx));
     next_stop(stops, thread, cx).await?;
-    frame_at(session, thread, "DebugJourney.review", 61, cx).await?;
+    frame_at(session, thread, SOURCE, "DebugJourney.review", 61, cx).await?;
     ensure!(
         session.read_with(cx, |state, _| {
             matches!(
@@ -297,6 +338,109 @@ pub(super) async fn check_output(session: &Entity<Session>, cx: &TestAppContext)
         ensure!(
             start.elapsed() < Duration::from_secs(5),
             "Missing Java stdout or exception"
+        );
+        tick(cx).await;
+    }
+}
+
+pub(super) async fn check_breakpoint_stops(
+    session: &Entity<Session>,
+    thread: ThreadId,
+    stops: &async_channel::Receiver<ThreadId>,
+    cx: &mut TestAppContext,
+) -> Result<()> {
+    let file: Arc<Path> = std::env::current_dir()?
+        .join("reactor")
+        .join(BREAKPOINTS)
+        .into();
+    let client = session
+        .read_with(cx, |state, _| state.adapter_client())
+        .context("Java DAP")?;
+    let rows = |cx: &TestAppContext| {
+        session.read_with(cx, |state, cx| {
+            let mut rows = state
+                .breakpoint_store
+                .read(cx)
+                .source_breakpoints_from_path(&file, cx)
+                .into_iter()
+                .map(|point| (point.row + 1, point.state.is_temporary()))
+                .collect::<Vec<_>>();
+            rows.sort_unstable();
+            rows
+        })
+    };
+    let regular = [(22, false), (26, false)];
+    let all = [(22, false), (26, false), (40, true)];
+    frame_at(
+        session,
+        thread,
+        BREAKPOINTS,
+        "BreakpointJourney.main",
+        22,
+        cx,
+    )
+    .await?;
+    ensure!(
+        rows(cx) == all,
+        "Stopped before the temporary breakpoint: {:?}",
+        rows(cx)
+    );
+    for (method, line, name, number) in [
+        ("BreakpointJourney.add", 40, "round", "1"),
+        ("BreakpointJourney.main", 26, "total", "6"),
+    ] {
+        session.update(cx, |state, cx| state.continue_program(thread, cx));
+        next_stop(stops, thread, cx).await?;
+        let frame = frame_at(session, thread, BREAKPOINTS, method, line, cx).await?;
+        ensure!(session.read_with(cx, |state, _| matches!(
+            state.pause_reason(),
+            Some(dap::StoppedEventReason::Breakpoint)
+        )));
+        let value = client
+            .request::<Evaluate>(json!({"expression":name,"frameId":frame.id,"context":"watch"}))
+            .await?;
+        ensure!(value["result"] == number, "Unexpected value for {name}");
+        if line == 40 {
+            ensure!(rows(cx) == all, "Target must remain visible until resume");
+            println!("Verified first add:40, round=1");
+        } else {
+            ensure!(
+                rows(cx) == regular,
+                "Expected only regular lines after resume: {:?}",
+                rows(cx)
+            );
+            println!("Verified main:26, total=6");
+        }
+    }
+    session.update(cx, |state, cx| state.continue_program(thread, cx));
+    Ok(())
+}
+
+pub(super) async fn check_breakpoint_exit(
+    session: &Entity<Session>,
+    cx: &TestAppContext,
+) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        if session.read_with(cx, |state, _| {
+            let output = state
+                .output(Default::default())
+                .0
+                .map(|event| event.output.as_str())
+                .collect::<String>();
+            state.process_exit_code() == Some(0)
+                && output
+                    .lines()
+                    .filter(|line| line.trim() == "total=6")
+                    .count()
+                    == 1
+        }) {
+            println!("Verified one temporary stop and exit");
+            return Ok(());
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "Missing Java stdout or exit code"
         );
         tick(cx).await;
     }

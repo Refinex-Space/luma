@@ -53,6 +53,7 @@ pub(super) fn matches_source(expected: &Path, source: &dap::Source) -> bool {
 #[derive(Default)]
 pub(super) struct AdapterState {
     activation: Arc<()>,
+    run_to: Option<(Arc<Path>, u32)>,
     ids: HashMap<u64, Option<Binding>>,
     pending: HashMap<Arc<Path>, SourceQueue>,
 }
@@ -186,6 +187,14 @@ impl BreakpointStore {
             {
                 adapter.ids.insert(id, None);
             }
+            if let Some(adapter) = self.adapters.get_mut(&submission.session) {
+                adapter.run_to = target.line.and_then(|line| {
+                    Some((
+                        submission.path.clone(),
+                        u32::try_from(line.checked_sub(1)?).ok()?,
+                    ))
+                });
+            }
             if !target.verified {
                 bail!("debug adapter could not verify the Run to Cursor target");
             }
@@ -196,6 +205,15 @@ impl BreakpointStore {
             {
                 bail!("debug adapter returned a different source for Run to Cursor");
             }
+        }
+        if !has_target
+            && let Some(adapter) = self.adapters.get_mut(&submission.session)
+            && adapter
+                .run_to
+                .as_ref()
+                .is_some_and(|(path, _)| *path == submission.path)
+        {
+            adapter.run_to = None;
         }
         self.finish_submission(submission, reply, cx);
         Ok(())
@@ -228,7 +246,11 @@ impl BreakpointStore {
             for (index, entry) in file.breakpoints.iter_mut().enumerate() {
                 entry.session_state.remove(&session);
                 let point = &entry.bp;
-                if muted || point.bp.is_disabled() || !snapshot.can_resolve(&point.position) {
+                if muted
+                    || entry.pending_hit.is_some()
+                    || point.bp.is_disabled()
+                    || !snapshot.can_resolve(&point.position)
+                {
                     continue;
                 }
                 let row = point.position.summary::<Point>(&snapshot).row;
@@ -282,6 +304,7 @@ impl BreakpointStore {
                 .source
                 .as_ref()
                 .is_none_or(|source| matches_source(&submission.path, source));
+            let marker = binding.marker.clone();
             if let Some(id) = actual.id {
                 // Keep a tombstone even when an older response arrived last.
                 // Its delayed events must never reach a replacement marker.
@@ -298,9 +321,27 @@ impl BreakpointStore {
                     })
                     .or_insert(binding);
             }
-            let Some(entry) = current
-                .as_mut()
-                .and_then(|file| file.breakpoints.get_mut(index))
+            let Some(file) = current.as_mut() else {
+                continue;
+            };
+            // A consumed marker can disappear between stop and resume.
+            // It was already excluded from this replacement, so remaining
+            // entries still belong to the request even if their indices moved.
+            let matches =
+                |entry: &super::StatefulBreakpoint| Arc::as_ptr(&entry.identity) == marker.as_ptr();
+            let Some(index) = file
+                .breakpoints
+                .get(index)
+                .filter(|entry| matches(entry))
+                .map(|_| index)
+                .or_else(|| file.breakpoints.iter().position(matches))
+            else {
+                continue;
+            };
+            let Some(entry) = file
+                .breakpoints
+                .get_mut(index)
+                .filter(|entry| entry.pending_hit.is_none())
             else {
                 continue;
             };
@@ -319,6 +360,25 @@ impl BreakpointStore {
             );
         }
         cx.notify();
+    }
+
+    pub(super) fn run_to_row(&self, session: SessionId, path: &Path) -> Option<u32> {
+        let (source, row) = self.adapters.get(&session)?.run_to.as_ref()?;
+        (source.as_ref() == path).then_some(*row)
+    }
+
+    pub(super) fn owns_adapter_id(&self, session: SessionId, id: u64, identity: &Arc<()>) -> bool {
+        self.adapters
+            .get(&session)
+            .and_then(|adapter| adapter.ids.get(&id))
+            .and_then(Option::as_ref)
+            .is_some_and(|binding| {
+                binding.activation.upgrade().is_some()
+                    && binding
+                        .marker
+                        .upgrade()
+                        .is_some_and(|marker| Arc::ptr_eq(&marker, identity))
+            })
     }
 
     pub(in crate::debugger) fn update_session_breakpoint(
@@ -383,6 +443,7 @@ impl BreakpointStore {
         session: SessionId,
         cx: &mut Context<Self>,
     ) {
+        self.retire_temporary_hits(session, None, cx);
         self.adapters.remove(&session);
         for file in self.breakpoints.values_mut() {
             file.submissions.remove(&session);

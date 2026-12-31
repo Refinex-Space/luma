@@ -67,6 +67,9 @@ use util::command::new_command;
 use util::{ResultExt, debug_panic, maybe};
 use worktree::Worktree;
 
+mod temporary_breakpoints;
+use temporary_breakpoints::BreakpointWork;
+
 pub const MAX_TRACKED_OUTPUT_EVENTS: usize = 5000;
 // Adapter events are not necessarily lines. A single event can contain
 // megabytes, so the event limit alone cannot bound a long-running session.
@@ -539,11 +542,18 @@ impl SessionState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
+struct PendingResume {
+    generation: u64,
+    single_thread: bool,
+    sent: bool,
+}
+
+#[derive(Clone, Default)]
 struct ThreadStates {
     global_state: Option<ThreadStatus>,
     known_thread_states: IndexMap<ThreadId, ThreadStatus>,
-    pending_resumes: HashMap<ThreadId, u64>,
+    pending_resumes: HashMap<ThreadId, PendingResume>,
 }
 
 impl ThreadStates {
@@ -577,15 +587,44 @@ impl ThreadStates {
             .insert(thread_id, ThreadStatus::Running);
     }
 
-    fn begin_resume(&mut self, thread_id: ThreadId, generation: u64, status: ThreadStatus) {
+    fn begin_resume(
+        &mut self,
+        thread_id: ThreadId,
+        generation: u64,
+        status: ThreadStatus,
+        single_thread: bool,
+    ) {
         self.known_thread_states.insert(thread_id, status);
-        self.pending_resumes.insert(thread_id, generation);
+        self.pending_resumes.insert(
+            thread_id,
+            PendingResume {
+                generation,
+                single_thread,
+                sent: false,
+            },
+        );
+    }
+
+    fn dispatch_resume(&mut self, thread: ThreadId, generation: u64) -> bool {
+        let Some(resume) = self
+            .pending_resumes
+            .get_mut(&thread)
+            .filter(|pending| pending.generation == generation)
+        else {
+            return false;
+        };
+        resume.sent = true;
+        true
     }
 
     // DAP may deliver a new stop before acknowledging continue or step. A
     // thread event for a different thread must not retire this request.
     fn finish_resume(&mut self, thread_id: ThreadId, generation: u64) -> bool {
-        if self.pending_resumes.get(&thread_id) != Some(&generation) {
+        if self
+            .pending_resumes
+            .get(&thread_id)
+            .is_none_or(|pending| pending.generation != generation)
+        {
             return false;
         }
         self.pending_resumes.remove(&thread_id);
@@ -693,6 +732,7 @@ pub struct Session {
     requests: TypeIdHashMap<HashMap<RequestSlot, Shared<Task<Option<()>>>>>,
     pub(crate) breakpoint_store: Entity<BreakpointStore>,
     ignore_breakpoints: bool,
+    breakpoint_work: BreakpointWork,
     exception_breakpoints: BTreeMap<String, (ExceptionBreakpointsFilter, IsEnabled)>,
     data_breakpoints: BTreeMap<String, DataBreakpointState>,
     data_breakpoint_update: Option<Task<()>>,
@@ -853,12 +893,22 @@ impl Session {
     ) -> Entity<Self> {
         cx.new::<Self>(|cx| {
             cx.subscribe(&breakpoint_store, |this, store, event, cx| {
-                let Some(local) = this.breakpoint_adapter() else {
-                    return;
-                };
                 if this.ignore_breakpoints {
                     return;
                 }
+                if let BreakpointStoreEvent::BreakpointsUpdated(
+                    path,
+                    BreakpointUpdatedReason::TemporaryHit(owner),
+                ) = event
+                {
+                    if *owner != this.id {
+                        this.remove_adapter_target(path.clone(), cx);
+                    }
+                    return;
+                }
+                let Some(local) = this.breakpoint_adapter() else {
+                    return;
+                };
                 let mut send = |path: &Arc<Path>, reason| {
                     local
                         .replace_breakpoints(
@@ -908,6 +958,7 @@ impl Session {
                 process_id: None,
                 process_exit: None,
                 ignore_breakpoints: false,
+                breakpoint_work: Default::default(),
                 breakpoint_store,
                 data_breakpoints: Default::default(),
                 data_breakpoint_update: None,
@@ -1666,6 +1717,7 @@ impl Session {
     }
 
     fn forget_breakpoint_session(&mut self, cx: &mut Context<Self>) {
+        self.breakpoint_work = Default::default();
         if let Some(local) = self.as_running_mut() {
             local.run_to_target = None;
         }
@@ -1680,17 +1732,7 @@ impl Session {
         else {
             return;
         };
-        if let Some(local) = self.breakpoint_adapter() {
-            local
-                .replace_breakpoints(
-                    target.path.clone(),
-                    BreakpointUpdatedReason::Toggled,
-                    self.ignore_breakpoints,
-                    &self.breakpoint_store,
-                    cx,
-                )
-                .detach_and_log_err(cx);
-        }
+        self.remove_adapter_target(target.path.clone(), cx);
     }
 
     pub fn run_to_position(
@@ -1707,6 +1749,19 @@ impl Session {
                 .thread_state(active_thread_id)
                 != Some(ThreadStatus::Stopped)
         {
+            return;
+        }
+        if let Some(ready) = self.wait_for_breakpoints(cx) {
+            let generation = self.pause_generation;
+            cx.spawn(async move |session, cx| {
+                ready.await?;
+                session.update(cx, |session, cx| {
+                    if session.pause_generation == generation {
+                        session.run_to_position(breakpoint, active_thread_id, cx);
+                    }
+                })
+            })
+            .detach_and_log_err(cx);
             return;
         }
         let SessionState::Running(local) = &mut self.state else {
@@ -1872,11 +1927,11 @@ impl Session {
     }
 
     fn handle_stopped_event(&mut self, event: StoppedEvent, cx: &mut Context<Self>) {
-        self.push_to_history();
+        self.archive_pause(&event, cx);
         self.active_snapshot.pause_reason = Some(event.reason.clone());
 
         self.state.stopped();
-        self.clear_run_to_position(cx);
+        self.check_breakpoint_stop(&event, cx);
 
         if event.all_threads_stopped.unwrap_or_default() || event.thread_id.is_none() {
             self.active_snapshot.thread_states.stop_all_threads();
@@ -1918,7 +1973,7 @@ impl Session {
             event.as_ref(),
             Events::Stopped(_) | Events::Continued(_) | Events::Thread(_) | Events::Invalidated(_)
         ) {
-            if self.process_exited() || self.is_terminated() {
+            if self.process_exited() || self.is_terminated() || self.restart_revoked {
                 return;
             }
             self.invalidate_step_selection(cx);
@@ -1934,12 +1989,14 @@ impl Session {
             Events::Continued(event) => {
                 // DAP defines an omitted `allThreadsContinued` as `true`.
                 if event.all_threads_continued.unwrap_or(true) {
+                    self.retire_hits(None, cx);
                     self.active_snapshot.thread_states.continue_all_threads();
                     self.breakpoint_store.update(cx, |store, cx| {
                         store.remove_active_position(Some(self.session_id()), cx)
                     });
                 } else {
                     let thread = ThreadId(event.thread_id);
+                    self.retire_hits(Some(thread), cx);
                     self.active_snapshot.thread_states.continue_thread(thread);
                     self.clear_thread_position(thread, cx);
                 }
@@ -1972,6 +2029,7 @@ impl Session {
                             .continue_thread(thread_id);
                     }
                     dap::ThreadEventReason::Exited => {
+                        self.retire_hits(Some(thread_id), cx);
                         self.active_snapshot.thread_states.exit_thread(thread_id);
                     }
                     reason => {
@@ -2688,12 +2746,16 @@ impl Session {
         &mut self,
         thread: ThreadId,
         status: ThreadStatus,
+        single_thread: bool,
         cx: &mut Context<Self>,
     ) -> u64 {
         self.invalidate_step_selection(cx);
-        self.active_snapshot
-            .thread_states
-            .begin_resume(thread, self.pause_generation, status);
+        self.active_snapshot.thread_states.begin_resume(
+            thread,
+            self.pause_generation,
+            status,
+            single_thread,
+        );
         self.pause_generation
     }
 
@@ -2716,6 +2778,7 @@ impl Session {
                 .finish_resume(thread_id, generation)
             {
                 if response.is_some() {
+                    this.retire_hits(Some(thread_id), cx);
                     this.clear_thread_position(thread_id, cx);
                 } else {
                     this.reject_resume(thread_id, cx);
@@ -2748,9 +2811,11 @@ impl Session {
                 return None;
             };
             if response.all_threads_continued.unwrap_or(true) {
+                this.retire_hits(None, cx);
                 this.active_snapshot.thread_states.continue_all_threads();
                 this.clear_active_debug_line(cx);
             } else {
+                this.retire_hits(Some(thread_id), cx);
                 this.clear_thread_position(thread_id, cx);
             }
             this.invalidate_generic();
@@ -2821,6 +2886,20 @@ impl Session {
             return;
         }
 
+        if let Some(ready) = self.wait_for_breakpoints(cx) {
+            let generation = self.pause_generation;
+            cx.spawn(async move |session, cx| {
+                ready.await?;
+                session.update(cx, |session, cx| {
+                    if session.pause_generation == generation {
+                        session.restart(args, cx);
+                    }
+                })
+            })
+            .detach_and_log_err(cx);
+            return;
+        }
+        self.retire_hits(None, cx);
         self.invalidate_step_selection(cx);
         let supports_dap_restart = self.java_session.is_none()
             && self.capabilities.supports_restart_request.unwrap_or(false)
@@ -2997,8 +3076,15 @@ impl Session {
     ) {
         self.select_historic_snapshot(None, cx);
 
-        let generation = self.begin_resume(thread_id, ThreadStatus::Running, cx);
-        self.request(
+        let generation = self.begin_resume(
+            thread_id,
+            ThreadStatus::Running,
+            single_thread.unwrap_or(false),
+            cx,
+        );
+        self.request_resume(
+            thread_id,
+            generation,
             ContinueCommand {
                 args: ContinueArguments {
                     thread_id: thread_id.0,
@@ -3045,8 +3131,15 @@ impl Session {
             },
         };
 
-        let generation = self.begin_resume(thread_id, ThreadStatus::Stepping, cx);
-        self.request(
+        let generation = self.begin_resume(
+            thread_id,
+            ThreadStatus::Stepping,
+            supports_single_thread_execution_requests.unwrap_or(false),
+            cx,
+        );
+        self.request_resume(
+            thread_id,
+            generation,
             command,
             Self::on_step_response::<NextCommand>(thread_id, generation),
             cx,
@@ -3170,9 +3263,16 @@ impl Session {
             },
         };
 
-        let generation = self.begin_resume(thread_id, ThreadStatus::Stepping, cx);
+        let generation = self.begin_resume(
+            thread_id,
+            ThreadStatus::Stepping,
+            supports_single_thread_execution_requests.unwrap_or(false),
+            cx,
+        );
         let on_response = Self::on_step_response::<StepInCommand>(thread_id, generation);
-        self.request(
+        self.request_resume(
+            thread_id,
+            generation,
             command,
             move |this, response, cx| {
                 if let Some((frame, _)) = target
@@ -3216,8 +3316,15 @@ impl Session {
             },
         };
 
-        let generation = self.begin_resume(thread_id, ThreadStatus::Stepping, cx);
-        self.request(
+        let generation = self.begin_resume(
+            thread_id,
+            ThreadStatus::Stepping,
+            supports_single_thread_execution_requests.unwrap_or(false),
+            cx,
+        );
+        self.request_resume(
+            thread_id,
+            generation,
             command,
             Self::on_step_response::<StepOutCommand>(thread_id, generation),
             cx,
@@ -3248,9 +3355,16 @@ impl Session {
             },
         };
 
-        let generation = self.begin_resume(thread_id, ThreadStatus::Stepping, cx);
+        let generation = self.begin_resume(
+            thread_id,
+            ThreadStatus::Stepping,
+            supports_single_thread_execution_requests.unwrap_or(false),
+            cx,
+        );
 
-        self.request(
+        self.request_resume(
+            thread_id,
+            generation,
             command,
             Self::on_step_response::<StepBackCommand>(thread_id, generation),
             cx,
