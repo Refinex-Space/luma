@@ -10,7 +10,6 @@ use super::dap_command::{
     StepOutCommand, TerminateCommand, TerminateThreadsCommand, ThreadsCommand, VariablesCommand,
 };
 use super::dap_store::DapStore;
-use crate::debugger::breakpoint_store::BreakpointSessionState;
 use crate::debugger::dap_command::{DataBreakpointContext, ReadMemory};
 use crate::debugger::memory::{self, Memory, MemoryIterator, MemoryPageBuilder, PageAddress};
 use crate::trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent};
@@ -168,7 +167,7 @@ pub enum SessionState {
 pub struct RunningMode {
     client: Arc<DebugAdapterClient>,
     binary: DebugAdapterBinary,
-    tmp_breakpoint: Option<SourceBreakpoint>,
+    run_to_target: Option<Arc<SourceBreakpoint>>,
     worktree: WeakEntity<Worktree>,
     executor: BackgroundExecutor,
     is_started: bool,
@@ -238,7 +237,7 @@ impl RunningMode {
         Ok(Self {
             client: Arc::new(client),
             worktree,
-            tmp_breakpoint: None,
+            run_to_target: None,
             binary,
             executor: cx.background_executor().clone(),
             is_started: false,
@@ -251,86 +250,32 @@ impl RunningMode {
         &self.worktree
     }
 
-    fn unset_breakpoints_from_paths(&self, paths: &Vec<Arc<Path>>, cx: &mut App) -> Task<()> {
-        let tasks: Vec<_> = paths
-            .iter()
-            .map(|path| {
-                self.request(dap_command::SetBreakpoints {
-                    source: client_source(path),
-                    source_modified: None,
-                    breakpoints: vec![],
-                })
-            })
-            .collect();
-
-        cx.background_spawn(async move {
-            futures::future::join_all(tasks)
-                .await
-                .iter()
-                .for_each(|res| match res {
-                    Ok(_) => {}
-                    Err(err) => {
-                        log::warn!("Set breakpoints request failed: {}", err);
-                    }
-                });
-        })
-    }
-
-    fn send_breakpoints_from_path(
+    fn replace_breakpoints(
         &self,
-        abs_path: Arc<Path>,
+        path: Arc<Path>,
         reason: BreakpointUpdatedReason,
-        breakpoint_store: &Entity<BreakpointStore>,
+        muted: bool,
+        store: &Entity<BreakpointStore>,
         cx: &mut App,
-    ) -> Task<()> {
-        let breakpoints =
-            breakpoint_store
-                .read(cx)
-                .source_breakpoints_from_path(&abs_path, cx)
-                .into_iter()
-                .filter(|bp| bp.state.is_enabled())
-                .chain(self.tmp_breakpoint.iter().filter_map(|breakpoint| {
-                    breakpoint.path.eq(&abs_path).then(|| breakpoint.clone())
-                }))
-                .map(Into::into)
-                .collect();
-
-        let raw_breakpoints = breakpoint_store
-            .read(cx)
-            .breakpoints_from_path(&abs_path)
-            .into_iter()
-            .filter(|bp| bp.bp.state.is_enabled())
-            .collect::<Vec<_>>();
-
-        let task = self.request(dap_command::SetBreakpoints {
-            source: client_source(&abs_path),
-            source_modified: Some(matches!(reason, BreakpointUpdatedReason::FileSaved)),
-            breakpoints,
-        });
-        let session_id = self.client.id();
-        let breakpoint_store = breakpoint_store.downgrade();
-        cx.spawn(async move |cx| match cx.background_spawn(task).await {
-            Ok(breakpoints) => {
-                let breakpoints =
-                    breakpoints
-                        .into_iter()
-                        .zip(raw_breakpoints)
-                        .filter_map(|(dap_bp, zed_bp)| {
-                            Some((
-                                zed_bp,
-                                BreakpointSessionState {
-                                    id: dap_bp.id?,
-                                    verified: dap_bp.verified,
-                                },
-                            ))
-                        });
-                breakpoint_store
-                    .update(cx, |this, _| {
-                        this.mark_breakpoints_verified(session_id, &abs_path, breakpoints);
-                    })
-                    .ok();
+    ) -> Task<Result<()>> {
+        store.update(cx, |store, cx| {
+            let (submission, mut breakpoints) =
+                store.prepare_submission(self.client.id(), path.clone(), muted, cx);
+            // Mute only applies to project breakpoints. Run to Cursor is
+            // an explicit execution command scoped to this session.
+            if let Some(target) = self
+                .run_to_target
+                .as_ref()
+                .filter(|target| target.path == path)
+            {
+                breakpoints.push(target.as_ref().clone().into());
             }
-            Err(err) => log::warn!("Set breakpoints request failed for path: {}", err),
+            let request = dap_command::SetBreakpoints {
+                source: client_source(&path),
+                source_modified: Some(matches!(reason, BreakpointUpdatedReason::FileSaved)),
+                breakpoints,
+            };
+            store.submit_breakpoints(submission, request, self.client.clone(), cx)
         })
     }
 
@@ -361,73 +306,34 @@ impl RunningMode {
     fn send_source_breakpoints(
         &self,
         ignore_breakpoints: bool,
-        breakpoint_store: &Entity<BreakpointStore>,
-        cx: &App,
+        store: &Entity<BreakpointStore>,
+        cx: &mut App,
     ) -> Task<HashMap<Arc<Path>, anyhow::Error>> {
-        let mut breakpoint_tasks = Vec::new();
-        let breakpoints = breakpoint_store.read(cx).all_source_breakpoints(cx);
-        let mut raw_breakpoints = breakpoint_store.read_with(cx, |this, _| this.all_breakpoints());
-        debug_assert_eq!(raw_breakpoints.len(), breakpoints.len());
-        let session_id = self.client.id();
-        for (path, breakpoints) in breakpoints {
-            let breakpoints = if ignore_breakpoints {
-                vec![]
-            } else {
-                breakpoints
-                    .into_iter()
-                    .filter(|bp| bp.state.is_enabled())
-                    .map(Into::into)
-                    .collect()
-            };
-
-            let raw_breakpoints = raw_breakpoints
-                .remove(&path)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|bp| bp.bp.state.is_enabled());
-            let error_path = path.clone();
-            let send_request = self
-                .request(dap_command::SetBreakpoints {
-                    source: client_source(&path),
-                    source_modified: Some(false),
-                    breakpoints,
-                })
-                .map(|result| result.map_err(move |e| (error_path, e)));
-
-            let task = cx.spawn({
-                let breakpoint_store = breakpoint_store.downgrade();
-                async move |cx| {
-                    let breakpoints = cx.background_spawn(send_request).await?;
-
-                    let breakpoints = breakpoints.into_iter().zip(raw_breakpoints).filter_map(
-                        |(dap_bp, zed_bp)| {
-                            Some((
-                                zed_bp,
-                                BreakpointSessionState {
-                                    id: dap_bp.id?,
-                                    verified: dap_bp.verified,
-                                },
-                            ))
-                        },
-                    );
-                    breakpoint_store
-                        .update(cx, |this, _| {
-                            this.mark_breakpoints_verified(session_id, &path, breakpoints);
-                        })
-                        .ok();
-
-                    Ok(())
-                }
-            });
-            breakpoint_tasks.push(task);
+        let mut paths = store.read(cx).breakpoint_paths();
+        if let Some(target) = &self.run_to_target
+            && !paths.contains(&target.path)
+        {
+            paths.push(target.path.clone());
         }
-
+        let requests = paths
+            .into_iter()
+            .map(|path| {
+                let request = self.replace_breakpoints(
+                    path.clone(),
+                    BreakpointUpdatedReason::Toggled,
+                    ignore_breakpoints,
+                    store,
+                    cx,
+                );
+                async move { request.await.map_err(|error| (path, error)) }
+            })
+            .collect::<Vec<_>>();
         cx.background_spawn(async move {
-            futures::future::join_all(breakpoint_tasks)
+            futures::future::join_all(requests)
                 .await
                 .into_iter()
                 .filter_map(Result::err)
-                .collect::<HashMap<_, _>>()
+                .collect()
         })
     }
 
@@ -480,8 +386,17 @@ impl RunningMode {
                         )
                     })?;
                 initialized_rx.await?;
-                let errors_by_path = cx
-                    .update(|cx| this.send_source_breakpoints(false, &breakpoint_store, cx))
+                let errors_by_path = session
+                    .update(cx, |session, cx| {
+                        let local = session
+                            .breakpoint_adapter()
+                            .context("session closed before breakpoint configuration")?;
+                        anyhow::Ok(local.send_source_breakpoints(
+                            session.ignore_breakpoints,
+                            &breakpoint_store,
+                            cx,
+                        ))
+                    })??
                     .await;
 
                 dap_store.update(cx, |_, cx| {
@@ -937,26 +852,33 @@ impl Session {
         cx: &mut App,
     ) -> Entity<Self> {
         cx.new::<Self>(|cx| {
-            cx.subscribe(&breakpoint_store, |this, store, event, cx| match event {
-                BreakpointStoreEvent::BreakpointsUpdated(path, reason) => {
-                    if let Some(local) = (!this.ignore_breakpoints)
-                        .then(|| this.as_running_mut())
-                        .flatten()
-                    {
-                        local
-                            .send_breakpoints_from_path(path.clone(), *reason, &store, cx)
-                            .detach();
-                    };
+            cx.subscribe(&breakpoint_store, |this, store, event, cx| {
+                let Some(local) = this.breakpoint_adapter() else {
+                    return;
+                };
+                if this.ignore_breakpoints {
+                    return;
                 }
-                BreakpointStoreEvent::BreakpointsCleared(paths) => {
-                    if let Some(local) = (!this.ignore_breakpoints)
-                        .then(|| this.as_running_mut())
-                        .flatten()
-                    {
-                        local.unset_breakpoints_from_paths(paths, cx).detach();
+                let mut send = |path: &Arc<Path>, reason| {
+                    local
+                        .replace_breakpoints(
+                            path.clone(),
+                            reason,
+                            this.ignore_breakpoints,
+                            &store,
+                            cx,
+                        )
+                        .detach_and_log_err(cx);
+                };
+                match event {
+                    BreakpointStoreEvent::BreakpointsUpdated(path, reason) => send(path, *reason),
+                    BreakpointStoreEvent::BreakpointsCleared(paths) => {
+                        for path in paths {
+                            send(path, BreakpointUpdatedReason::Toggled);
+                        }
                     }
+                    BreakpointStoreEvent::SetDebugLine | BreakpointStoreEvent::ClearDebugLines => {}
                 }
-                BreakpointStoreEvent::SetDebugLine | BreakpointStoreEvent::ClearDebugLines => {}
             })
             .detach();
 
@@ -1349,6 +1271,7 @@ impl Session {
             return;
         }
         if self.process_exit.is_none() {
+            self.forget_breakpoint_session(cx);
             self.active_snapshot.thread_states.exit_all_threads();
             self.clear_active_debug_line(cx);
             self.requests.clear();
@@ -1401,6 +1324,7 @@ impl Session {
             return;
         }
         self.restart_revoked = true;
+        self.forget_breakpoint_session(cx);
         self.restart_task = None;
         self.data_breakpoint_update = None;
         self.data_breakpoints.clear();
@@ -1734,41 +1658,96 @@ impl Session {
         }
     }
 
+    fn breakpoint_adapter(&self) -> Option<&RunningMode> {
+        if self.restart_revoked || self.is_terminated() || self.process_exited() {
+            return None;
+        }
+        self.as_running()
+    }
+
+    fn forget_breakpoint_session(&mut self, cx: &mut Context<Self>) {
+        if let Some(local) = self.as_running_mut() {
+            local.run_to_target = None;
+        }
+        self.breakpoint_store
+            .update(cx, |store, cx| store.forget_session(self.id, cx));
+    }
+
+    fn clear_run_to_position(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .as_running_mut()
+            .and_then(|local| local.run_to_target.take())
+        else {
+            return;
+        };
+        if let Some(local) = self.breakpoint_adapter() {
+            local
+                .replace_breakpoints(
+                    target.path.clone(),
+                    BreakpointUpdatedReason::Toggled,
+                    self.ignore_breakpoints,
+                    &self.breakpoint_store,
+                    cx,
+                )
+                .detach_and_log_err(cx);
+        }
+    }
+
     pub fn run_to_position(
         &mut self,
         breakpoint: SourceBreakpoint,
         active_thread_id: ThreadId,
         cx: &mut Context<Self>,
     ) {
-        match &mut self.state {
-            SessionState::Running(local_mode) => {
-                if !matches!(
-                    self.active_snapshot
-                        .thread_states
-                        .thread_state(active_thread_id),
-                    Some(ThreadStatus::Stopped)
-                ) {
-                    return;
-                };
-                let path = breakpoint.path.clone();
-                local_mode.tmp_breakpoint = Some(breakpoint);
-                let task = local_mode.send_breakpoints_from_path(
-                    path,
-                    BreakpointUpdatedReason::Toggled,
-                    &self.breakpoint_store,
-                    cx,
-                );
-
-                cx.spawn(async move |this, cx| {
-                    task.await;
-                    this.update(cx, |this, cx| {
-                        this.continue_program(active_thread_id, cx);
-                    })
-                })
-                .detach();
-            }
-            SessionState::Booting(_) => {}
+        if self.breakpoint_adapter().is_none()
+            || self.selected_snapshot_index.is_some()
+            || self
+                .active_snapshot
+                .thread_states
+                .thread_state(active_thread_id)
+                != Some(ThreadStatus::Stopped)
+        {
+            return;
         }
+        let SessionState::Running(local) = &mut self.state else {
+            return;
+        };
+        if local.run_to_target.is_some() {
+            return;
+        }
+        let generation = self.pause_generation;
+        // A different pause can request the very same location while this
+        // request is in flight. Compare invocation identity, not coordinates.
+        let breakpoint = Arc::new(breakpoint);
+        local.run_to_target = Some(breakpoint.clone());
+        let task = local.replace_breakpoints(
+            breakpoint.path.clone(),
+            BreakpointUpdatedReason::Toggled,
+            self.ignore_breakpoints,
+            &self.breakpoint_store,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                if this
+                    .breakpoint_adapter()
+                    .and_then(|local| local.run_to_target.as_ref())
+                    .is_none_or(|target| !Arc::ptr_eq(target, &breakpoint))
+                {
+                    return;
+                }
+                if let Err(error) = result {
+                    this.clear_run_to_position(cx);
+                    this.append_console_output([format!("Run to Cursor failed: {error}\n")], cx);
+                } else if this.pause_generation == generation {
+                    this.continue_program(active_thread_id, cx);
+                } else {
+                    this.clear_run_to_position(cx);
+                }
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     pub fn has_new_output(&self, last_update: OutputToken) -> bool {
@@ -1897,22 +1876,7 @@ impl Session {
         self.active_snapshot.pause_reason = Some(event.reason.clone());
 
         self.state.stopped();
-        // todo(debugger): Find a clean way to get around the clone
-        let breakpoint_store = self.breakpoint_store.clone();
-        if let Some((local, path)) = self.as_running_mut().and_then(|local| {
-            let breakpoint = local.tmp_breakpoint.take()?;
-            let path = breakpoint.path;
-            Some((local, path))
-        }) {
-            local
-                .send_breakpoints_from_path(
-                    path,
-                    BreakpointUpdatedReason::Toggled,
-                    &breakpoint_store,
-                    cx,
-                )
-                .detach();
-        };
+        self.clear_run_to_position(cx);
 
         if event.all_threads_stopped.unwrap_or_default() || event.thread_id.is_none() {
             self.active_snapshot.thread_states.stop_all_threads();
@@ -2030,9 +1994,19 @@ impl Session {
                 cx.emit(SessionEvent::ConsoleOutput);
                 cx.notify();
             }
-            Events::Breakpoint(event) => self.breakpoint_store.update(cx, |store, _| {
-                store.update_session_breakpoint(self.session_id(), event.reason, event.breakpoint);
-            }),
+            Events::Breakpoint(event) => {
+                if self.breakpoint_adapter().is_none() || self.ignore_breakpoints {
+                    return;
+                }
+                self.breakpoint_store.update(cx, |store, cx| {
+                    store.update_session_breakpoint(
+                        self.session_id(),
+                        event.reason,
+                        event.breakpoint,
+                        cx,
+                    );
+                })
+            }
             Events::Module(event) => {
                 match event.reason {
                     dap::ModuleEventReason::New => {
@@ -2495,11 +2469,10 @@ impl Session {
 
         self.ignore_breakpoints = ignore;
 
-        if let Some(local) = self.as_running() {
+        if let Some(local) = self.breakpoint_adapter() {
             local.send_source_breakpoints(ignore, &self.breakpoint_store, cx)
         } else {
-            // todo(debugger): We need to propagate this change to downstream sessions and send a message to upstream sessions
-            unimplemented!()
+            Task::ready(HashMap::default())
         }
     }
 
@@ -2912,6 +2885,7 @@ impl Session {
 
         self.invalidate_step_selection(cx);
         self.end_reason = Some(reason);
+        self.forget_breakpoint_session(cx);
         self.data_breakpoint_update = None;
         self.active_snapshot.thread_states.exit_all_threads();
         cx.notify();

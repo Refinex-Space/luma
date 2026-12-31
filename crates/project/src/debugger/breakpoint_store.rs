@@ -17,11 +17,12 @@ use rpc::{
 };
 use std::{hash::Hash, ops::Range, path::Path, sync::Arc};
 use text::{Bias, Point, PointUtf16, Unclipped};
-use util::maybe;
 
 use crate::{ProjectPath, buffer_store::BufferStore, worktree_store::WorktreeStore};
 
 use super::session::ThreadId;
+
+mod delivery;
 
 mod breakpoints_in_file {
     use collections::HashMap;
@@ -38,6 +39,7 @@ mod breakpoints_in_file {
     /// A breakpoint with per-session data about it's state (as seen by the Debug Adapter).
     #[derive(Clone, Debug)]
     pub struct StatefulBreakpoint {
+        pub(super) identity: Arc<()>,
         pub bp: BreakpointWithPosition,
         pub session_state: HashMap<SessionId, BreakpointSessionState>,
     }
@@ -45,10 +47,18 @@ mod breakpoints_in_file {
     impl StatefulBreakpoint {
         pub(super) fn new(bp: BreakpointWithPosition) -> Self {
             Self {
+                identity: Arc::new(()),
                 bp,
                 session_state: Default::default(),
             }
         }
+        pub(super) fn edit_properties(&mut self) -> &mut Breakpoint {
+            // Reinstalling on the same line can reuse the old adapter ID.
+            // Keep unchanged siblings eligible for later verification events.
+            self.identity = Arc::new(());
+            &mut self.bp.bp
+        }
+
         pub(super) fn position(&self) -> &text::Anchor {
             &self.bp.position
         }
@@ -57,22 +67,42 @@ mod breakpoints_in_file {
     #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
     pub struct BreakpointSessionState {
         /// Session-specific identifier for the breakpoint, as assigned by Debug Adapter.
-        pub id: u64,
+        pub id: Option<u64>,
         pub verified: bool,
+        /// Actual zero-based line reported by the adapter, which may have
+        /// relocated a breakpoint to another executable line.
+        pub row: Option<u32>,
     }
     #[derive(Clone)]
     pub(super) struct BreakpointsInFile {
         pub(super) buffer: Entity<Buffer>,
         // TODO: This is.. less than ideal, as it's O(n) and does not return entries in order. We'll have to change TreeMap to support passing in the context for comparisons
         pub(super) breakpoints: Vec<StatefulBreakpoint>,
+        pub(super) submissions: HashMap<SessionId, Arc<()>>,
         _subscription: Arc<Subscription>,
     }
 
     impl BreakpointsInFile {
+        pub(super) fn invalidate(&mut self) {
+            self.submissions.clear();
+            for entry in &mut self.breakpoints {
+                entry.session_state.clear();
+            }
+        }
+
         pub(super) fn new(buffer: Entity<Buffer>, cx: &mut Context<BreakpointStore>) -> Self {
             let subscription = Arc::from(cx.subscribe(
                 &buffer,
                 |breakpoint_store, buffer, event, cx| match event {
+                    BufferEvent::Edited { .. } => {
+                        if let Some(path) = BreakpointStore::abs_path_from_buffer(&buffer, cx)
+                            && let Some(file) = breakpoint_store.breakpoints.get_mut(&path)
+                            && file.buffer == buffer
+                        {
+                            file.invalidate();
+                            cx.notify();
+                        }
+                    }
                     BufferEvent::Saved => {
                         if let Some(abs_path) = BreakpointStore::abs_path_from_buffer(&buffer, cx) {
                             cx.emit(BreakpointStoreEvent::BreakpointsUpdated(
@@ -82,39 +112,7 @@ mod breakpoints_in_file {
                         }
                     }
                     BufferEvent::FileHandleChanged => {
-                        let entity_id = buffer.entity_id();
-
-                        if buffer.read(cx).file().is_none_or(|f| f.disk_state().is_deleted()) {
-                            breakpoint_store.breakpoints.retain(|_, breakpoints_in_file| {
-                                breakpoints_in_file.buffer.entity_id() != entity_id
-                            });
-
-                            cx.notify();
-                            return;
-                        }
-
-                        if let Some(abs_path) = BreakpointStore::abs_path_from_buffer(&buffer, cx) {
-                            if breakpoint_store.breakpoints.contains_key(&abs_path) {
-                                return;
-                            }
-
-                            if let Some(old_path) = breakpoint_store
-                                .breakpoints
-                                .iter()
-                                .find(|(_, in_file)| in_file.buffer.entity_id() == entity_id)
-                                .map(|values| values.0)
-                                .cloned()
-                            {
-                                let Some(breakpoints_in_file) =
-                                    breakpoint_store.breakpoints.remove(&old_path) else {
-                                        log::error!("Couldn't get breakpoints in file from old path during buffer rename handling");
-                                        return;
-                                    };
-
-                                breakpoint_store.breakpoints.insert(abs_path, breakpoints_in_file);
-                                cx.notify();
-                            }
-                        }
+                        breakpoint_store.file_handle_changed(&buffer, cx);
                     }
                     _ => {}
                 },
@@ -123,6 +121,7 @@ mod breakpoints_in_file {
             BreakpointsInFile {
                 buffer,
                 breakpoints: Vec::new(),
+                submissions: HashMap::default(),
                 _subscription: subscription,
             }
         }
@@ -154,6 +153,7 @@ pub struct BreakpointStore {
     buffer_store: Entity<BufferStore>,
     worktree_store: Entity<WorktreeStore>,
     breakpoints: BTreeMap<Arc<Path>, BreakpointsInFile>,
+    adapters: HashMap<SessionId, delivery::AdapterState>,
     downstream_client: Option<(AnyProtoClient, u64)>,
     active_stack_frame: Option<ActiveStackFrame>,
     active_debug_line_pane_id: Option<EntityId>,
@@ -169,6 +169,7 @@ impl BreakpointStore {
     pub fn local(worktree_store: Entity<WorktreeStore>, buffer_store: Entity<BufferStore>) -> Self {
         BreakpointStore {
             breakpoints: BTreeMap::new(),
+            adapters: HashMap::default(),
             mode: BreakpointStoreMode::Local,
             buffer_store,
             worktree_store,
@@ -186,6 +187,7 @@ impl BreakpointStore {
     ) -> Self {
         BreakpointStore {
             breakpoints: BTreeMap::new(),
+            adapters: HashMap::default(),
             mode: BreakpointStoreMode::Remote(RemoteBreakpointStore {
                 upstream_client,
                 upstream_project_id,
@@ -248,8 +250,9 @@ impl BreakpointStore {
                         .iter()
                         .map(|(session_id, state)| {
                             let state = BreakpointSessionState {
-                                id: state.id,
+                                id: Some(state.id),
                                 verified: state.verified,
+                                row: None,
                             };
                             (SessionId::from_proto(*session_id), state)
                         })
@@ -260,7 +263,10 @@ impl BreakpointStore {
                         bp: breakpoint,
                     };
 
-                    Some(StatefulBreakpoint { bp, session_state })
+                    Some(StatefulBreakpoint {
+                        session_state,
+                        ..StatefulBreakpoint::new(bp)
+                    })
                 })
                 .collect();
 
@@ -336,67 +342,54 @@ impl BreakpointStore {
         }
     }
 
-    pub(crate) fn update_session_breakpoint(
-        &mut self,
-        session_id: SessionId,
-        _: dap::BreakpointEventReason,
-        breakpoint: dap::Breakpoint,
-    ) {
-        maybe!({
-            let event_id = breakpoint.id?;
-
-            let state = self
-                .breakpoints
-                .values_mut()
-                .find_map(|breakpoints_in_file| {
-                    breakpoints_in_file
-                        .breakpoints
-                        .iter_mut()
-                        .find_map(|state| {
-                            let state = state.session_state.get_mut(&session_id)?;
-
-                            if state.id == event_id {
-                                Some(state)
-                            } else {
-                                None
-                            }
-                        })
-                })?;
-
-            state.verified = breakpoint.verified;
-            Some(())
-        });
-    }
-
-    pub(super) fn mark_breakpoints_verified(
-        &mut self,
-        session_id: SessionId,
-        abs_path: &Path,
-
-        it: impl Iterator<Item = (BreakpointWithPosition, BreakpointSessionState)>,
-    ) {
-        maybe!({
-            let breakpoints = self.breakpoints.get_mut(abs_path)?;
-            for (breakpoint, state) in it {
-                if let Some(to_update) = breakpoints
-                    .breakpoints
-                    .iter_mut()
-                    .find(|bp| *bp.position() == breakpoint.position)
-                {
-                    to_update
-                        .session_state
-                        .entry(session_id)
-                        .insert_entry(state);
-                }
-            }
-            Some(())
-        });
-    }
-
     pub fn abs_path_from_buffer(buffer: &Entity<Buffer>, cx: &App) -> Option<Arc<Path>> {
         worktree::File::from_dyn(buffer.read(cx).file())
             .map(|file| file.worktree.read(cx).absolutize(&file.path))
             .map(Arc::<Path>::from)
+    }
+
+    fn file_handle_changed(&mut self, buffer: &Entity<Buffer>, cx: &mut Context<Self>) {
+        let new_path = Self::abs_path_from_buffer(buffer, cx).filter(|_| {
+            buffer
+                .read(cx)
+                .file()
+                .is_some_and(|file| !file.disk_state().is_deleted())
+        });
+        if new_path.as_ref().is_some_and(|path| {
+            self.breakpoints
+                .get(path)
+                .is_some_and(|file| file.buffer == *buffer)
+        }) {
+            return;
+        }
+        let Some(old_path) = self
+            .breakpoints
+            .iter()
+            .find(|(_, file)| file.buffer == *buffer)
+            .map(|(path, _)| path.clone())
+        else {
+            return;
+        };
+        let Some(mut file) = self.breakpoints.remove(&old_path) else {
+            return;
+        };
+        // DAP replaces all breakpoints for one source. A rename therefore
+        // needs an empty replacement for the old path as well as the new set.
+        cx.emit(BreakpointStoreEvent::BreakpointsUpdated(
+            old_path,
+            BreakpointUpdatedReason::Toggled,
+        ));
+        if let Some(path) = new_path
+            && !self.breakpoints.contains_key(&path)
+        {
+            file.invalidate();
+            self.breakpoints.insert(path.clone(), file);
+            cx.emit(BreakpointStoreEvent::BreakpointsUpdated(
+                path,
+                BreakpointUpdatedReason::Toggled,
+            ));
+        }
+        cx.notify();
     }
 
     pub fn toggle_breakpoint(
@@ -428,6 +421,7 @@ impl BreakpointStore {
                     let new_position = PointUtf16::new(old_position.row, 0);
                     let new_position =
                         new_snapshot.clip_point_utf16(Unclipped(new_position), Bias::Left);
+                    breakpoint.identity = Arc::new(());
                     breakpoint.bp.position = new_snapshot.anchor_after(new_position);
                     breakpoint
                 })
@@ -455,7 +449,7 @@ impl BreakpointStore {
                     .iter_mut()
                     .find(|value| breakpoint == value.bp)
                 {
-                    let bp = &mut bp.bp.bp;
+                    let bp = bp.edit_properties();
                     if bp.is_enabled() {
                         bp.state = BreakpointState::Disabled;
                     } else {
@@ -472,7 +466,7 @@ impl BreakpointStore {
                 if !log_message.is_empty() {
                     let found_bp = breakpoint_set.breakpoints.iter_mut().find_map(|bp| {
                         if breakpoint.position == *bp.position() {
-                            Some(&mut bp.bp.bp)
+                            Some(bp.edit_properties())
                         } else {
                             None
                         }
@@ -504,7 +498,7 @@ impl BreakpointStore {
                 if !hit_condition.is_empty() {
                     let found_bp = breakpoint_set.breakpoints.iter_mut().find_map(|other| {
                         if breakpoint.position == *other.position() {
-                            Some(&mut other.bp.bp)
+                            Some(other.edit_properties())
                         } else {
                             None
                         }
@@ -536,7 +530,7 @@ impl BreakpointStore {
                 if !condition.is_empty() {
                     let found_bp = breakpoint_set.breakpoints.iter_mut().find_map(|other| {
                         if breakpoint.position == *other.position() {
-                            Some(&mut other.bp.bp)
+                            Some(other.edit_properties())
                         } else {
                             None
                         }
@@ -566,6 +560,7 @@ impl BreakpointStore {
             }
         }
 
+        breakpoint_set.invalidate();
         if breakpoint_set.breakpoints.is_empty() {
             self.breakpoints.remove(&abs_path);
         }
@@ -890,7 +885,6 @@ impl BreakpointStore {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn breakpoint_paths(&self) -> Vec<Arc<Path>> {
         self.breakpoints.keys().cloned().collect()
     }
@@ -996,14 +990,14 @@ impl Breakpoint {
                 .map(|s| String::from(s.as_ref())),
             session_state: session_states
                 .iter()
-                .map(|(session_id, state)| {
-                    (
+                .filter_map(|(session_id, state)| {
+                    Some((
                         session_id.to_proto(),
                         proto::BreakpointSessionState {
-                            id: state.id,
+                            id: state.id?,
                             verified: state.verified,
                         },
-                    )
+                    ))
                 })
                 .collect(),
         })
@@ -1059,3 +1053,6 @@ impl From<SourceBreakpoint> for dap::SourceBreakpoint {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
