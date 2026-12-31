@@ -364,24 +364,26 @@ impl EditorconfigStore {
         }
 
         if let Some(state) = state {
-            let mut internal_configs: SmallVec<[&Editorconfig; 8]> = SmallVec::new();
+            let mut internal_configs: SmallVec<[(&Editorconfig, &Path); 8]> = SmallVec::new();
 
             for ancestor in for_path.ancestors() {
                 if let Some((_, parsed)) = state.internal_configs.get(ancestor) {
                     let config = parsed.as_ref()?;
-                    internal_configs.push(config);
+                    // Globs with a slash are relative to the declaring .editorconfig.
+                    let relative_path = std_path.strip_prefix(ancestor.as_std_path()).ok()?;
+                    internal_configs.push((config, relative_path));
                     if config.is_root {
                         break;
                     }
                 }
             }
 
-            for config in internal_configs.into_iter().rev() {
+            for (config, relative_path) in internal_configs.into_iter().rev() {
                 if config.is_root {
                     properties = EditorconfigProperties::new();
                 }
                 for section in &config.sections {
-                    apply_relevant_properties(section, std_path, &mut properties);
+                    apply_relevant_properties(section, relative_path, &mut properties);
                 }
             }
         }
@@ -407,6 +409,8 @@ fn apply_relevant_properties(
         MaxLineLen::key(),
         FinalNewline::key(),
         TrimTrailingWs::key(),
+        "ij_java_brace_style",
+        "ij_brace_style",
     ];
     for (key, value) in section.props().iter() {
         if relevant_keys.contains(&key) {
@@ -516,6 +520,86 @@ mod tests {
         assert_eq!(
             properties.get::<IndentSize>().ok(),
             Some(IndentSize::Value(4))
+        );
+    }
+
+    #[test]
+    fn java_brace_preferences_follow_editorconfig_scope_and_unset() {
+        let mut store = EditorconfigStore::default();
+        let worktree = WorktreeId::from_usize(3);
+        let child =
+            LocalSettingsPath::InWorktree(RelPath::from_unix_str("src").expect("src").into());
+        store.set_configs(
+            worktree,
+            LocalSettingsPath::InWorktree(RelPath::empty().into()),
+            Some("root=true\n[*.java]\nij_java_brace_style=next_line\nij_unknown_property=custom\n"),
+        ).expect("Java style");
+        store
+            .set_configs(
+                worktree,
+                child.clone(),
+                Some("[*.java]\nij_java_brace_style=gnu\nij_brace_style=end_of_line\n"),
+            )
+            .expect("nested style");
+        let value = |store: &EditorconfigStore, path: &str, key: &str| {
+            let properties =
+                store.properties(worktree, RelPath::from_unix_str(path).expect("file"))?;
+            properties
+                .get_raw_for_key(key)
+                .filter_unset()
+                .into_option()
+                .map(str::to_owned)
+        };
+        let key = "ij_java_brace_style";
+        assert_eq!(
+            value(&store, "Root.java", key).as_deref(),
+            Some("next_line")
+        );
+        assert_eq!(value(&store, "src/Child.java", key).as_deref(), Some("gnu"));
+        assert_eq!(
+            value(&store, "src/Child.java", "ij_brace_style").as_deref(),
+            Some("end_of_line")
+        );
+        assert_eq!(value(&store, "src/Child.rs", key), None);
+        assert_eq!(value(&store, "src/Child.java", "ij_unknown_property"), None);
+        store
+            .set_configs(
+                worktree,
+                child,
+                Some("[*.java]\nij_java_brace_style=unset\n"),
+            )
+            .expect("remove override");
+        assert_eq!(value(&store, "src/Child.java", key), None);
+    }
+
+    #[test]
+    fn editorconfig_patterns_are_relative_to_their_declaring_directory() {
+        let mut store = EditorconfigStore::default();
+        let tree = WorktreeId::from_usize(4);
+        store.set_configs(
+            tree,LocalSettingsPath::InWorktree(RelPath::from_unix_str("src").expect("directory").into()),
+            Some("root = true\n[main/*.java]\nij_java_brace_style = gnu\nindent_size = 2\n[/test/*.java]\nij_java_brace_style = next_line\n"),
+        ).expect("folder style");
+        let property = |tree, name: &str| {
+            store
+                .properties(tree, RelPath::from_unix_str(name).expect("relative path"))
+                .and_then(|properties| {
+                    properties
+                        .get_raw_for_key("ij_java_brace_style")
+                        .into_option()
+                        .map(str::to_owned)
+                })
+        };
+        assert_eq!(property(tree, "src/main/Foo.java").as_deref(), Some("gnu"));
+        assert_eq!(
+            property(tree, "src/test/Foo.java").as_deref(),
+            Some("next_line")
+        );
+        assert_eq!(property(tree, "src/other/main/Foo.java"), None);
+        assert_eq!(property(tree, "main/Foo.java"), None);
+        assert_eq!(
+            property(WorktreeId::from_usize(5), "src/main/Foo.java"),
+            None
         );
     }
 

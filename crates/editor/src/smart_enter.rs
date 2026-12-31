@@ -1,6 +1,7 @@
 use crate::{
     Editor,
     actions::{CompleteStatement, NewlineBelow},
+    java_braces::BlockLayout,
 };
 use gpui::{App, Context, Window};
 use language::{BufferSnapshot, Grammar, HighlightSource, Node, ParseStatus, Point};
@@ -153,8 +154,10 @@ fn complete(buffer: &BufferSnapshot, caret: Point, cx: &App) -> Option<Insertion
     let grammar = language.grammar()?;
     if block {
         let padding = line.get(..indent)?;
-        if name == "Java"
-            && let Some(insertion) = empty_condition(token.kind(), &code, end, padding)
+        let layout = (name == "Java" && !already_empty)
+            .then(|| BlockLayout::new(buffer, begin, padding, false, cx));
+        if let Some(layout) = &layout
+            && let Some(insertion) = empty_condition(token.kind(), &code, end, layout)
         {
             return Some(insertion);
         }
@@ -166,15 +169,25 @@ fn complete(buffer: &BufferSnapshot, caret: Point, cx: &App) -> Option<Insertion
         if !is_statement(grammar, name, &candidate, kind) {
             return None;
         }
-        if !already_empty {
-            text.push_str(" {");
+        if let Some(layout) = &layout {
+            text.push_str(&layout.opening);
+            text.push('\n');
+            text.push_str(&layout.body_indent);
+        } else {
+            if !already_empty {
+                text.push_str(" {");
+            }
+            text.push('\n');
+            text.push_str(padding);
+            text.extend(buffer.language_indent_size_at(caret, cx).chars());
         }
-        text.push('\n');
-        text.push_str(padding);
-        text.extend(buffer.language_indent_size_at(caret, cx).chars());
         let caret = target + text.len();
         text.push('\n');
-        text.push_str(padding);
+        text.push_str(
+            layout
+                .as_ref()
+                .map_or(padding, |layout| layout.closing_indent.as_str()),
+        );
         if !already_empty {
             text.push('}');
         }
@@ -284,7 +297,12 @@ fn allows_empty_return(token: Node<'_>) -> bool {
     false
 }
 
-fn empty_condition(keyword: &str, code: &str, end: usize, padding: &str) -> Option<Insertion> {
+fn empty_condition(
+    keyword: &str,
+    code: &str,
+    end: usize,
+    layout: &BlockLayout,
+) -> Option<Insertion> {
     if !matches!(keyword, "if" | "while") {
         return None;
     }
@@ -298,7 +316,7 @@ fn empty_condition(keyword: &str, code: &str, end: usize, padding: &str) -> Opti
     };
     Some(Insertion {
         offset: end,
-        text: format!("{closing} {{\n{padding}}}"),
+        text: format!("{closing}{}\n{}}}", layout.opening, layout.closing_indent),
         caret,
     })
 }

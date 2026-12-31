@@ -509,6 +509,8 @@ MoveProjectDown	下移项目
 MoveProjectToNewWindow	将项目移到新窗口
 MoveProjectUp	上移项目
 MoveRight	右移
+MoveStatementDown	向下移动语句
+MoveStatementUp	向上移动语句
 MoveTabToNewWindow	将标签页移到新窗口
 MoveToBeginning	移到开头
 MoveToBeginningOfLine	移到行首

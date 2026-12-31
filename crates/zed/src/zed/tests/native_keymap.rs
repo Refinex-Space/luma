@@ -55,6 +55,38 @@ fn commands(keymap: &gpui::Keymap, key: &str, context: &str, cx: &App) -> Vec<St
 const FULL_EDITOR: &str = "Workspace > Pane > Editor mode=full";
 
 #[gpui::test]
+fn native_keymap_move_statement_preserves_line_and_excerpt_shortcuts(cx: &mut TestAppContext) {
+    let _app = init_keymap_test(cx);
+    cx.update(|cx| {
+        for platform in ["macos", "windows", "linux"] {
+            let keymap = platform_keymap(platform, cx);
+            let modifier = if platform == "macos" { "cmd" } else { "ctrl" };
+            let source = format!("{FULL_EDITOR} extension=java");
+            for (arrow, suffix) in [("up", "Up"), ("down", "Down")] {
+                let key = format!("{modifier}-shift-{arrow}");
+                let action = format!("editor::MoveStatement{suffix}");
+                assert_eq!(
+                    commands(&keymap, &key, &source, cx).first(),
+                    Some(&action),
+                    "{platform} {key}"
+                );
+                for other in [
+                    "Workspace > Picker > Editor mode=single_line",
+                    "Workspace > Pane > Editor mode=full multibuffer",
+                    "Workspace > ProjectSearchBar > Editor mode=single_line",
+                ] {
+                    assert!(!commands(&keymap, &key, other, cx).contains(&action));
+                }
+                assert_eq!(
+                    commands(&keymap, &format!("alt-shift-{arrow}"), &source, cx).first(),
+                    Some(&format!("editor::MoveLine{suffix}"))
+                );
+            }
+        }
+    });
+}
+
+#[gpui::test]
 fn native_keymap_toggle_case_uses_the_platform_modifier_only_in_editors(cx: &mut TestAppContext) {
     let _app = init_keymap_test(cx);
     cx.update(|cx| {
@@ -793,6 +825,15 @@ fn assert_native_menu_bindings(cx: &mut App) {
             ),
             ("Navigate", "Next Problem", "f2", "f2"),
             ("Code", "Show Context Actions", "alt-enter", "alt-enter"),
+            ("Code", "Move Statement Up", "cmd-shift-up", "ctrl-shift-up"),
+            (
+                "Code",
+                "Move Statement Down",
+                "cmd-shift-down",
+                "ctrl-shift-down",
+            ),
+            ("Code", "Move Line Up", "alt-shift-up", "alt-shift-up"),
+            ("Code", "Move Line Down", "alt-shift-down", "alt-shift-down"),
             ("Code", "Basic Completion", "ctrl-space", "ctrl-space"),
             (
                 "Code",

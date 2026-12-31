@@ -183,6 +183,13 @@
     },
   },
   {
+    "context": "Editor && mode == full && !multibuffer",
+    "bindings": {
+      "ctrl-shift-up": "editor::MoveStatementUp",
+      "ctrl-shift-down": "editor::MoveStatementDown"
+    }
+  },
+  {
     "context": "Editor && mode == full && (extension == java || extension == xml || extension == yaml || extension == yml || extension == properties)",
     "bindings": {
       "ctrl-alt-home": "java::GoToRelated"

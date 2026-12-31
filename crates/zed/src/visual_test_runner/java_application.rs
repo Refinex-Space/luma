@@ -1,3 +1,5 @@
+#[path = "java_application/editing.rs"]
+mod editing;
 #[path = "java_application/hierarchy.rs"]
 mod hierarchy;
 #[path = "java_application/journey.rs"]
@@ -520,6 +522,7 @@ pub(super) fn preview(
     });
     let services = spec["services"].as_str();
     let hierarchy = spec["hierarchy"] == true;
+    let editing = spec["editing"] == true;
     if let Some(mode) = services {
         ensure!(matches!(mode, "ready" | "missing"));
         config["jdk"]["projects"][root.to_str().context("root")?]["spring"] = spec["other"].clone();
@@ -566,7 +569,7 @@ pub(super) fn preview(
         }
         Ok(())
     })?;
-    if hierarchy {
+    if hierarchy || editing {
         cx.update(call_hierarchy::init);
         app.languages.add(completion::java()?);
     } else {
@@ -681,7 +684,9 @@ pub(super) fn preview(
             .read(cx)
             .language_server_for_id(version.server))
     })?;
-    let result = if hierarchy {
+    let result = if editing {
+        scene.editing(root, cx)
+    } else if hierarchy {
         scene.hierarchy(root, cx)
     } else if spec["junit"] == true {
         scene.junit(root, cx)

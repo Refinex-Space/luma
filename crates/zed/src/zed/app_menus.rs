@@ -284,8 +284,6 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     editor::actions::SelectAllMatches,
                 ),
                 MenuItem::separator(),
-                MenuItem::action(ui::t("Move Line Up"), editor::actions::MoveLineUp),
-                MenuItem::action(ui::t("Move Line Down"), editor::actions::MoveLineDown),
                 MenuItem::action(
                     ui::t("Duplicate Selection"),
                     editor::actions::DuplicateSelection,
@@ -386,6 +384,15 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action(ui::t("Reformat Code"), editor::actions::Format),
                 MenuItem::action(ui::t("Optimize Imports"), editor::actions::OrganizeImports),
+                MenuItem::separator(),
+                MenuItem::action(
+                    ui::t("Move Statement Down"),
+                    editor::actions::MoveStatementDown,
+                ),
+                MenuItem::action(ui::t("Move Statement Up"), editor::actions::MoveStatementUp),
+                MenuItem::action(ui::t("Move Line Down"), editor::actions::MoveLineDown),
+                MenuItem::action(ui::t("Move Line Up"), editor::actions::MoveLineUp),
+                MenuItem::separator(),
                 MenuItem::action(
                     ui::t("Toggle Line Comment"),
                     editor::actions::ToggleComments::default(),

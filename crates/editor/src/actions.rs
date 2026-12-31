@@ -804,6 +804,10 @@ actions!(
         MoveLineDown,
         /// Moves the current line up.
         MoveLineUp,
+        /// Moves complete statements or declarations down, preserving their structure.
+        MoveStatementDown,
+        /// Moves complete statements or declarations up, preserving their structure.
+        MoveStatementUp,
         /// Moves cursor right.
         MoveRight,
         /// Moves cursor to the beginning of the document.

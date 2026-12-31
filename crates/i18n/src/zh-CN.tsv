@@ -2730,6 +2730,8 @@ Move Column Right	右移列
 Move Down	下移
 Move Line Down	向下移动行
 Move Line Up	向上移动行
+Move Statement Down	向下移动语句
+Move Statement Up	向上移动语句
 Move Luma to Applications?	将 Luma 移至“应用程序”？
 Move Path	移动路径
 Move Row Down	下移行
