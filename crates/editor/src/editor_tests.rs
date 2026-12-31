@@ -9875,6 +9875,18 @@ async fn test_toggle_case_preserves_java_escapes_only_inside_literals(cx: &mut T
             r#"class A { String s = "\uu00«af mix\u00ˇ»af"; }"#,
             r#"class A { String s = "\uu00«af MIX\u00ˇ»af"; }"#,
         ),
+        (
+            r#"class A { int «\u0061countˇ»; } // «\u00AF abcˇ»"#,
+            r#"class A { int «\u0061COUNTˇ»; } // «\u00AF ABCˇ»"#,
+        ),
+        (
+            r#"class A { String s = "«a\u005cntextˇ»"; }"#,
+            r#"class A { String s = "«A\u005cnTEXTˇ»"; }"#,
+        ),
+        (
+            r#"class A { String s = "\u005c«ntextˇ»"; }"#,
+            r#"class A { String s = "\u005c«nTEXTˇ»"; }"#,
+        ),
     ] {
         cx.set_state(before);
         cx.run_until_parked();

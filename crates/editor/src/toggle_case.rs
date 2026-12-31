@@ -99,21 +99,27 @@ fn protected_escapes(
         let token = document.syntax_ancestor(at..at);
         let mut ancestors = std::iter::successors(token, |node| node.parent());
         let span = if java {
-            // Orchard represents a Java literal as one token. While the grammar
-            // loads, preserve a plausible escape rather than corrupting source.
-            if token.is_some()
+            let Some(end) = java_escape_end(document, at) else {
+                continue;
+            };
+            // Java translates Unicode escapes before tokenizing even comments
+            // and identifiers. Some grammars reject a repeated 'u' in a valid
+            // escape, so only the two-character escapes require a literal.
+            if end - at == 2
+                && token.is_some()
                 && !ancestors.any(|node| {
-                    matches!(
-                        node.kind(),
-                        "string_literal" | "character_literal" | "text_block" | "escape_sequence"
-                    )
+                    node.is_error()
+                        || matches!(
+                            node.kind(),
+                            "string_literal"
+                                | "character_literal"
+                                | "text_block"
+                                | "escape_sequence"
+                        )
                 })
             {
                 continue;
             }
-            let Some(end) = java_escape_end(document, at) else {
-                continue;
-            };
             at..end
         } else {
             let Some(escape) = ancestors.find(|node| node.kind() == "escape_sequence") else {
@@ -134,7 +140,7 @@ fn protected_escapes(
 fn java_escape_start(document: &BufferSnapshot, start: usize) -> Option<usize> {
     let mut before = document.reversed_chars_at(start).peekable();
     let mut prefix = start;
-    for _ in 0..3 {
+    for _ in 0..4 {
         if before.next_if(char::is_ascii_hexdigit).is_none() {
             break;
         }
@@ -160,8 +166,16 @@ fn java_escape_end(document: &BufferSnapshot, start: usize) -> Option<usize> {
             while chars.next_if_eq(&'u').is_some() {
                 end += 1;
             }
+            let mut value = 0;
             for _ in 0..4 {
-                chars.next_if(char::is_ascii_hexdigit)?;
+                value = value * 16 + chars.next()?.to_digit(16)?;
+            }
+            // A Unicode escape can supply the backslash of a literal escape.
+            // Uppercasing the following n, for example, would make it invalid.
+            if value == '\\' as u32
+                && matches!(chars.next(), Some('b' | 't' | 'n' | 'f' | 'r' | 's'))
+            {
+                end += 1;
             }
             Some(end)
         }
