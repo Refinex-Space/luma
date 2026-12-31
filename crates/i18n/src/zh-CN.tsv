@@ -7248,6 +7248,8 @@ Confirmed	已确认
 Inferred	推断
 Ambiguous	存在歧义
 Found in cached metadata	已在缓存元数据中找到
+Show in Database	在数据库中定位
+Database metadata changed. Select the mapping again.	数据库元数据已变化，请重新选择映射。
 Table absent from cached metadata	缓存元数据中未找到此表
 Column absent from cached metadata	缓存元数据中未找到此列
 Ambiguous metadata	缓存元数据存在歧义

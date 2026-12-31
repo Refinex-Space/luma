@@ -215,6 +215,7 @@ use multi_buffer::{
     ExcerptBoundaryInfo, ExpandExcerptDirection, MultiBufferDiffHunk, MultiBufferPoint,
     MultiBufferRow,
 };
+pub use navigation::{RelatedTables, TableNavigation, TableNavigationProvider};
 use parking_lot::Mutex;
 use persistence::EditorDb;
 use project::{

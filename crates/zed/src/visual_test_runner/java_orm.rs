@@ -6,7 +6,7 @@ use editor::{
     actions::{GoToPersistenceMapping, ShowPersistence},
     scroll::Autoscroll,
 };
-use gpui::{Entity, Focusable as _, VisualTestAppContext, WindowHandle};
+use gpui::{Entity, Focusable as _, Modifiers, VisualTestAppContext, WindowHandle};
 use language::{Point, point_to_lsp};
 use project::java_orm::{Kind, OrmIndex};
 use rope::Rope;
@@ -144,6 +144,82 @@ impl Probe<'_> {
         })
     }
 
+    fn catalog(&self, login: usize, cx: &mut VisualTestAppContext) -> Result<()> {
+        let panel = cx
+            .read(|cx| {
+                self.workspace
+                    .read(cx)
+                    .panel::<database_ui::DatabasePanel>(cx)
+            })
+            .context("Database panel")?;
+        let catalog = self.handle.update(cx, |_, window, cx| {
+            ui::MappingFixture::connect(&self.workspace, window, cx)
+        })??;
+        wait_for(cx, 15, "SQLite catalog", |cx| {
+            Ok(catalog.ready(cx)?.then_some(()))
+        })?;
+        let request = self
+            .handle
+            .update(cx, |_, window, cx| catalog.describe(window, cx))?;
+        cx.background_executor.allow_parking();
+        let columns = cx.foreground_executor.block_test(request);
+        cx.background_executor.forbid_parking();
+        ensure!(columns?.iter().any(|(column, _)| column == "login_name"));
+        let audit = paths::database_dir().join("database-audit.log");
+        ensure!(audit.starts_with(paths::home_dir()) && audit.canonicalize()? == audit);
+        let before = fs::read(&audit)?;
+        ensure!(
+            !before.is_empty(),
+            "Expected audited catalog and column loads"
+        );
+        self.capture("05a-loaded", cx)?;
+        let button = cx
+            .read(|cx| catalog.reveal_bounds(self.workspace.read(cx), cx))
+            .context("Missing cached mapping action")?;
+        println!("Cached column button bounds {button:?}");
+        let point = gpui::point(
+            button.left() + gpui::px(36.).min(button.size.width * 0.5),
+            button.center().y,
+        );
+        ensure!(button.contains(&point));
+        cx.simulate_click(self.handle.into(), point, Modifiers::none());
+        wait_for(cx, 5, "Selected cached column", |cx| {
+            Ok(
+                (panel.read(cx).selected_mapping() == Some(("customers", Some("login_name"))))
+                    .then_some(()),
+            )
+        })?;
+        self.capture("05b-database", cx)?;
+        let focused = |cx: &mut VisualTestAppContext| {
+            self.handle.update(cx, |_, window, cx| {
+                panel.focus_handle(cx).contains_focused(window, cx)
+            })
+        };
+        ensure!(focused(cx)?, "The database tree did not acquire focus");
+        cx.simulate_keystrokes(self.handle.into(), "escape");
+        cx.run_until_parked();
+        ensure!(
+            !focused(cx)?
+                && cx.read(|cx| ui::selection(self.workspace.read(cx), cx)) == Some(login),
+            "Did not return to the original mapping"
+        );
+        self.capture("05c-return", cx)?;
+        cx.update(|cx| catalog.disconnect(cx));
+        self.capture("05d-disconnected", cx)?;
+        ensure!(
+            cx.read(|cx| catalog.reveal_bounds(self.workspace.read(cx), cx))
+                .is_none()
+        );
+        ensure!(
+            fs::read(audit)? == before,
+            "Mapping navigation issued a database operation"
+        );
+        println!(
+            "Located the cached SQLite column, restored focus and mapping, disconnected, no additional database operations"
+        );
+        Ok(())
+    }
+
     fn exercise(&self, cx: &mut VisualTestAppContext) -> Result<()> {
         let source_store = cx.read(|cx| db::kvp::KeyValueStore::global(cx));
         let key = "luma.database.v1.0";
@@ -236,6 +312,9 @@ impl Probe<'_> {
         let search = started.elapsed();
         self.select(position, login, cx)?;
         self.capture("05-column", cx)?;
+        if std::env::var_os("LUMA_RELATED_PROBE").is_some() {
+            self.catalog(login, cx)?;
+        }
         cx.simulate_keystrokes(self.handle.into(), "enter");
         let field = index.rows.get(login).context("Missing column mapping")?;
         ensure!(

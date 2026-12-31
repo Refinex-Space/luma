@@ -1,4 +1,18 @@
 use super::*;
+use project::java_orm::Table;
+
+/// A workspace's database panel owns the session. Editors can locate a
+/// mapping, but never receive the connection or a query capability.
+pub trait TableNavigation {
+    fn contains(&self, table: &Table, cx: &App) -> bool;
+    fn reveal(&self, table: &Table, window: &mut Window, cx: &mut App) -> bool;
+}
+
+pub type RelatedTables = Entity<Box<dyn TableNavigation>>;
+
+pub struct TableNavigationProvider(pub fn(&Entity<Workspace>, &mut App) -> Option<RelatedTables>);
+
+impl gpui::Global for TableNavigationProvider {}
 
 impl Editor {
     pub fn move_left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {

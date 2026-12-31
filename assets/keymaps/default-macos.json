@@ -782,7 +782,8 @@
   {
     "context": "DatabasePanel && !Editor",
     "bindings": {
-      "cmd-f": "database::FindInTree"
+      "cmd-f": "database::FindInTree",
+      "escape": "workspace::FocusCenterPane"
     }
   },
   {

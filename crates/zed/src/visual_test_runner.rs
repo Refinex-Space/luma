@@ -84,6 +84,8 @@
 //!   recorded JDT LS replies in this directory with LUMA_SPRING_VISUAL.
 //!   LUMA_ORM_PROBE - Inspect the prepared two-module persistence fixture with
 //!   LUMA_SPRING_VISUAL, a recorded JDT import and no saved data sources.
+//!   LUMA_RELATED_PROBE - Exercise framework navigation with platform bindings.
+//!   The ORM sample requires a read-only customers.sqlite fixture.
 //!   LUMA_MICROSERVICES_PROBE - Inspect the two-service fixture with
 //!   LUMA_SPRING_VISUAL and an offline cloud classpath. No registry is queried.
 //!   LUMA_BUILD_REOPEN_VISUAL - Inspect read-only structure in an isolated Maven or Gradle fixture.

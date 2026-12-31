@@ -147,7 +147,19 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
         super::annotation_processing::fixtures(&root, &selected_path("LUMA_APT_PROBE")?)?;
     }
     if persistence {
-        super::java_orm::fixtures(&root, &selected_path("LUMA_ORM_PROBE")?)?;
+        let prepared = selected_path("LUMA_ORM_PROBE")?;
+        super::java_orm::fixtures(&root, &prepared)?;
+        if std::env::var_os("LUMA_RELATED_PROBE").is_some() {
+            let catalog = prepared.join("customers.sqlite");
+            ensure!(
+                catalog.canonicalize()? == catalog
+                    && catalog.is_file()
+                    && catalog.metadata()?.len() < 256 * 1024
+                    && catalog.metadata()?.permissions().readonly(),
+                "Expected a read-only catalog fixture"
+            );
+            fs::copy(catalog, home.join("customers.sqlite"))?;
+        }
     }
     if microservices {
         super::microservices::fixtures(&root)?;
@@ -173,6 +185,7 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
                         | "LUMA_JVM_PROBE"
                         | "LUMA_APT_PROBE"
                         | "LUMA_ORM_PROBE"
+                        | "LUMA_RELATED_PROBE"
                         | "LUMA_MICROSERVICES_PROBE"
                         | "JAVA_25_HOME"
                         | "LUMA_BEAN_COMPACT"
@@ -199,6 +212,11 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
             && paths::data_dir().starts_with(&home),
         "Expected isolated Spring settings and data directories"
     );
+    if persistence && std::env::var_os("LUMA_RELATED_PROBE").is_some() {
+        // The visual harness uses an in-memory application database. Mirror
+        // init_paths for the real SQLite metadata requests and their audit.
+        fs::create_dir_all(paths::database_dir())?;
+    }
     fs::create_dir_all(output)?;
     ui::i18n::init(ui::i18n::Locale::SimplifiedChinese);
     run_visual_tests(root, false)
@@ -401,6 +419,40 @@ pub(super) fn preview(
     cx.update_global::<settings::SettingsStore, _>(|store, cx| {
         store.set_user_settings(&settings.to_string(), cx).result()
     })?;
+    if std::env::var_os("LUMA_RELATED_PROBE").is_some() {
+        use theme::ActiveTheme as _;
+        let name = if output.ends_with("dark") {
+            "Luma Dark"
+        } else {
+            "Luma Light"
+        };
+        cx.update(|cx| -> Result<()> {
+            let themes = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &themes,
+                include_bytes!("../../../../assets/themes/luma/luma.json"),
+            )?;
+            theme::GlobalTheme::update_theme(cx, themes.get(name)?);
+            app_state.languages.set_theme(cx.theme().clone());
+            cx.clear_key_bindings();
+            for asset in [
+                settings::DEFAULT_KEYMAP_PATH,
+                settings::SPECIFIC_OVERRIDES_KEYMAP_PATH,
+            ] {
+                let mut bindings =
+                    settings::KeymapFile::load_asset_allow_partial_failure(asset, cx)?;
+                for binding in &mut bindings {
+                    binding.set_meta(settings::KeybindSource::Default.meta());
+                }
+                cx.bind_keys(bindings);
+            }
+            Ok(())
+        })?;
+        ensure!(
+            cx.read(|cx| cx.theme().name.as_ref() == name),
+            "Unexpected theme"
+        );
+    }
     app_state.languages.add(Arc::new(Language::new(
         LanguageConfig {
             name: "Java".into(),
