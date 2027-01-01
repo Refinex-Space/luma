@@ -1689,9 +1689,7 @@ async fn test_following_stops_on_unshare(cx_a: &mut TestAppContext, cx_b: &mut T
         .await;
     let (workspace_b, cx_b) = client_b.join_workspace(channel_id, cx_b).await;
 
-    cx_a.simulate_keystrokes("cmd-p");
-    cx_a.run_until_parked();
-    cx_a.simulate_keystrokes("2 enter");
+    crate::test_server::find_file(cx_a, "2");
 
     let editor_a = workspace_a.update(cx_a, |workspace, cx| {
         workspace.active_item_as::<Editor>(cx).unwrap()
@@ -2700,10 +2698,7 @@ async fn test_following_to_channel_notes_other_workspace(
     share_workspace(&workspace_a, cx_a).await.unwrap();
 
     // a opens 1.txt
-    cx_a.simulate_keystrokes("cmd-p");
-    cx_a.run_until_parked();
-    cx_a.simulate_keystrokes("1 enter");
-    cx_a.run_until_parked();
+    crate::test_server::find_file(cx_a, "1");
     workspace_a.update(cx_a, |workspace, cx| {
         let editor = workspace.active_item(cx).unwrap();
         assert_eq!(editor.tab_content_text(0, cx), "1.txt");
@@ -2759,10 +2754,7 @@ async fn test_following_while_deactivated(cx_a: &mut TestAppContext, cx_b: &mut 
     share_workspace(&workspace_a, cx_a).await.unwrap();
 
     // a opens 1.txt
-    cx_a.simulate_keystrokes("cmd-p");
-    cx_a.run_until_parked();
-    cx_a.simulate_keystrokes("1 enter");
-    cx_a.run_until_parked();
+    crate::test_server::find_file(cx_a, "1");
     workspace_a.update(cx_a, |workspace, cx| {
         let editor = workspace.active_item(cx).unwrap();
         assert_eq!(editor.tab_content_text(0, cx), "1.txt");
@@ -2781,9 +2773,7 @@ async fn test_following_while_deactivated(cx_a: &mut TestAppContext, cx_b: &mut 
     cx_b.simulate_keystrokes("down");
 
     // a opens a different file while not followed
-    cx_a.simulate_keystrokes("cmd-p");
-    cx_a.run_until_parked();
-    cx_a.simulate_keystrokes("2 enter");
+    crate::test_server::find_file(cx_a, "2");
 
     workspace_b.update(cx_b, |workspace, cx| {
         let editor = workspace.active_item_as::<Editor>(cx).unwrap();
@@ -2793,10 +2783,7 @@ async fn test_following_while_deactivated(cx_a: &mut TestAppContext, cx_b: &mut 
     // a opens a file in a new window
     let (_, cx_a2) = client_a.build_test_workspace(&mut cx_a2).await;
     cx_a2.update(|window, _| window.activate_window());
-    cx_a2.simulate_keystrokes("cmd-p");
-    cx_a2.run_until_parked();
-    cx_a2.simulate_keystrokes("3 enter");
-    cx_a2.run_until_parked();
+    crate::test_server::find_file(cx_a2, "3");
 
     // b starts following a again
     cx_b.simulate_keystrokes("cmd-ctrl-alt-f");

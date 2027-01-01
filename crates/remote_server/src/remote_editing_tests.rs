@@ -2477,15 +2477,14 @@ async fn test_remote_code_action_resolve(cx: &mut TestAppContext, server_cx: &mu
         .unwrap();
     cx.run_until_parked();
 
-    let cx = cx.add_empty_window();
-    let workspace = cx.new_window_entity(|window, cx| {
-        workspace::Workspace::test_new(project.clone(), window, cx)
-    });
+    let (workspace, cx) = cx
+        .add_window_view(|window, cx| workspace::Workspace::test_new(project.clone(), window, cx));
     let editor = cx.new_window_entity(|window, cx| {
         Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
     });
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        window.focus(&gpui::Focusable::focus_handle(&editor, cx), cx);
     });
     cx.run_until_parked();
 
@@ -2945,8 +2944,14 @@ async fn test_remote_lsp_data_cache_converges_with_multiple_servers(
     );
 
     let (buffer_1, _) = &buffers[0];
-    buffer_1.update(cx, |buffer, cx| buffer.set_language(None, cx));
-    cx.run_until_parked();
+    // A temporarily missing adapter leaves the document identity intact.
+    // Removing the document language below changes that identity.
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    let rust = "Rust".into();
+    let server = LanguageServerName("rust-analyzer".into());
+    let adapter = languages.lsp_adapter(&rust, &server).expect("Rust adapter");
+    languages.remove_lsp_adapter(&rust, &server);
+    assert!(languages.lsp_adapters(&rust).is_empty());
     let actions = lsp_store
         .update(cx, |lsp_store, cx| {
             lsp_store.code_lens_actions(buffer_1, cx)
@@ -2960,10 +2965,45 @@ async fn test_remote_lsp_data_cache_converges_with_multiple_servers(
             .map(|action| action.lsp_action.title().to_owned())
             .collect::<Vec<_>>(),
         vec!["the lens".to_string()],
-        "Expected the cached data to survive an empty relevant server set (buffer without a language)",
+        "Expected the cached data to survive an empty relevant server set for the same language",
     );
     assert_eq!(
         *queried_uris.lock().unwrap(),
+        queried_lib_1,
+        "Missing server status must not cause another fetch",
+    );
+
+    let (&id, previous) = actions.iter().next().expect("cached lens");
+    languages.register_lsp_adapter(rust.clone(), adapter.adapter.clone());
+    // A registry refresh can redetect the document language asynchronously.
+    cx.run_until_parked();
+    assert_eq!(
+        buffer_1.read_with(cx, |buffer, _| buffer
+            .language()
+            .map(|language| language.name())),
+        Some(rust)
+    );
+    assert!(lsp_store.read_with(cx, |store, cx| {
+        store.is_code_lens_current(buffer_1, id, previous, cx)
+    }));
+
+    buffer_1.update(cx, |buffer, cx| buffer.set_language(None, cx));
+    cx.run_until_parked();
+    assert!(buffer_1.read_with(cx, |buffer, _| buffer.language().is_none()));
+    assert!(!lsp_store.read_with(cx, |store, cx| {
+        store.is_code_lens_current(buffer_1, id, previous, cx)
+    }));
+    let current = lsp_store
+        .update(cx, |store, cx| store.code_lens_actions(buffer_1, cx))
+        .await
+        .expect("query after language removal")
+        .expect("empty data");
+    assert!(
+        current.is_empty(),
+        "The old language's command must not be selectable"
+    );
+    assert_eq!(
+        *queried_uris.lock().expect("queries"),
         queried_lib_1,
         "Expected no new queries for the buffer without a language",
     );
@@ -3228,15 +3268,14 @@ async fn test_remote_code_lens_resolve(cx: &mut TestAppContext, server_cx: &mut 
         .unwrap();
     cx.run_until_parked();
 
-    let cx = cx.add_empty_window();
-    let workspace = cx.new_window_entity(|window, cx| {
-        workspace::Workspace::test_new(project.clone(), window, cx)
-    });
+    let (workspace, cx) = cx
+        .add_window_view(|window, cx| workspace::Workspace::test_new(project.clone(), window, cx));
     let editor = cx.new_window_entity(|window, cx| {
         Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
     });
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        window.focus(&gpui::Focusable::focus_handle(&editor, cx), cx);
     });
 
     editor.update_in(cx, |editor, window, cx| {

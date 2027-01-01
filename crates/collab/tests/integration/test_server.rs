@@ -366,6 +366,7 @@ impl TestServer {
             notifications::init(client.clone(), user_store, cx);
             collab_ui::init(&app_state, cx);
             file_finder::init(cx);
+            file_finder::init_search_everywhere(cx, |_, _| None);
             menu::init();
             cx.bind_keys(settings::KeymapFile::load_asset_cached(os_keymap, cx).unwrap());
             language_model::LanguageModelRegistry::test(cx);
@@ -637,6 +638,18 @@ impl Deref for TestClient {
     fn deref(&self) -> &Self::Target {
         &self.app_state.client
     }
+}
+
+pub(super) fn find_file(cx: &mut VisualTestContext, query: &str) {
+    cx.simulate_keystrokes("cmd-shift-o");
+    cx.simulate_input(query);
+    cx.run_until_parked();
+    // Wait for the search debounce before confirming the selected file.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
 }
 
 impl TestClient {

@@ -432,6 +432,7 @@ async fn test_escape_command_palette(cx: &mut gpui::TestAppContext) {
     let mut cx = VimTestContext::new(cx, true).await;
 
     cx.set_state("aˇbc\n", Mode::Normal);
+    cx.bind_palette_shortcut();
     cx.simulate_keystrokes("i cmd-shift-p");
 
     assert!(
