@@ -56,7 +56,54 @@ impl ClipboardSelection {
     }
 }
 
+enum PasteMode {
+    Normal,
+    Inline,
+    PlainText,
+}
+
 impl Editor {
+    pub(super) fn supports_text_paste(&self, cx: &App) -> bool {
+        self.mode.is_full()
+            && !self.read_only(cx)
+            && !self.display_map.read(cx).masked
+            && self.buffer.read(cx).is_singleton()
+            && self.pending_rename.is_none()
+            && self.pending_inline_input.is_none()
+    }
+
+    pub(super) fn paste_plain_text(
+        &mut self,
+        _: &PastePlainText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.supports_text_paste(cx)
+            && let Some(item) = cx.read_from_clipboard()
+        {
+            self.paste_plain_item(&item, window, cx);
+        }
+    }
+
+    pub(super) fn paste_plain_item(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(text) = item
+            .entries()
+            .iter()
+            .find_map(|entry| match entry {
+                ClipboardEntry::String(value) => Some(value.text()),
+                _ => None,
+            })
+            .filter(|text| !text.is_empty())
+        {
+            self.paste_text(text, None, PasteMode::PlainText, window, cx);
+        }
+    }
+
     pub fn do_paste(
         &mut self,
         text: &String,
@@ -65,13 +112,29 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mode = if handle_entire_lines {
+            PasteMode::Normal
+        } else {
+            PasteMode::Inline
+        };
+        self.paste_text(text, clipboard_selections, mode, window, cx);
+    }
+
+    fn paste_text(
+        &mut self,
+        text: &str,
+        clipboard_selections: Option<Vec<ClipboardSelection>>,
+        mode: PasteMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.read_only(cx) {
             return;
         }
-
         self.finalize_last_transaction(cx);
-
-        let clipboard_text = Cow::Borrowed(text.as_str());
+        let handle_entire_lines = matches!(mode, PasteMode::Normal);
+        let plain = matches!(mode, PasteMode::PlainText);
+        let clipboard_text = Cow::Borrowed(text);
 
         self.transact(window, cx, |this, window, cx| {
             let had_active_edit_prediction = this.has_active_edit_prediction();
@@ -170,9 +233,9 @@ impl Editor {
                     .all::<MultiBufferOffset>(&this.display_snapshot(cx));
                 this.change_selections(Default::default(), window, cx, |s| s.select(selections));
             } else {
-                let clipboard_is_url = is_standalone_url(&clipboard_text);
+                let clipboard_is_url = !plain && is_standalone_url(&clipboard_text);
 
-                let auto_indent_mode = if !clipboard_text.is_empty() {
+                let auto_indent_mode = if !plain && !clipboard_text.is_empty() {
                     Some(AutoindentMode::Block {
                         original_indent_columns: Vec::new(),
                     })
@@ -211,7 +274,8 @@ impl Editor {
                             &clipboard_text
                         };
 
-                        let (edit_range, edit_text) = if let Some(language) = language
+                        let (edit_range, edit_text) = if !plain
+                            && let Some(language) = language
                             && language.name() == "Markdown"
                         {
                             edit_for_markdown_paste(
@@ -455,6 +519,7 @@ impl Editor {
             return;
         }
         let item = self.cut_common(true, window, cx);
+        self.remember_clipboard_item(&item, window, cx);
         cx.write_to_clipboard(item);
     }
 
@@ -567,14 +632,14 @@ impl Editor {
     pub(super) fn copy_and_trim(
         &mut self,
         _: &CopyAndTrim,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.do_copy(true, cx);
+        self.do_copy(true, window, cx);
     }
 
-    pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        self.do_copy(false, cx);
+    pub(super) fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        self.do_copy(false, window, cx);
     }
 
     pub(super) fn diff_clipboard_with_selection(
@@ -613,7 +678,7 @@ impl Editor {
         );
     }
 
-    fn do_copy(&self, strip_leading_indents: bool, cx: &mut Context<Self>) {
+    fn do_copy(&self, strip_leading_indents: bool, window: &mut Window, cx: &mut Context<Self>) {
         let selections = self.selections.all::<Point>(&self.display_snapshot(cx));
         let buffer = self.buffer.read(cx).read(cx);
         let mut text = String::new();
@@ -708,10 +773,10 @@ impl Editor {
             ));
         }
 
-        cx.write_to_clipboard(ClipboardItem::new_string_with_json_metadata(
-            text,
-            clipboard_selections,
-        ));
+        drop(buffer);
+        let item = ClipboardItem::new_string_with_json_metadata(text, clipboard_selections);
+        self.remember_clipboard_item(&item, window, cx);
+        cx.write_to_clipboard(item);
     }
 }
 

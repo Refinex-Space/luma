@@ -220,6 +220,14 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::os_action(ui::t("Copy"), editor::actions::Copy, OsAction::Copy),
                 MenuItem::action(ui::t("Copy and Trim"), editor::actions::CopyAndTrim),
                 MenuItem::os_action(ui::t("Paste"), editor::actions::Paste, OsAction::Paste),
+                MenuItem::action(
+                    ui::t("Paste from History…"),
+                    editor::actions::PasteFromHistory,
+                ),
+                MenuItem::action(
+                    ui::t("Paste as Plain Text"),
+                    editor::actions::PastePlainText,
+                ),
                 MenuItem::separator(),
                 MenuItem::action(ui::t("Find"), search::buffer_search::Deploy::find()),
                 MenuItem::action(ui::t("Replace"), zed_actions::buffer_search::DeployReplace),

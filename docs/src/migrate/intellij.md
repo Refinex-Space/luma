@@ -58,6 +58,8 @@ Luma uses JetBrains-style shortcuts for your platform. Press {#kb search::FindAc
 | ------------------------------------- | ------------------------------------------ |
 | Show recent files                     | {#kb file_finder::RecentFiles}             |
 | Show recent locations                 | {#kb file_finder::RecentLocations}         |
+| [Paste from history](../key-bindings.md#paste-history) | {#kb editor::PasteFromHistory} |
+| Paste as plain text                   | {#kb editor::PastePlainText}               |
 | Show the current file's structure     | {#kb outline::Toggle}                      |
 | Go to definition                      | {#kb editor::GoToDefinition}               |
 | Find usages                           | {#kb editor::FindAllReferences}            |

@@ -152,6 +152,15 @@
     },
   },
   {
+    "context": "Editor && mode == full && !read_only && !masked && !multibuffer && !renaming && !inline_input && !AgentPanel && !AcpThread && !Picker && !Terminal && !PasteHistory",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-shift-insert": "editor::PasteFromHistory",
+      "cmd-shift-v": "editor::PasteFromHistory",
+      "cmd-alt-shift-v": "editor::PastePlainText",
+    },
+  },
+  {
     "context": "Editor && mode == full",
     "use_key_equivalents": true,
     "bindings": {
@@ -697,30 +706,6 @@
       "cmd-shift-t": "pane::ReopenClosedItem",
       "cmd-[": "pane::GoBack",
       "cmd-]": "pane::GoForward",
-    },
-  },
-  {
-    "context": "Editor && extension == md",
-    "use_key_equivalents": true,
-    "bindings": {
-      "cmd-k v": "markdown::OpenPreviewToTheSide",
-      "cmd-shift-v": "markdown::OpenPreview",
-    },
-  },
-  {
-    "context": "Editor && extension == svg",
-    "use_key_equivalents": true,
-    "bindings": {
-      "cmd-k v": "svg::OpenPreviewToTheSide",
-      "cmd-shift-v": "svg::OpenPreview",
-    },
-  },
-  {
-    "context": "Editor && (extension == csv || extension == tsv || extension == ssv || extension == psv || extension == jsonl || extension == ndjson)",
-    "use_key_equivalents": true,
-    "bindings": {
-      "cmd-k v": "tabular_data::OpenPreviewToTheSide",
-      "cmd-shift-v": "tabular_data::OpenPreview",
     },
   },
   {

@@ -81,6 +81,7 @@ mod markdown_actions;
 mod markdown_image;
 mod markdown_table;
 mod navigation;
+mod paste_history;
 mod rewrap;
 mod selection;
 pub mod semantic_results;
@@ -2943,6 +2944,12 @@ impl Editor {
         }
 
         key_context.set("mode", mode);
+        if self.read_only(cx) {
+            key_context.add("read_only");
+        }
+        if self.display_map.read(cx).masked {
+            key_context.add("masked");
+        }
         if self.pending_rename.is_some() {
             key_context.add("renaming");
         }

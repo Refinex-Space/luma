@@ -657,6 +657,8 @@ Outdent	减少缩进
 PageDown	向下翻页
 PageUp	向上翻页
 Paste	粘贴
+PasteFromHistory	从历史记录粘贴
+PastePlainText	粘贴为纯文本
 PasteRaw	原样粘贴
 PasteText	粘贴文本
 Pause	暂停

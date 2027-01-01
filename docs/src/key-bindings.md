@@ -46,6 +46,19 @@ These defaults apply in a code editor. For files, classes, and symbols, see [nav
 | Toggle line comments                    | {#kb editor::ToggleComments}                                                 |
 | Go back or forward                      | {#kb pane::GoBack} / {#kb pane::GoForward}                                   |
 
+## Paste from history {#paste-history}
+
+In a file editor, choose **Edit → Paste from History…** or press {#kb editor::PasteFromHistory}. The list contains text you copied, cut, or copied with **Copy and Trim** in this workspace. Filter by text or file path and inspect the preview before pasting.
+
+- Use the arrow keys to move. Hold Shift to select a range. Hold Command on macOS or Ctrl on Windows and Linux while clicking to select separate entries.
+- Press Enter or double-click to paste. With the list focused, keys 1 through 9 and 0 paste the first ten entries. Delete removes selected entries. **Clear all** empties this workspace’s list.
+- A single entry keeps its original whole-line and multiple-cursor behavior. Several entries paste in list order, joined with line breaks. Undo the paste in one step. Esc cancels.
+- Choose **Paste as Plain Text** in the dialog or press Option+Enter on macOS or Alt+Enter on Windows and Linux to skip formatting. To paste the current clipboard as plain text directly, press {#kb editor::PastePlainText}. This skips whole-line placement, automatic indentation, and Markdown link conversion.
+
+Luma keeps up to 50 entries in memory, with a 256 KiB limit per entry including selection data and a 1 MiB total limit. A truncated preview still pastes the full selection. History is available for editable files in a trusted, local, unshared workspace. Private files and password fields are excluded. Closing the workspace clears its history. Luma does not monitor the system clipboard or replace it when you paste from history.
+
+Markdown, SVG, and table previews remain available from their editor controls and Find Action. Use {#kb search::FindAction} and search for **Open Preview** or **Open Preview to the Side**.
+
 ## Personal keymap {#user-keymaps}
 
 In the Keymap Editor, choose **Edit in JSON** to open `keymap.json`. You can also run {#action zed::OpenKeymapFile}. The file belongs to your [personal configuration folder](./getting-started.md#personal-and-project-settings).

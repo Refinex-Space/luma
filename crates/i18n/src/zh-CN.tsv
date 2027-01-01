@@ -3223,6 +3223,14 @@ Password	密码
 Password or API key (no username)	密码或 API 密钥（密钥无需用户名）
 Past Week	上周
 Paste	粘贴
+Paste from History…	从历史记录粘贴…
+Filter by file or text	按文件或文本筛选
+Remove selected entries	删除所选记录
+Nothing copied in this workspace	此工作区还没有复制记录
+No matching entries	没有匹配的记录
+Clipboard history	剪贴板历史记录
+Preview truncated	仅显示部分预览
+Choose Content to Paste	选择要粘贴的内容
 Paste Text	粘贴文本
 Paste a GitHub .md URL	请粘贴 GitHub 上的 .md 文件链接
 Paste a GitHub .md URL to fetch it and fill out the form. For private files, Luma retries using GITHUB_TOKEN, if set.	粘贴 GitHub 上的 .md 文件链接即可自动填充表单。对于私有文件，如已设置 GITHUB_TOKEN，应用将使用该令牌重试。
