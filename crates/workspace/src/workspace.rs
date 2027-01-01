@@ -13,6 +13,7 @@ mod multi_workspace_tests;
 pub mod notifications;
 pub mod pane;
 pub mod pane_group;
+pub mod paste_history;
 pub mod path_list {
     pub use util::path_list::{PathList, SerializedPathList};
 }
@@ -1761,6 +1762,7 @@ pub struct Workspace {
     last_active_view_id: Option<proto::ViewId>,
     status_bar: Entity<StatusBar>,
     pub(crate) modal_layer: Entity<ModalLayer>,
+    paste_history: Entity<paste_history::PasteHistory>,
     toast_layer: Entity<ToastLayer>,
     titlebar_item: Option<AnyView>,
     window_tabs_item: Option<AnyView>,
@@ -2304,6 +2306,7 @@ impl Workspace {
             last_active_view_id: None,
             status_bar,
             modal_layer,
+            paste_history: cx.new(|cx| paste_history::PasteHistory::new(&project, cx)),
             toast_layer,
             titlebar_item: None,
             window_tabs_item: None,
