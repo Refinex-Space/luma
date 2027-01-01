@@ -1852,6 +1852,7 @@ mod test {
         cx.set_state("aˇbc", Mode::Normal);
         cx.simulate_keystrokes("ctrl-v");
         assert_eq!(cx.mode(), Mode::VisualBlock);
+        cx.bind_palette_shortcut();
         cx.simulate_keystrokes("cmd-shift-p escape");
         assert_eq!(cx.mode(), Mode::VisualBlock);
     }

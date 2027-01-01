@@ -93,9 +93,13 @@ fn server(data: Value, id: usize, cx: &mut TestAppContext) -> Server {
     fake.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
         let data = data.clone();
         let calls = calls.clone();
-        move |params, _| {
+        move |params, cx| {
             calls.lock().push(params.command.clone());
             let mut data = data.lock();
+            let timer = (params.command == "java.project.listSourcePaths")
+                .then(|| data["delay_seconds"].as_u64())
+                .flatten()
+                .map(|seconds| cx.background_executor().timer(Duration::from_secs(seconds)));
             let response = match params.command.as_str() {
                 "java.project.getAll" if params.arguments.is_empty() => {
                     let current = data["projects"].clone();
@@ -136,7 +140,12 @@ fn server(data: Value, id: usize, cx: &mut TestAppContext) -> Server {
                 "java.project.resolveSourceAttachment" => data["attachment"].clone(),
                 unexpected => panic!("Unexpected JDT command {unexpected}"),
             };
-            async move { Ok(Some(response)) }
+            async move {
+                if let Some(timer) = timer {
+                    timer.await;
+                }
+                Ok(Some(response))
+            }
         }
     });
     Server {
@@ -156,6 +165,7 @@ fn init(cx: &mut TestAppContext) {
 
 async fn read(server: &Server, root: &Path) -> Result<JavaProjectSnapshot> {
     jdt::Import {
+        progress: None,
         server: server.client.clone(),
         root: root.into(),
         revision: 1,
@@ -510,6 +520,7 @@ async fn java_project_recovers_a_partial_generated_delivery(cx: &mut TestAppCont
         tree
     });
     settle(cx);
+    project.update(cx, |project, cx| project.refresh_java_project(tree, cx));
     let events = (0..513)
         .map(|index| lsp::FileEvent {
             uri: lsp::Uri::from_file_path(root.join(format!("application/apt/Type{index}.java")))
@@ -530,6 +541,7 @@ async fn java_project_recovers_a_partial_generated_delivery(cx: &mut TestAppCont
         assert!(result.is_err());
         assert!(state.generated_cache.is_empty());
         assert_eq!(state.generated_retry.len(), 513);
+        assert_eq!(state.import_progress(), None);
         assert_eq!(
             project.java_semantic_state(tree, Some(id)),
             JavaSemanticState::Failed
@@ -598,7 +610,17 @@ async fn java_project_updates_coalesce_and_revoke(cx: &mut TestAppContext) {
             .java_semantic_state(tree, Some(LanguageServerId(77)))),
         JavaSemanticState::Ambiguous
     );
-    assert_eq!(server.calls.lock().len(), 5);
+    assert_eq!(
+        server.calls.lock().as_slice(),
+        [
+            "java.project.getAll",
+            "java.project.getAll",
+            "java.project.listSourcePaths",
+            "java.project.getSettings",
+            "java.project.getSettings",
+            "java.project.getAll"
+        ]
+    );
     let application = root.join("application");
     let library = root.join("library");
     let path = ProjectPath {
@@ -614,7 +636,17 @@ async fn java_project_updates_coalesce_and_revoke(cx: &mut TestAppContext) {
     fs.insert_file(application.join("Main.java"), b" ".to_vec())
         .await;
     settle(cx);
-    assert_eq!(server.calls.lock().len(), 5);
+    assert_eq!(
+        server.calls.lock().as_slice(),
+        [
+            "java.project.getAll",
+            "java.project.getAll",
+            "java.project.listSourcePaths",
+            "java.project.getSettings",
+            "java.project.getSettings",
+            "java.project.getAll"
+        ]
+    );
     fs.insert_file(application.join("pom.xml"), b"updated".to_vec())
         .await;
     settle(cx);
@@ -1133,6 +1165,7 @@ async fn java_project_recovery_rejects_unchanged_data_without_server_confirmatio
     let service = server(fixture(root), 1, cx);
     let previous = Arc::new(read(&service, root).await.expect("old model"));
     let request = || jdt::Import {
+        progress: None,
         server: service.client.clone(),
         root: root.into(),
         revision: previous.revision + 1,
@@ -1179,6 +1212,7 @@ async fn java_project_recovery_requires_all_source_modules_and_stable_membership
     let library = root.join("library");
     let required = BTreeSet::from([app.clone(), library.clone()]);
     let request = || jdt::Import {
+        progress: None,
         server: service.client.clone(),
         root: root.into(),
         revision: 1,
@@ -1494,4 +1528,190 @@ async fn verify_annotation_processing_maven_sync_replaces_stale_profiles(
     settle(cx);
     assert!(!project.read_with(cx, |p, _| p.is_generated_java(&convention)));
     Ok(())
+}
+
+#[gpui::test]
+async fn java_project_cold_import_rejects_membership_changes_before_publication(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let mut data = fixture(root);
+    data["nextProjects"] = json!([uri(&root.join("library"))]);
+    let service = server(data, 1, cx);
+    assert!(
+        read(&service, root).await.is_err(),
+        "a module disappeared while classpaths were loading"
+    );
+}
+
+#[gpui::test]
+async fn java_project_slow_source_roots_wait_without_restarting_and_eventually_timeout(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(root, json!({"pom.xml":""})).await;
+    let project = Project::test(fs, [root], cx).await;
+    let tree = project.read_with(cx, |p, cx| {
+        p.worktrees(cx).next().expect("tree").read(cx).id()
+    });
+    let mut data = fixture(root);
+    data["delay_seconds"] = json!(50);
+    let service = server(data, 1, cx);
+    project.update(cx, |p, cx| {
+        p.attach_java_project(tree, service.client.clone(), cx)
+    });
+    settle(cx);
+    cx.executor().advance_clock(Duration::from_secs(40));
+    cx.run_until_parked();
+    assert_eq!(status(&project, tree, cx), JavaImportStatus::Loading);
+    assert_eq!(
+        project.read_with(cx, |p, _| p
+            .java_project(tree)
+            .and_then(JavaProjectState::import_progress)),
+        Some(JavaImportProgress::SourceRoots { modules: 2 })
+    );
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    assert_eq!(status(&project, tree, cx), JavaImportStatus::Ready);
+    let initial = snapshot(&project, tree, cx);
+    assert_eq!(
+        service
+            .calls
+            .lock()
+            .iter()
+            .filter(|command| *command == "java.project.listSourcePaths")
+            .count(),
+        1
+    );
+    service.data.lock()["delay_seconds"] = json!(130);
+    project.update(cx, |p, cx| p.refresh_java_project(tree, cx));
+    settle(cx);
+    cx.executor().advance_clock(Duration::from_secs(121));
+    cx.run_until_parked();
+    assert!(
+        matches!(status(&project, tree, cx), JavaImportStatus::Failed(ref error) if error.contains("timed out"))
+    );
+    assert!(Arc::ptr_eq(&initial, &snapshot(&project, tree, cx)));
+    service.data.lock()["delay_seconds"] = Value::Null;
+    project.update(cx, |p, cx| p.refresh_java_project(tree, cx));
+    settle(cx);
+    assert_eq!(status(&project, tree, cx), JavaImportStatus::Ready);
+    let updated = snapshot(&project, tree, cx);
+    assert!(updated.revision > initial.revision);
+    cx.executor().advance_clock(Duration::from_secs(20));
+    cx.run_until_parked();
+    assert!(Arc::ptr_eq(&updated, &snapshot(&project, tree, cx)));
+}
+
+#[gpui::test]
+async fn java_project_retains_confirmed_deletion_across_failed_import(cx: &mut TestAppContext) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(root, json!({"pom.xml":""})).await;
+    let project = Project::test(fs, [root], cx).await;
+    let tree = project.read_with(cx, |p, cx| {
+        p.worktrees(cx).next().expect("tree").read(cx).id()
+    });
+    let service = server(fixture(root), 1, cx);
+    project.update(cx, |p, cx| {
+        p.attach_java_project(tree, service.client.clone(), cx)
+    });
+    settle(cx);
+    assert_eq!(status(&project, tree, cx), JavaImportStatus::Ready);
+    service.data.lock()["projects"] = json!([uri(&root.join("library"))]);
+    service.data.lock()["sourcePaths"]["status"] = json!(false);
+    service.fake.notify::<store::ProjectEvent>(
+        json!({"eventType":210,"data":[uri(&root.join("application"))]}),
+    );
+    settle(cx);
+    assert!(matches!(
+        status(&project, tree, cx),
+        JavaImportStatus::Failed(_)
+    ));
+    service.data.lock()["sourcePaths"]["status"] = json!(true);
+    // JDT can send the deletion before its directory queries catch up.
+    service.data.lock()["projects"] = fixture(root)["projects"].clone();
+    project.update(cx, |p, cx| p.refresh_java_project(tree, cx));
+    settle(cx);
+    assert!(
+        matches!(status(&project, tree, cx), JavaImportStatus::Failed(_)),
+        "a stale list must not acknowledge removal"
+    );
+    service.data.lock()["projects"] = json!([uri(&root.join("library"))]);
+    project.update(cx, |p, cx| p.refresh_java_project(tree, cx));
+    settle(cx);
+    assert_eq!(status(&project, tree, cx), JavaImportStatus::Ready);
+    assert!(
+        snapshot(&project, tree, cx)
+            .module(&root.join("application"))
+            .is_none()
+    );
+    *service.data.lock() = fixture(root);
+    service.fake.notify::<store::ProjectEvent>(
+        json!({"eventType":200,"data":[uri(&root.join("application"))]}),
+    );
+    settle(cx);
+    assert_eq!(status(&project, tree, cx), JavaImportStatus::Ready);
+    service
+        .fake
+        .notify::<store::ProjectEvent>(json!({"eventType":210,"data":[uri(root)]}));
+    settle(cx);
+    assert!(matches!(
+        status(&project, tree, cx),
+        JavaImportStatus::Failed(_)
+    ));
+    service.data.lock()["projects"] = json!([uri(&root.join("application"))]);
+    service.fake.notify::<store::ProjectEvent>(
+        json!({"eventType":200,"data":[uri(&root.join("application"))]}),
+    );
+    settle(cx);
+    assert_eq!(status(&project, tree, cx), JavaImportStatus::Ready);
+    assert!(
+        snapshot(&project, tree, cx)
+            .module(&root.join("library"))
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn java_project_ignores_unrelated_module_notifications_during_cold_import(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let root = Path::new(util::path!("/project"));
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(root, json!({"pom.xml":""})).await;
+    let project = Project::test(fs, [root], cx).await;
+    let tree = project.read_with(cx, |p, cx| {
+        p.worktrees(cx).next().expect("tree").read(cx).id()
+    });
+    let mut data = fixture(root);
+    data["delay_seconds"] = json!(50);
+    let service = server(data, 1, cx);
+    project.update(cx, |p, cx| {
+        p.attach_java_project(tree, service.client.clone(), cx)
+    });
+    settle(cx);
+    for kind in [200, 210] {
+        service.fake.notify::<store::ProjectEvent>(
+            json!({"eventType":kind,"data":[uri(Path::new(util::path!("/other")))]}),
+        );
+        settle(cx);
+    }
+    cx.executor().advance_clock(Duration::from_secs(51));
+    cx.run_until_parked();
+    assert_eq!(status(&project, tree, cx), JavaImportStatus::Ready);
+    assert_eq!(
+        service
+            .calls
+            .lock()
+            .iter()
+            .filter(|name| *name == "java.project.listSourcePaths")
+            .count(),
+        1
+    );
 }

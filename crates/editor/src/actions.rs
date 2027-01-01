@@ -900,6 +900,10 @@ actions!(
         PageUp,
         /// Pastes from clipboard.
         Paste,
+        /// Chooses text copied or cut in this workspace.
+        PasteFromHistory,
+        /// Pastes clipboard text without formatting or conversions.
+        PastePlainText,
         /// Navigates to the previous edit prediction.
         PreviousEditPrediction,
         /// Goes to the previous snippet tabstop if one exists.

@@ -43,6 +43,15 @@ pub(super) fn run_isolated(output: &Path) -> Result<()> {
     fs::create_dir_all(root.join("src/archive"))?;
     fs::write(root.join(STOCK), FIRST)?;
     fs::write(root.join(ARCHIVE), PRICE)?;
+    if env::var_os("LUMA_PASTE_HISTORY_VISUAL").is_some() {
+        let rows = (1..=480)
+            .map(|row| format!("    Package::new({row}, \"入库记录\"),\n"))
+            .collect::<String>();
+        fs::write(
+            root.join("src/packages.rs"),
+            format!("let packages = [\n{rows}];\n"),
+        )?;
+    }
     // SAFETY: main selects one fixture before initializing the GPUI threads.
     unsafe {
         env::set_var("HOME", &home);
@@ -231,6 +240,104 @@ impl Scene<'_> {
                 "Incorrect directory history scope"
             );
         }
+        Ok(())
+    }
+
+    fn paste_history(&self, cx: &mut VisualTestAppContext) -> Result<()> {
+        let project = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.project().clone());
+        let open = |name: &str, cx: &mut VisualTestAppContext| -> Result<Entity<Editor>> {
+            let path = location(&project, self.root, name, cx)?;
+            let open = cx.update_window(self.handle.into(), |_, window, cx| {
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.open_path(path, None, true, window, cx)
+                })
+            })?;
+            cx.background_executor.allow_parking();
+            let result = cx.foreground_executor.block_test(open);
+            cx.background_executor.forbid_parking();
+            let editor = result?
+                .downcast::<Editor>()
+                .context("Expected a source editor")?;
+            cx.update_window(self.handle.into(), |_, window, cx| {
+                window.focus(&editor.focus_handle(cx), cx)
+            })?;
+            cx.run_until_parked();
+            Ok(editor)
+        };
+        let count = |cx: &VisualTestAppContext| {
+            self.workspace.read_with(cx, |workspace, cx| {
+                workspace.paste_history().read(cx).items(cx).count()
+            })
+        };
+        let file = open(STOCK, cx)?;
+        ensure!(count(cx) == 0);
+        self.press("cmd-shift-v", cx);
+        self.capture("01-empty", cx)?;
+        self.press("escape cmd-a cmd-c", cx);
+        ensure!(count(cx) == 1, "copy");
+        open(ARCHIVE, cx)?;
+        self.press("cmd-a cmd-c", cx);
+        ensure!(count(cx) == 2, "second copy");
+        open("src/packages.rs", cx)?;
+        self.press("cmd-a cmd-c", cx);
+        ensure!(count(cx) == 3, "long copy");
+        open(STOCK, cx)?;
+        self.press("cmd-a cmd-c", cx);
+        ensure!(count(cx) == 3, "duplicate");
+        self.press("cmd-shift-v", cx);
+        self.capture("02-history", cx)?;
+        self.press("down", cx);
+        self.capture("03-long", cx)?;
+        self.press("delete", cx);
+        ensure!(count(cx) == 2, "remove");
+        self.press("cmd-f q u o t e", cx);
+        self.capture("04-filter", cx)?;
+        self.press("enter", cx);
+        ensure!(
+            file.read_with(cx, |editor, cx| editor.text(cx) == PRICE),
+            "Paste result"
+        );
+        self.capture("05-paste", cx)?;
+        self.press("cmd-z", cx);
+        ensure!(
+            file.read_with(cx, |editor, cx| editor.text(cx) == FIRST),
+            "Undo result"
+        );
+        self.press("cmd-a cmd-shift-v shift-down", cx);
+        self.capture("06-combine", cx)?;
+        self.press("alt-enter", cx);
+        ensure!(
+            file.read_with(cx, |editor, cx| editor.text(cx)
+                == format!("{PRICE}\n{FIRST}")),
+            "Combined result"
+        );
+        self.capture("07-plain", cx)?;
+        self.press("cmd-z", cx);
+        ensure!(
+            file.read_with(cx, |editor, cx| editor.text(cx) == FIRST),
+            "Combined undo"
+        );
+        self.press("cmd-shift-v", cx);
+        cx.update(|cx| {
+            let project = project.read(cx);
+            let store = project.worktree_store().downgrade();
+            let paths = project
+                .visible_worktrees(cx)
+                .map(|tree| PathTrust::Worktree(tree.read(cx).id()))
+                .collect();
+            TrustedWorktrees::try_get_global(cx)
+                .context("trust")?
+                .update(cx, |trust, cx| {
+                    trust.restrict(store, paths, cx);
+                });
+            anyhow::Ok(())
+        })?;
+        cx.run_until_parked();
+        ensure!(count(cx) == 0, "Restriction clears history");
+        self.capture("08-restricted", cx)?;
+        ensure!(fs::read_to_string(self.root.join(STOCK))? == FIRST);
         Ok(())
     }
 
@@ -444,7 +551,10 @@ pub(super) fn preview(
         }
         Ok(())
     })?;
-    seed(root, &app, cx)?;
+    let paste_history = env::var_os("LUMA_PASTE_HISTORY_VISUAL").is_some();
+    if !paste_history {
+        seed(root, &app, cx)?;
+    }
     cx.run_until_parked();
     let project = trusted(root, &app, cx)?;
     let (width, height) = if output.ends_with("short") {
@@ -490,7 +600,11 @@ pub(super) fn preview(
         handle,
         workspace,
     };
-    let result = scene.run(&panel, cx);
+    let result = if paste_history {
+        scene.paste_history(cx)
+    } else {
+        scene.run(&panel, cx)
+    };
     cx.update_window(handle.into(), |_, window, _| window.remove_window())?;
     cx.run_until_parked();
     result

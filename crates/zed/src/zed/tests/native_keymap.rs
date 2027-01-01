@@ -55,6 +55,84 @@ fn commands(keymap: &gpui::Keymap, key: &str, context: &str, cx: &App) -> Vec<St
 const FULL_EDITOR: &str = "Workspace > Pane > Editor mode=full";
 
 #[gpui::test]
+fn native_keymap_paste_history_owns_source_editors_without_delaying_commit(
+    cx: &mut TestAppContext,
+) {
+    let _app = init_keymap_test(cx);
+    cx.update(|cx| {
+        for platform in ["macos", "windows", "linux"] {
+            let map = platform_keymap(platform, cx);
+            let modifier = if platform == "macos" { "cmd" } else { "ctrl" };
+            let first = |key: &str, context: &str| {
+                commands(&map, &format!("{modifier}-{key}"), context, cx)
+                    .into_iter()
+                    .next()
+            };
+            for extension in ["md", "svg", "csv", "tsv", "jsonl", "java", "rs"] {
+                let context = format!("{FULL_EDITOR} extension={extension}");
+                for (key, action) in [
+                    ("shift-v", "editor::PasteFromHistory"),
+                    ("shift-insert", "editor::PasteFromHistory"),
+                    ("alt-shift-v", "editor::PastePlainText"),
+                    ("v", "editor::Paste"),
+                    ("k", "git_panel::FocusEditor"),
+                    ("alt-z", "git::Restore"),
+                ] {
+                    assert_eq!(
+                        first(key, &context).as_deref(),
+                        Some(action),
+                        "{platform} {extension} {key}"
+                    );
+                }
+            }
+            for context in [
+                "Workspace > Pane > Editor mode=single_line",
+                "Workspace > Picker > Editor mode=single_line",
+                "Workspace > AgentPanel > Editor mode=auto_height",
+                "Workspace > Terminal",
+                "Workspace > Pane > Editor mode=full read_only",
+            ] {
+                assert_ne!(
+                    first("shift-v", context).as_deref(),
+                    Some("editor::PasteFromHistory")
+                );
+                assert_ne!(
+                    first("alt-shift-v", context).as_deref(),
+                    Some("editor::PastePlainText")
+                );
+            }
+            assert_eq!(
+                first(
+                    "shift-v",
+                    "Workspace > AgentPanel > AcpThread > Editor mode=auto_height"
+                )
+                .as_deref(),
+                Some("agent::PasteRaw")
+            );
+            if platform != "macos" {
+                assert_eq!(
+                    first("shift-v", "Workspace > Terminal").as_deref(),
+                    Some("terminal::Paste")
+                );
+            }
+            let mut personal = map;
+            let history = if platform == "macos" {
+                "cmd-shift-v"
+            } else {
+                "ctrl-shift-v"
+            };
+            personal.add_bindings([gpui::KeyBinding::new(history, menu::Cancel, Some("Editor"))]);
+            assert_eq!(
+                commands(&personal, history, FULL_EDITOR, cx)
+                    .first()
+                    .map(String::as_str),
+                Some("menu::Cancel")
+            );
+        }
+    });
+}
+
+#[gpui::test]
 fn native_keymap_temporary_breakpoint_is_not_run_to_cursor(cx: &mut TestAppContext) {
     let _app = init_keymap_test(cx);
     cx.update(|cx| {
@@ -838,6 +916,13 @@ fn assert_native_menu_bindings(cx: &mut App) {
             ("File", "Close Editor", "cmd-w", "ctrl-f4"),
             ("File", "Project Structure…", "cmd-;", "ctrl-alt-shift-s"),
             ("Edit", "Find", "cmd-f", "ctrl-f"),
+            ("Edit", "Paste from History…", "cmd-shift-v", "ctrl-shift-v"),
+            (
+                "Edit",
+                "Paste as Plain Text",
+                "cmd-alt-shift-v",
+                "ctrl-alt-shift-v",
+            ),
             ("Edit", "Duplicate Selection", "cmd-d", "ctrl-d"),
             ("Edit", "Toggle Case", "cmd-shift-u", "ctrl-shift-u"),
             ("Edit", "Select Next Occurrence", "ctrl-g", "alt-j"),

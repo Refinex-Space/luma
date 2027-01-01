@@ -38,6 +38,7 @@ struct PendingClass {
 
 #[derive(Default)]
 pub(super) struct JavaDocuments {
+    pub(super) user_starts: HashMap<WorktreeId, super::java_services::JavaStart>,
     pub(super) restarting: HashMap<(WorktreeId, &'static str), std::sync::Weak<()>>,
     pub(super) pending_restarts:
         HashMap<LanguageServerId, std::sync::Weak<super::java_services::Reload>>,

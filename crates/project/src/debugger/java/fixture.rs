@@ -16,6 +16,15 @@ pub async fn isolated_project(
     folder: &Path,
     cx: &mut TestAppContext,
 ) -> Result<(Entity<Project>, WorktreeId, Arc<LanguageServer>)> {
+    import_project(folder, true, cx).await
+}
+
+pub(crate) async fn import_project(
+    folder: &Path,
+    debug_tools: bool,
+    cx: &mut TestAppContext,
+) -> Result<(Entity<Project>, WorktreeId, Arc<LanguageServer>)> {
+    let clock = Instant::now();
     let root = folder.join("reactor");
     let spec: Value = serde_json::from_slice(&std::fs::read(folder.join("setup.json"))?)?;
     let maven = &spec["options"]["settings"]["java"]["configuration"]["maven"];
@@ -93,17 +102,21 @@ pub async fn isolated_project(
     });
     let mut options = spec["options"].clone();
     let mut bundles = serde_json::from_value::<Vec<String>>(options["bundles"].take())?;
-    let plugins = tools::jdt_plugins(Path::new("/opt/homebrew/bin/jdtls"), &[])
-        .context("Missing JDT installation")?;
-    tools::omit_provided_asm(&mut bundles, &plugins, std::slice::from_ref(&root));
-    ensure!(
-        bundles.len() == 28,
-        "Expected JDT LS 1.62.0 with three matching ASM bundles"
-    );
-    println!(
-        "JDT provides three verified ASM bundles, loading {} others",
-        bundles.len()
-    );
+    if debug_tools {
+        let plugins = tools::jdt_plugins(Path::new("/opt/homebrew/bin/jdtls"), &[])
+            .context("Missing JDT installation")?;
+        tools::omit_provided_asm(&mut bundles, &plugins, std::slice::from_ref(&root));
+        ensure!(
+            bundles.len() == 28,
+            "Expected JDT LS 1.62.0 with three matching ASM bundles"
+        );
+        println!(
+            "JDT provides three verified ASM bundles, loading {} others",
+            bundles.len()
+        );
+    } else {
+        ensure!(bundles.is_empty());
+    }
     options["bundles"] = json!(bundles);
     let settings = options["settings"].clone();
     server
@@ -179,6 +192,9 @@ pub async fn isolated_project(
         cx.executor().timer(Duration::from_millis(50)).await;
     }
     drop(startup);
+    if !debug_tools {
+        println!("import start_ms={}", clock.elapsed().as_millis());
+    }
     project.update(cx, |project, cx| {
         project.lsp_store().update(cx, |store, cx| {
             store.register_supplementary_language_server_for_test(
@@ -187,26 +203,41 @@ pub async fn isolated_project(
                 server.clone(),
                 cx,
             );
-            store.java_debug_tools_initialized(id);
+            if debug_tools {
+                store.java_debug_tools_initialized(id);
+            }
         });
         project.attach_java_project(tree_id, server.clone(), cx);
     });
+    let import_start = Instant::now();
+    let mut last = None;
     loop {
-        let status = project.read_with(cx, |project, _| {
-            project
-                .java_project(tree_id)
-                .expect("import")
-                .status()
-                .clone()
+        let (status, progress) = project.read_with(cx, |project, _| {
+            let state = project.java_project(tree_id).expect("import");
+            (state.status().clone(), state.import_progress())
         });
+        if !debug_tools && progress != last {
+            println!(
+                "stage {progress:?} elapsed_ms={}",
+                clock.elapsed().as_millis()
+            );
+            last = progress;
+        }
         if status == JavaImportStatus::Ready {
             break;
         }
-        ensure!(
-            status == JavaImportStatus::Loading && start.elapsed() < Duration::from_secs(90),
-            "Java project import {status:?}"
-        );
+        if status != JavaImportStatus::Loading
+            || import_start.elapsed() > Duration::from_secs(if debug_tools { 90 } else { 240 })
+        {
+            if let Some(shutdown) = server.shutdown() {
+                shutdown.await.context("failed import shutdown")?;
+            }
+            anyhow::bail!("Java project import {status:?}");
+        }
         cx.executor().timer(Duration::from_millis(50)).await;
+    }
+    if !debug_tools {
+        println!("import ready_ms={}", clock.elapsed().as_millis());
     }
     Ok((project, tree_id, server))
 }

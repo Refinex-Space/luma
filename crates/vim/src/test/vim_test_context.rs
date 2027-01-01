@@ -153,7 +153,20 @@ impl VimTestContext {
             });
         });
 
+        // The initial Vim focus update changes the command target's selection.
+        cx.run_until_parked();
         Self { cx }
+    }
+
+    pub fn bind_palette_shortcut(&mut self) {
+        // Vim records keystroke events, which direct action dispatch skips.
+        self.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "cmd-shift-p",
+                zed_actions::command_palette::Toggle,
+                Some("Editor"),
+            )])
+        });
     }
 
     pub fn update_entity<F, T, R>(&mut self, entity: Entity<T>, update: F) -> R

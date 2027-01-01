@@ -801,6 +801,10 @@ impl EditorElement {
             register_action(editor, window, Editor::kill_ring_cut);
             register_action(editor, window, Editor::kill_ring_yank);
             register_action(editor, window, Editor::paste);
+            if editor.read(cx).supports_text_paste(cx) {
+                register_action(editor, window, Editor::paste_from_history);
+                register_action(editor, window, Editor::paste_plain_text);
+            }
             register_action(editor, window, Editor::undo);
             register_action(
                 editor,

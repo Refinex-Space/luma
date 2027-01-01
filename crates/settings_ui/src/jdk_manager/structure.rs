@@ -1,5 +1,6 @@
 mod build_tools;
 mod environment;
+mod java_support;
 mod model;
 pub(super) use environment::apply_installations;
 pub(crate) use environment::observe_service_failures;
@@ -222,7 +223,7 @@ fn check_directory_target(
 
 fn import_hint() -> Label {
     detail(
-        ui::t("Open a Java file or sync the build to load the project model."),
+        ui::t("Check Java support and load the model on the Project page."),
         Color::Muted,
     )
 }
@@ -242,6 +243,7 @@ pub(super) struct Structure {
     index: Index,
     tools: build_tools::BuildTools,
     environment: environment::State,
+    java_support: java_support::State,
     indexing: Option<Task<()>>,
     modules_scroll: ScrollHandle,
     page: usize,
@@ -351,6 +353,7 @@ fn open_target(
                     manager.structure = Some(Structure {
                         tools: Default::default(),
                         environment: Default::default(),
+                        java_support: Default::default(),
                         saved: manager.settings.clone(),
                         owner: owner.downgrade(),
                         original,
@@ -400,6 +403,7 @@ fn open_target(
                     })
                     .detach();
                     manager.observe_environment(cx);
+                    manager.observe_java_support(cx);
                     let weak = cx.weak_entity();
                     window.on_window_should_close(cx, move |window, cx| {
                         weak.update(cx, |this, cx| this.can_close(window, cx))
@@ -1272,9 +1276,6 @@ impl JdkManager {
                     }
                     for launcher in &model.launchers {
                         overview = overview.child(detail(launcher.clone(), Color::Muted));
-                    }
-                    if !model.imported && !model.loading {
-                        overview = overview.child(import_hint());
                     }
                 }
                 overview

@@ -973,6 +973,7 @@ mod test {
         let mut cx = VimTestContext::new(cx, true).await;
 
         cx.set_state("ˇhello\n", Mode::Normal);
+        cx.bind_palette_shortcut();
         cx.simulate_keystrokes("4 i j cmd-shift-p escape");
         cx.simulate_keystrokes("escape");
         cx.assert_state("ˇjhello\n", Mode::Normal);

@@ -881,6 +881,18 @@ impl Editor {
                 menu = action(menu, ui::t("Copy"), Box::new(Copy), false);
                 menu = action(menu, ui::t("Copy and Trim"), Box::new(CopyAndTrim), false);
                 menu = action(menu, ui::t("Paste"), Box::new(Paste), read_only);
+                menu = action(
+                    menu,
+                    ui::t("Paste from History…"),
+                    Box::new(crate::PasteFromHistory),
+                    read_only,
+                );
+                menu = action(
+                    menu,
+                    ui::t("Paste as Plain Text"),
+                    Box::new(crate::PastePlainText),
+                    read_only,
+                );
             }
             menu = action(
                 menu.separator(),

@@ -14,6 +14,8 @@ pub use usages::{
 };
 
 #[cfg(test)]
+mod large_import;
+#[cfg(test)]
 mod tests;
 
 use std::{
@@ -24,6 +26,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 pub use graph::JavaDependencyGraph;
+pub use jdt::JavaImportProgress;
 pub(crate) use jdt::{default_sdk, source_attachment};
 use serde::Deserialize;
 pub(crate) use store::JavaProjects;

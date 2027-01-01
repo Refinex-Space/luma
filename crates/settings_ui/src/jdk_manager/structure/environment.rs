@@ -1,12 +1,30 @@
 use super::build_tools::Access;
 use super::*;
 use project::{
-    LspStoreEvent, java_project::JavaImportStatus, java_runtime::JdkOrigin,
-    lsp_store::JavaServerStatus, spring::SpringStatus,
+    LspStoreEvent,
+    java_project::{JavaImportProgress, JavaImportStatus},
+    java_runtime::JdkOrigin,
+    lsp_store::JavaServerStatus,
+    spring::SpringStatus,
 };
 use settings::{SettingsContent, SettingsFile};
 use std::collections::BTreeMap;
 use workspace::{Toast, notifications::NotificationId};
+
+fn import_message(progress: JavaImportProgress) -> String {
+    match progress {
+        JavaImportProgress::Discovering => ui::t("Discovering Java modules…").into(),
+        JavaImportProgress::SourceRoots { modules } => {
+            ui::t("Reading source roots for {count} Java modules…")
+                .replace("{count}", &modules.to_string())
+        }
+        JavaImportProgress::Classpaths { completed, total } => format!(
+            "{} · {completed}/{total}",
+            ui::t("Resolving Java classpaths")
+        ),
+        JavaImportProgress::Verifying => ui::t("Checking Java module changes…").into(),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -769,12 +787,28 @@ impl JdkManager {
             cx.notify();
             return;
         }
-        if let Some(state) = &mut self.structure {
-            state.environment.busy = Some(Operation::Restart);
-        }
         let start = self.project.update(cx, |project, cx| {
             project.restart_java_language_server(access.tree, role, cx)
         });
+        self.track_service_start(access, start, cx);
+    }
+
+    pub(super) fn resume_java(&mut self, access: &Access, cx: &mut Context<Self>) {
+        let start = self.project.update(cx, |project, cx| {
+            project.resume_java_language_server(access.tree, cx)
+        });
+        self.track_service_start(access.clone(), start, cx);
+    }
+
+    fn track_service_start(
+        &mut self,
+        access: Access,
+        start: Task<Result<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = &mut self.structure {
+            state.environment.busy = Some(Operation::Restart);
+        }
         self.status = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1076,17 +1110,11 @@ impl JdkManager {
         (!parts.is_empty()).then(|| (parts.join(" · "), Color::Muted))
     }
 
-    pub(super) fn import_status(&self, _window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn import_status(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(access) = self.build_access(cx) else {
             return div();
         };
-        let project = self.project.read(cx);
-        let mut imports = project
-            .java_projects_for_worktree(access.tree)
-            .map(|(_, state)| state);
-        let state = imports.next();
-        let multiple = imports.next().is_some();
-        let services = project.java_servers(access.tree, cx);
+        let services = self.project.read(cx).java_servers(access.tree, cx);
         let failed = services.iter().any(|service| {
             service.role == JdkRole::Jdtls && service.status == JavaServerStatus::Failed
         });
@@ -1097,6 +1125,23 @@ impl JdkManager {
             .preview
             .as_ref()
             .is_some_and(|preview| preview.jdt_launcher.is_none());
+        if !launcher_missing
+            && !starting
+            && services
+                .iter()
+                .filter(|server| server.role == JdkRole::Jdtls)
+                .count()
+                < 2
+            && let Some(control) = self.java_support_control(&access, window, cx)
+        {
+            return control;
+        }
+        let project = self.project.read(cx);
+        let mut imports = project
+            .java_projects_for_worktree(access.tree)
+            .map(|(_, state)| state);
+        let state = imports.next();
+        let multiple = imports.next().is_some();
         let (label, color) = if failed {
             (ui::t("JDT LS could not start."), Color::Error)
         } else if starting {
@@ -1114,6 +1159,15 @@ impl JdkManager {
                     (ui::t("Waiting for build synchronization."), Color::Warning)
                 }
                 Some(JavaImportStatus::Restricted) => (ui::t("Restricted Mode"), Color::Warning),
+                Some(JavaImportStatus::Failed(error))
+                    if error.ends_with("timed out")
+                        && state.is_some_and(|state| state.snapshot().is_some()) =>
+                {
+                    (
+                        ui::t("Java import timed out. Showing the last successful model."),
+                        Color::Warning,
+                    )
+                }
                 Some(JavaImportStatus::Failed(_))
                     if state.is_some_and(|state| state.snapshot().is_some()) =>
                 {
@@ -1132,6 +1186,10 @@ impl JdkManager {
                         Color::Warning,
                     )
                 }
+                Some(JavaImportStatus::Failed(error)) if error.ends_with("timed out") => (
+                    ui::t("Java import timed out. Reload the project to retry."),
+                    Color::Error,
+                ),
                 Some(JavaImportStatus::Failed(_)) => (
                     ui::t("Java import failed. Check the build tools and dependencies."),
                     Color::Error,
@@ -1142,6 +1200,17 @@ impl JdkManager {
                 ),
                 None => (ui::t("Java model not loaded"), Color::Muted),
             }
+        };
+        let label: SharedString = if !multiple
+            && !starting
+            && !failed
+            && let Some(state) = state
+            && state.status() == &JavaImportStatus::Loading
+            && let Some(progress) = state.import_progress()
+        {
+            import_message(progress).into()
+        } else {
+            label.into()
         };
         let check = failed || launcher_missing;
         let action = if check {
@@ -1159,7 +1228,7 @@ impl JdkManager {
             .child(
                 div()
                     .id("java-import-message")
-                    .aria_label(label)
+                    .aria_label(label.clone())
                     .role(if color == Color::Error {
                         Role::Alert
                     } else {
@@ -1190,7 +1259,7 @@ impl JdkManager {
                                         })),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.build_access(cx).as_ref() != Some(&access) {
+                            if this.java_owner(&access, cx).is_none() {
                                 return;
                             }
                             if check {
@@ -1286,6 +1355,15 @@ impl JdkManager {
         let Some(access) = self.build_access(cx) else {
             return content;
         };
+        if role == JdkRole::Jdtls
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.jdt_launcher.is_some())
+            && let Some(control) = self.java_support_control(&access, window, cx)
+        {
+            return content.child(control);
+        }
         let jar = if role == JdkRole::Spring {
             self.spring_jar(cx)
         } else {
@@ -1407,7 +1485,7 @@ impl JdkManager {
             .disabled(self.busy() || pending || missing)
             .aria_label(format!("{label} · {}", role_name(role, false)))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.build_access(cx).as_ref() == Some(&access) {
+                if this.java_owner(&access, cx).is_some() {
                     this.restart_service(role, cx);
                 }
             }))

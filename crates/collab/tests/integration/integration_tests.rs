@@ -7863,7 +7863,13 @@ async fn test_right_click_menu_behind_collab_panel(cx: &mut TestAppContext) {
 
     cx.simulate_resize(size(px(300.), px(300.)));
 
-    cx.simulate_keystrokes("cmd-n cmd-n cmd-n");
+    for _ in 0..3 {
+        cx.dispatch_action(workspace::NewFile);
+        cx.run_until_parked();
+    }
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.items(cx).count(), 3)
+    });
     cx.update(|window, _cx| window.refresh());
 
     let right_click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
@@ -7910,15 +7916,24 @@ async fn test_pane_split_left(cx: &mut TestAppContext) {
     let (_, client) = TestServer::start1(cx).await;
     let (workspace, cx) = client.build_test_workspace(cx).await;
 
-    cx.simulate_keystrokes("cmd-n");
+    // Keep the timeout check independent of the platform's single-stroke Commit action.
+    cx.update(|_, cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "ctrl-alt-f11 left",
+            workspace::pane::SplitLeft::default(),
+            Some("Pane"),
+        )]);
+    });
+    cx.dispatch_action(workspace::NewFile);
+    cx.run_until_parked();
     workspace.update(cx, |workspace, cx| {
         assert!(workspace.items(cx).collect::<Vec<_>>().len() == 1);
     });
-    cx.simulate_keystrokes("cmd-k left");
+    cx.simulate_keystrokes("ctrl-alt-f11 left");
     workspace.update(cx, |workspace, cx| {
         assert!(workspace.items(cx).collect::<Vec<_>>().len() == 2);
     });
-    cx.simulate_keystrokes("cmd-k");
+    cx.simulate_keystrokes("ctrl-alt-f11");
     // Sleep past the historical timeout to ensure the multi-stroke binding
     // still fires now that unambiguous prefixes no longer auto-expire.
     cx.executor().advance_clock(Duration::from_secs(2));

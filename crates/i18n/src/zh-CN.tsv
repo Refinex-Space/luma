@@ -3065,7 +3065,22 @@ Unresolved module	未解析的模块
 Circular dependency	循环依赖
 Maven model needs synchronization.	Maven 项目需要重新同步。
 Unresolved dependency	未解析的依赖
-Open a Java file or sync the build to load the project model.	打开 Java 文件或同步构建项目以加载工程模型。
+Check Java support and load the model on the Project page.	在“项目”页检查 Java 支持并加载模型。
+Install the Java extension to load this project.	安装 Java 扩展后即可加载此项目。
+Java extension installation failed. Check your connection and retry.	Java 扩展安装失败。请检查网络连接后重试。
+Installing Java support…	正在安装 Java 支持…
+Removing Java support…	正在移除 Java 支持…
+Java is installed, but JDT LS is not registered.	已安装 Java 扩展，JDT LS 尚未注册。
+Reloading the Java extension…	正在重新加载 Java 扩展…
+Java language services are disabled in settings.	设置中已禁用 Java 语言服务。
+JDT LS is excluded by the Java language server list.	Java 语言服务器列表已排除 JDT LS。
+JDT LS was stopped for this session.	本次会话已停止 JDT LS。
+Java support is unavailable. Restart Luma to load extensions.	Java 支持不可用。请重启 Luma 以加载扩展。
+Install Java extension	安装 Java 扩展
+Retry installation	重试安装
+Reload Java extension	重新加载 Java 扩展
+Java language settings…	Java 语言设置…
+Start JDT LS	启动 JDT LS
 Filter modules or libraries	筛选模块或依赖库
 Paths	路径
 No source directories	未找到源码目录
@@ -3208,6 +3223,14 @@ Password	密码
 Password or API key (no username)	密码或 API 密钥（密钥无需用户名）
 Past Week	上周
 Paste	粘贴
+Paste from History…	从历史记录粘贴…
+Filter by file or text	按文件或文本筛选
+Remove selected entries	删除所选记录
+Nothing copied in this workspace	此工作区还没有复制记录
+No matching entries	没有匹配的记录
+Clipboard history	剪贴板历史记录
+Preview truncated	仅显示部分预览
+Choose Content to Paste	选择要粘贴的内容
 Paste Text	粘贴文本
 Paste a GitHub .md URL	请粘贴 GitHub 上的 .md 文件链接
 Paste a GitHub .md URL to fetch it and fill out the form. For private files, Luma retries using GITHUB_TOKEN, if set.	粘贴 GitHub 上的 .md 文件链接即可自动填充表单。对于私有文件，如已设置 GITHUB_TOKEN，应用将使用该令牌重试。
@@ -8841,6 +8864,12 @@ Starting JDT LS…	正在启动 JDT LS…
 Multiple Java services are active in this project.	此项目中有多个 Java 服务正在运行。
 Java model ready	Java 项目模型已就绪
 Importing Java modules…	正在导入 Java 模块…
+Discovering Java modules…	正在识别 Java 模块…
+Reading source roots for {count} Java modules…	正在读取 {count} 个 Java 模块的源码根目录…
+Resolving Java classpaths	正在解析 Java 类路径
+Checking Java module changes…	正在核对 Java 模块变更…
+Java import timed out. Showing the last successful model.	Java 导入超时，当前显示上次成功导入的模型。
+Java import timed out. Reload the project to retry.	Java 导入超时。重新加载项目后重试。
 Java import failed. Showing the last successful model.	Java 导入失败。当前显示上次成功导入的模型。
 No Java modules were imported. Check the build tools and dependencies.	未导入任何 Java 模块。请检查构建工具和依赖。
 Java model not loaded	尚未加载 Java 项目模型

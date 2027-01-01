@@ -24,7 +24,7 @@ mod inlay_hints;
 pub(crate) mod java;
 pub mod java_diagnostic;
 mod java_services;
-pub use java_services::{JavaServerInfo, JavaServerStatus};
+pub use java_services::{JavaServerInfo, JavaServerStatus, JavaSupport};
 pub mod json_language_server_ext;
 pub mod log_store;
 pub mod lsp_ext_command;
@@ -488,7 +488,7 @@ impl LocalLspStore {
             Some(state.id)
         } else {
             if start_mode == LanguageServerStartMode::Automatic
-                && !self.can_start_language_server(&key.name)
+                && !self.can_start_in_worktree(key.worktree_id, &key.name, cx)
             {
                 return None;
             }
@@ -7316,7 +7316,7 @@ impl LspStore {
                                     language.name(),
                                 ),
                             };
-                            if local.can_start_language_server(&key.name) {
+                            if local.can_start_in_worktree(key.worktree_id, &key.name, cx) {
                                 local.language_server_ids.remove(&key);
                             }
 
@@ -14668,6 +14668,7 @@ impl LspStore {
     pub fn stop_all_language_servers(&mut self, cx: &mut Context<Self>) {
         if let Some(local) = self.as_local_mut() {
             local.auto_start_language_servers = false;
+            local.java.user_starts.clear();
             local.language_server_start_overrides.clear();
         }
         self.shutdown_all_language_servers(cx).detach();
@@ -14708,6 +14709,7 @@ impl LspStore {
     pub fn restart_all_language_servers(&mut self, cx: &mut Context<Self>) {
         if let Some(local) = self.as_local_mut() {
             local.auto_start_language_servers = true;
+            local.java.user_starts.clear();
             local.language_server_start_overrides.clear();
         }
         let buffers = self.buffer_store.read(cx).buffers().collect();
@@ -14803,6 +14805,9 @@ impl LspStore {
             let (stopped_names, task) =
                 self.stop_local_language_servers_for_buffers(&buffers, also_stop_servers, cx);
             if let Some(local) = self.as_local_mut() {
+                if stopped_names.contains(&java_runtime::JDTLS) {
+                    local.java.user_starts.clear();
+                }
                 local
                     .language_server_start_overrides
                     .extend(stopped_names.into_iter().map(|name| (name, false)));

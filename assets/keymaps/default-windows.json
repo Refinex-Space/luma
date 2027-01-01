@@ -120,6 +120,15 @@
     },
   },
   {
+    "context": "Editor && mode == full && !read_only && !masked && !multibuffer && !renaming && !inline_input && !AgentPanel && !AcpThread && !Picker && !Terminal && !PasteHistory",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-shift-insert": "editor::PasteFromHistory",
+      "ctrl-shift-v": "editor::PasteFromHistory",
+      "ctrl-alt-shift-v": "editor::PastePlainText",
+    },
+  },
+  {
     "context": "Editor && mode == full",
     "use_key_equivalents": true,
     "bindings": {
@@ -253,10 +262,10 @@
     },
   },
   {
-    "context": "Editor && !agent_diff",
+    "context": "Editor && !agent_diff && !AgentPanel && !AcpThread",
     "use_key_equivalents": true,
     "bindings": {
-      "ctrl-k ctrl-r": "git::Restore",
+      "ctrl-alt-z": "git::Restore",
       "alt-y": "git::StageAndNext",
       "shift-alt-y": "git::UnstageAndNext",
     },
@@ -635,30 +644,6 @@
       "ctrl-shift-t": "pane::ReopenClosedItem",
       "ctrl-alt-left": "pane::GoBack",
       "ctrl-alt-right": "pane::GoForward",
-    },
-  },
-  {
-    "context": "Editor && extension == md",
-    "use_key_equivalents": true,
-    "bindings": {
-      "ctrl-k v": "markdown::OpenPreviewToTheSide",
-      "ctrl-shift-v": "markdown::OpenPreview",
-    },
-  },
-  {
-    "context": "Editor && extension == svg",
-    "use_key_equivalents": true,
-    "bindings": {
-      "ctrl-k v": "svg::OpenPreviewToTheSide",
-      "ctrl-shift-v": "svg::OpenPreview",
-    },
-  },
-  {
-    "context": "Editor && (extension == csv || extension == tsv || extension == ssv || extension == psv || extension == jsonl || extension == ndjson)",
-    "use_key_equivalents": true,
-    "bindings": {
-      "ctrl-k v": "tabular_data::OpenPreviewToTheSide",
-      "ctrl-shift-v": "tabular_data::OpenPreview",
     },
   },
   {
@@ -1263,7 +1248,7 @@
       "ctrl-shift-enter": "git::Amend",
       "ctrl-space": "git::StageAll",
       "ctrl-shift-space": "git::UnstageAll",
-      "ctrl-k ctrl-r": "git::RestoreAndNext",
+      "ctrl-alt-z": "git::RestoreAndNext",
     },
   },
   {

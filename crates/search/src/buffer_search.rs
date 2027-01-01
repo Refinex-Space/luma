@@ -3839,6 +3839,14 @@ mod tests {
     #[gpui::test]
     async fn test_cmd_e_then_cmd_g_uses_selection_for_find(cx: &mut TestAppContext) {
         init_globals(cx);
+        // Exercise an explicit personal binding without replacing Recent Files in the defaults.
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "cmd-e",
+                UseSelectionForFind,
+                Some("Editor"),
+            )])
+        });
         let app_state = cx.update(AppState::test);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
         let buffer = cx.new(|cx| {
