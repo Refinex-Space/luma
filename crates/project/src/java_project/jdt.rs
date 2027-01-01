@@ -7,6 +7,19 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use url::Url;
 
+// Eclipse resolves the entire workspace classpath on its first source-root
+// query. Keep this budget separate from interactive requests and incremental edits.
+const SOURCE_ROOT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const IMPORT_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JavaImportProgress {
+    Discovering,
+    SourceRoots { modules: usize },
+    Classpaths { completed: usize, total: usize },
+    Verifying,
+}
+
 const KEYS: &[&str] = &[
     "org.eclipse.jdt.ls.core.natureIds",
     "org.eclipse.jdt.ls.core.classpathEntries",
@@ -256,16 +269,25 @@ async fn command<T: DeserializeOwned>(
     name: &'static str,
     arguments: Vec<Value>,
 ) -> Result<T> {
-    let value = server
+    let timeout = if name == "java.project.listSourcePaths" {
+        SOURCE_ROOT_TIMEOUT
+    } else {
+        Duration::from_secs(30)
+    };
+    let response = server
         .request::<lsp::request::ExecuteCommand>(
             lsp::ExecuteCommandParams {
                 command: name.into(),
                 arguments,
                 ..Default::default()
             },
-            Duration::from_secs(30),
+            timeout,
         )
-        .await
+        .await;
+    if matches!(response, util::ConnectionResult::Timeout) {
+        anyhow::bail!("{name} timed out");
+    }
+    let value = response
         .into_response()
         .map_err(|_| anyhow::anyhow!("{name} failed"))?
         .with_context(|| format!("{name} returned no project data"))?;
@@ -287,6 +309,7 @@ pub(super) async fn project_directories(
 }
 
 pub(super) struct Import {
+    pub progress: Option<async_channel::Sender<JavaImportProgress>>,
     pub server: Arc<LanguageServer>,
     pub root: Arc<Path>,
     pub revision: u64,
@@ -298,14 +321,13 @@ pub(super) struct Import {
 
 impl Import {
     pub(super) async fn recover(
-        self,
+        mut self,
         required: &BTreeSet<PathBuf>,
         confirmed: bool,
     ) -> Result<JavaProjectSnapshot> {
+        self.changed = None;
         let previous = self.previous.clone();
-        let server = self.server.clone();
         let snapshot = self.run().await?;
-        let java = project_directories(&server, &snapshot.root, false).await?;
         let imported = snapshot
             .modules()
             .filter(|module| module.kind != JavaProjectKind::Container)
@@ -314,7 +336,7 @@ impl Import {
         // M2E can add the second Java nature while the first module's settings
         // are in flight. Never publish that one-module intermediate result.
         ensure!(
-            !imported.is_empty() && required.is_subset(&imported) && java == imported,
+            !imported.is_empty() && required.is_subset(&imported),
             "Waiting for JDT project import"
         );
         // A projectConfigurationsUpdate notification has no response. The
@@ -328,7 +350,20 @@ impl Import {
     }
 
     pub(super) async fn run(self) -> Result<JavaProjectSnapshot> {
+        let server = self.server.clone();
+        let deadline = server.request_timer(IMPORT_TIMEOUT);
+        futures::pin_mut!(deadline);
+        let load = self.load();
+        futures::pin_mut!(load);
+        match futures::future::select(load, deadline).await {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(_) => anyhow::bail!("Java project import timed out"),
+        }
+    }
+
+    async fn load(self) -> Result<JavaProjectSnapshot> {
         let Self {
+            progress,
             server,
             root,
             revision,
@@ -337,7 +372,14 @@ impl Import {
             deleted,
             default_sdk,
         } = self;
+        let report = |phase| -> Result<()> {
+            if let Some(updates) = &progress {
+                updates.try_send(phase).context("Java import cancelled")?;
+            }
+            Ok(())
+        };
         let mut modules = BTreeMap::new();
+        let mut full_import = false;
         let mut requests = BTreeMap::new();
         if let (Some(previous), Some(changed)) = (&previous, &changed)
             && !changed.is_empty()
@@ -354,6 +396,7 @@ impl Import {
                 requests.insert(path, uri.to_string());
             }
         } else {
+            full_import = true;
             let java: Vec<String> = command(&server, "java.project.getAll", vec![]).await?;
             let all: Vec<String> = command(
                 &server,
@@ -367,7 +410,7 @@ impl Import {
                 }
             }
             ensure!(
-                !requests.is_empty() || !deleted.is_empty(),
+                !requests.is_empty() || (previous.is_some() && !deleted.is_empty()),
                 "Waiting for JDT project import"
             );
             let all = all
@@ -385,10 +428,7 @@ impl Import {
                 {
                     ensure!(
                         requests.contains_key(&module.directory)
-                            || module
-                                .directory
-                                .ancestors()
-                                .any(|path| deleted.contains(path)),
+                            != deleted.contains(&module.directory),
                         "Waiting for JDT to confirm project removal"
                     );
                 }
@@ -418,6 +458,9 @@ impl Import {
             });
             let mut names = BTreeMap::<PathBuf, BTreeSet<String>>::new();
             if !reuse_names {
+                report(JavaImportProgress::SourceRoots {
+                    modules: requests.len(),
+                })?;
                 let source_paths: SourcePaths =
                     command(&server, "java.project.listSourcePaths", vec![]).await?;
                 ensure!(source_paths.status, "JDT source paths unavailable");
@@ -430,6 +473,9 @@ impl Import {
                     }
                 }
             }
+            let total = requests.len();
+            let mut completed = 0;
+            report(JavaImportProgress::Classpaths { completed, total })?;
             let results = stream::iter(requests)
                 .map(|(path, uri)| {
                     let server = server.clone();
@@ -446,6 +492,10 @@ impl Import {
                 .buffer_unordered(4);
             futures::pin_mut!(results);
             while let Some((path, settings)) = results.try_next().await? {
+                completed += 1;
+                if completed == total || completed % 8 == 0 {
+                    report(JavaImportProgress::Classpaths { completed, total })?;
+                }
                 let mut module = settings.module(&root, path.clone(), &names)?;
                 if reuse_names && let Some(previous) = modules.get(&path) {
                     module.name.clone_from(&previous.name);
@@ -455,6 +505,19 @@ impl Import {
                 }
                 modules.insert(path, Arc::new(module));
             }
+        }
+        if full_import {
+            // A large Maven import can gain or lose Java natures while settings
+            // are in flight, without an accompanying classpath notification.
+            report(JavaImportProgress::Verifying)?;
+            let current = project_directories(&server, &root, false).await?;
+            ensure!(
+                current.iter().eq(modules
+                    .iter()
+                    .filter(|(_, module)| module.kind != JavaProjectKind::Container)
+                    .map(|(directory, _)| directory)),
+                "JDT project list changed during import"
+            );
         }
         Ok(JavaProjectSnapshot::index(
             revision,

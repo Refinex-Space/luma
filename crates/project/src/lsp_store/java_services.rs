@@ -930,8 +930,17 @@ mod tests {
             .to_string();
         let source = root.join("src");
         let directories = json!([uri]);
+        let latency = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let delay = latency.clone();
         let _messages =
-            server.set_request_handler::<lsp::request::ExecuteCommand, _, _>(move |params, _| {
+            server.set_request_handler::<lsp::request::ExecuteCommand, _, _>(move |params, cx| {
+                let timer = if params.command == "java.project.listSourcePaths" {
+                    let seconds = delay.load(std::sync::atomic::Ordering::Relaxed);
+                    (seconds > 0)
+                        .then(|| cx.background_executor().timer(Duration::from_secs(seconds)))
+                } else {
+                    None
+                };
                 let value = match params.command.as_str() {
                     "java.project.getAll" => directories.clone(),
                     "java.project.listSourcePaths" => {
@@ -943,7 +952,12 @@ mod tests {
                     }),
                     command => panic!("unexpected JDT command {command}"),
                 };
-                async move { Ok(Some(value)) }
+                async move {
+                    if let Some(timer) = timer {
+                        timer.await;
+                    }
+                    Ok(Some(value))
+                }
             });
         let tick = |cx: &mut TestAppContext| {
             cx.run_until_parked();
@@ -990,6 +1004,40 @@ mod tests {
         }
         assert!(pending.is_ready(), "confirmed classpath was ignored");
         pending.await.expect("unchanged model confirmed");
+
+        let approval = prepare(cx);
+        latency.store(130, std::sync::atomic::Ordering::Relaxed);
+        let pending = project.update(cx, |project, cx| project.reload_java_model(approval, cx));
+        server.receive_notification::<ConfigurationUpdate>().await;
+        tick(cx);
+        latency.store(75, std::sync::atomic::Ordering::Relaxed);
+        server.notify::<ProjectEvent>(json!({"eventType":100,"data":uri}));
+        for _ in 0..110 {
+            tick(cx);
+        }
+        assert!(!pending.is_ready());
+        latency.store(100, std::sync::atomic::Ordering::Relaxed);
+        server.notify::<ProjectEvent>(json!({"eventType":100,"data":uri}));
+        for _ in 0..110 {
+            tick(cx);
+        }
+        server.notify::<ProjectEvent>(json!({"eventType":100,"data":uri}));
+        for _ in 0..150 {
+            tick(cx);
+        }
+        assert!(pending.is_ready());
+        assert!(pending.await.is_err());
+        for _ in 0..80 {
+            tick(cx);
+        }
+        project.read_with(cx, |project, _| {
+            let state = project.java_project(tree).expect("project");
+            assert!(matches!(
+                state.status(),
+                crate::java_project::JavaImportStatus::Failed(_)
+            ));
+            assert_eq!(state.import_progress(), None);
+        });
     }
 
     #[gpui::test]

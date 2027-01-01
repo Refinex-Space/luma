@@ -1,4 +1,4 @@
-use super::{JavaProjectKind, JavaProjectSnapshot, jdt};
+use super::{JavaImportProgress, JavaProjectKind, JavaProjectSnapshot, jdt};
 use crate::{
     Project, ProjectPath,
     java_runtime::JDTLS,
@@ -69,6 +69,7 @@ pub struct JavaProjectState {
     tree: WorktreeId,
     session: u64,
     status: JavaImportStatus,
+    progress: Option<JavaImportProgress>,
     snapshot: Option<Arc<JavaProjectSnapshot>>,
     // Retain JDT's inputs separately. A clean build or a new profile must
     // be able to remove roots previously contributed by the build adapter.
@@ -146,6 +147,7 @@ impl JavaProjectState {
                 self.generated_watch = None;
                 self.generation += 1;
                 self.task = None;
+                self.progress = None;
                 self.status =
                     JavaImportStatus::Failed("Could not refresh JDT generated sources".into());
                 return Err(error);
@@ -154,6 +156,10 @@ impl JavaProjectState {
         self.generated_cache = cache;
         self.generated_retry.clear();
         Ok(())
+    }
+
+    pub fn import_progress(&self) -> Option<JavaImportProgress> {
+        self.progress
     }
 
     pub fn status(&self) -> &JavaImportStatus {
@@ -174,6 +180,7 @@ impl JavaProjectState {
     }
 
     fn restrict(&mut self) {
+        self.progress = None;
         self.generation += 1;
         self.task = None;
         self.snapshot = None;
@@ -886,13 +893,17 @@ impl Project {
             })??;
             // M2E may add Java natures without emitting any classpath event.
             // Recheck the actual model with backoff, never resubmit the build.
-            let mut delays = [400, 600, 1000, 1500, 2000, 3000, 4000, 6000, 8000, 11000]
-                .into_iter()
-                .peekable();
-            while let Some(delay) = delays.next() {
-                cx.background_executor()
-                    .timer(Duration::from_millis(delay))
-                    .await;
+            use futures::FutureExt as _;
+            let mut delays =
+                [400, 600, 1000, 1500, 2000, 3000, 4000, 6000, 8000, 11000].into_iter();
+            let mut delay = delays.next().context(unconfirmed())?;
+            let timeout = cx.background_executor().timer(jdt::IMPORT_TIMEOUT).fuse();
+            futures::pin_mut!(timeout);
+            loop {
+                let expired = futures::select_biased! {
+                    _ = timeout => true,
+                    _ = cx.background_executor().timer(Duration::from_millis(delay)).fuse() => false,
+                };
                 let ready = project.update(cx, |project, cx| {
                     ensure!(reload.current(project, cx), "{stale}");
                     let state = project.java_project(tree).context(stale)?;
@@ -902,10 +913,27 @@ impl Project {
                     {
                         return anyhow::Ok(true);
                     }
-                    if delays.peek().is_some()
-                        && matches!(state.status(), JavaImportStatus::Failed(_))
-                    {
-                        project.schedule_java_import(id, Refresh::Read, cx);
+                    if expired {
+                        // An explicit reload may span several classpath notifications.
+                        // Its caller and every pending result share the same deadline.
+                        let state = project.java_projects.servers.get_mut(&id).context(stale)?;
+                        state.generation += 1;
+                        state.task = None;
+                        state.progress = None;
+                        state.reimport = Weak::new();
+                        state.status = JavaImportStatus::Failed(
+                            "Java project reload timed out".into(),
+                        );
+                        cx.notify();
+                        anyhow::bail!("{}", unconfirmed());
+                    }
+                    if state.progress.is_some() {
+                        delay = 500;
+                    } else {
+                        delay = delays.next().context(unconfirmed())?;
+                        if matches!(state.status(), JavaImportStatus::Failed(_)) {
+                            project.schedule_java_import(id, Refresh::Read, cx);
+                        }
                     }
                     Ok(false)
                 })??;
@@ -913,7 +941,6 @@ impl Project {
                     return Ok(());
                 }
             }
-            anyhow::bail!("{}", unconfirmed())
         })
     }
 
@@ -1033,8 +1060,22 @@ impl Project {
                             };
                             Refresh::Classpath(path)
                         }
-                        Some(200) => Refresh::Imported(affected()),
-                        Some(210) => Refresh::Deleted(affected()),
+                        Some(kind @ (200 | 210)) => {
+                            let paths: BTreeSet<_> = affected();
+                            if paths.is_empty()
+                                && params
+                                    .get("data")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|items| !items.is_empty())
+                            {
+                                return;
+                            }
+                            if kind == 200 {
+                                Refresh::Imported(paths)
+                            } else {
+                                Refresh::Deleted(paths)
+                            }
+                        }
                         _ => return,
                     };
                     project.schedule_java_import(id, change, cx);
@@ -1047,6 +1088,7 @@ impl Project {
             JavaProjectState {
                 tree,
                 session: self.java_projects.next_session,
+                progress: None,
                 status: if trusted {
                     JavaImportStatus::Loading
                 } else {
@@ -1240,12 +1282,29 @@ impl Project {
                 state
                     .awaiting_sync
                     .retain(|path| !path.ancestors().any(|ancestor| paths.contains(ancestor)));
+                // The server can remove a parent and then import just one
+                // child again. Track the affected Java modules individually
+                // so a later import can revoke exactly its own deletion.
+                if let Some(snapshot) = &state.jdt {
+                    for module in snapshot.modules() {
+                        if module.kind != JavaProjectKind::Container
+                            && module
+                                .directory
+                                .ancestors()
+                                .any(|parent| paths.contains(parent))
+                        {
+                            state.deleted.insert(module.directory.clone());
+                        }
+                    }
+                }
                 state.deleted.extend(paths);
             }
             Refresh::Read => state.pending = None,
         }
         state.generation += 1;
         let generation = state.generation;
+        let session = state.session;
+        state.progress = Some(JavaImportProgress::Discovering);
         let status = if state.awaiting_sync.is_empty() {
             JavaImportStatus::Loading
         } else {
@@ -1261,13 +1320,15 @@ impl Project {
                 .await;
             // Copy the final batch once, after the debounce window. Imports often report
             // one classpath notification per module in a single burst.
+            let (progress, updates) = async_channel::unbounded();
             let Ok(Some(request)) = project.read_with(cx, |project, _| {
                 let state = project.java_projects.servers.get(&id)?;
-                if state.generation != generation {
+                if state.generation != generation || state.session != session {
                     return None;
                 }
                 Some((
                     jdt::Import {
+                        progress: Some(progress),
                         server: state.server.upgrade()?,
                         root: state.root.clone(),
                         revision: generation,
@@ -1286,6 +1347,24 @@ impl Project {
                 return;
             };
             let (request, gradle, required) = request;
+            let observer = project.clone();
+            let _progress_task = cx.spawn(async move |cx| {
+                while let Ok(phase) = updates.recv().await {
+                    let Some(project) = observer.upgrade() else {
+                        break;
+                    };
+                    project.update(cx, |project, cx| {
+                        if let Some(state) = project.java_projects.servers.get_mut(&id)
+                            && state.session == session
+                            && state.generation == generation
+                            && state.progress.is_some()
+                        {
+                            state.progress = Some(phase);
+                            cx.notify();
+                        }
+                    });
+                }
+            });
             let result = cx
                 .background_spawn(async move {
                     let jdt = Arc::new(match required {
@@ -1315,10 +1394,10 @@ impl Project {
                     let Some(state) = project.java_projects.servers.get_mut(&id) else {
                         return;
                     };
-                    if state.generation != generation {
+                    if state.generation != generation || state.session != session {
                         return;
                     }
-                    state.deleted.clear();
+                    state.progress = None;
                     match result.and_then(|(jdt, imported)| {
                         let snapshot = if models.is_empty() {
                             imported.clone()
@@ -1328,6 +1407,9 @@ impl Project {
                         anyhow::Ok((jdt, imported, snapshot))
                     }) {
                         Ok((jdt, imported, snapshot)) => {
+                            // A deletion is authoritative even if the first classpath
+                            // query failed. Consume it only when this model is visible.
+                            state.deleted.clear();
                             state.jdt = Some(jdt);
                             state.imported = Some(imported);
                             state.snapshot = Some(snapshot);
