@@ -536,6 +536,11 @@ pub(super) fn preview(
     });
     let services = spec["services"].as_str();
     let large_import = root.ends_with("reactor");
+    let support = spec["support"].as_str();
+    if support.is_some() {
+        ensure!(large_import);
+        config["auto_install_extensions"] = json!({"html":false,"java":false});
+    }
     if large_import {
         config["jdk"]["projects"][root.to_str().context("project")?]["modules"] = json!({});
         cx.update(|cx| {
@@ -613,14 +618,17 @@ pub(super) fn preview(
         },
         None,
     )));
-    let _servers = app.languages.register_fake_lsp_adapter(
-        "Java",
-        FakeLspAdapter {
-            name: "jdtls",
-            initialization_options: Some(spec["options"].clone()),
-            ..Default::default()
-        },
-    );
+    let adapter = FakeLspAdapter {
+        name: "jdtls",
+        initialization_options: Some(spec["options"].clone()),
+        ..Default::default()
+    };
+    let recovery = if let Some(mode) = support {
+        Some(large_import::Support::new(mode, adapter, &app, cx)?)
+    } else {
+        app.languages.register_fake_lsp_adapter("Java", adapter);
+        None
+    };
     let project = spring::local_java_project(&app, cx);
     let project = add_visual_worktree(project, root, cx)?;
     let tree = cx.update(|cx| {
@@ -695,7 +703,7 @@ pub(super) fn preview(
         output,
     };
     if large_import {
-        scene.import_reactor(root, cx)?;
+        scene.import_reactor(root, recovery, cx)?;
     } else {
         scene.open("application", root, cx)?;
     }

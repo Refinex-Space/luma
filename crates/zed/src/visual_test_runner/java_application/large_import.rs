@@ -25,15 +25,181 @@ pub(super) fn validate(root: &Path) -> Result<()> {
     Ok(())
 }
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use extension_host::{ExtensionStatus, ExtensionStore};
+use project::lsp_store::JavaSupport;
+
+pub(super) struct Support {
+    opens_source: bool,
+    attempts: Arc<AtomicUsize>,
+    adapter: FakeLspAdapter,
+    languages: Arc<language::LanguageRegistry>,
+}
+
+impl Support {
+    pub(super) fn new(
+        mode: &str,
+        adapter: FakeLspAdapter,
+        app: &AppState,
+        cx: &mut VisualTestAppContext,
+    ) -> Result<Self> {
+        ensure!(matches!(mode, "pom" | "source"));
+        let directory = paths::extensions_dir();
+        ensure!(
+            directory.starts_with(paths::home_dir()) && !directory.join("installed/java").exists()
+        );
+        fs::create_dir_all(directory.join("installed"))?;
+        let fixture = env::current_dir()?.join("java-support.tar.gz");
+        ensure!(fixture.canonicalize()? == fixture && fixture.metadata()?.len() < 4096);
+        let archive = fs::read(fixture)?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        app.client.http_client().as_fake().replace_handler({
+            let attempts = attempts.clone();
+            move |previous, request| {
+                let attempts = attempts.clone();
+                let archive = archive.clone();
+                async move {
+                    if !request.uri().path().ends_with("/extensions/java/download") {
+                        return previous(request).await;
+                    }
+                    ensure!(attempts.fetch_add(1, Ordering::SeqCst) > 0, "offline");
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .header("Content-Length", archive.len())
+                        .body(http_client::AsyncBody::from(archive))?)
+                }
+            }
+        });
+        cx.update(|cx| {
+            extension::init(cx);
+            extension_host::init(
+                Arc::new(extension::ExtensionHostProxy::new()),
+                app.fs.clone(),
+                app.client.clone(),
+                app.managed_resources.clone(),
+                cx,
+            );
+        });
+        Ok(Self {
+            opens_source: mode == "source",
+            attempts,
+            adapter,
+            languages: app.languages.clone(),
+        })
+    }
+
+    fn recover(
+        self,
+        scene: &Scene<'_>,
+        window: gpui::AnyWindowHandle,
+        cx: &mut VisualTestAppContext,
+    ) -> Result<()> {
+        let capture = |name, cx: &mut VisualTestAppContext| {
+            super::super::java_structure::capture(window, name, scene.output, cx)
+        };
+        let status = |cx: &App| ExtensionStore::global(cx).read(cx).extension_status("java");
+        let support = |cx: &App| {
+            scene
+                .workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .java_support(scene.tree, cx)
+        };
+        let click = |cx: &mut VisualTestAppContext| {
+            cx.simulate_click(
+                window,
+                gpui::point(px(267.), px(503.)),
+                gpui::Modifiers::none(),
+            );
+            cx.run_until_parked();
+        };
+        ensure!(
+            self.attempts.load(Ordering::SeqCst) == 0
+                && cx.read(status) == ExtensionStatus::NotInstalled
+        );
+        ensure!(cx.read(support) == Some(JavaSupport::Missing));
+        capture("00-a-missing", cx)?;
+        click(cx);
+        spring::wait_for(cx, 5, "Java install failure", |cx| {
+            Ok((self.attempts.load(Ordering::SeqCst) == 1
+                && status(cx) == ExtensionStatus::NotInstalled)
+                .then_some(()))
+        })?;
+        capture("00-b-retry", cx)?;
+        click(cx);
+        spring::wait_for(cx, 15, "Java extension installed", |cx| {
+            Ok(matches!(status(cx), ExtensionStatus::Installed(_)).then_some(()))
+        })?;
+        ensure!(cx.read(support) == Some(JavaSupport::Missing));
+        capture("00-c-registration", cx)?;
+        self.languages
+            .register_fake_lsp_adapter("Java", self.adapter);
+        cx.run_until_parked();
+        ensure!(cx.read(support) == Some(JavaSupport::Available));
+        capture("00-d-load", cx)?;
+        let empty = cx.read(|cx| {
+            scene
+                .workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .java_servers(scene.tree, cx)
+                .is_empty()
+        });
+        if !self.opens_source {
+            ensure!(
+                empty,
+                "Registering an adapter must not import a closed project"
+            );
+        }
+        if empty {
+            click(cx);
+            if let Err(error) =
+                spring::wait_for(cx, 30, "Java service launch from Project Structure", |cx| {
+                    let project = scene.workspace.read(cx).project().read(cx);
+                    Ok((!project.java_servers(scene.tree, cx).is_empty()).then_some(()))
+                })
+            {
+                capture("00-error", cx)?;
+                return Err(error);
+            }
+        }
+        ensure!(self.attempts.load(Ordering::SeqCst) == 2);
+        Ok(())
+    }
+}
+
 impl Scene<'_> {
-    pub(super) fn import_reactor(&self, root: &Path, cx: &mut VisualTestAppContext) -> Result<()> {
-        self.open_path(root.join(SOURCE_FILE), cx)?;
+    pub(super) fn import_reactor(
+        &self,
+        root: &Path,
+        support: Option<Support>,
+        cx: &mut VisualTestAppContext,
+    ) -> Result<()> {
+        self.open_path(
+            root.join(
+                if support
+                    .as_ref()
+                    .is_some_and(|support| !support.opens_source)
+                {
+                    "pom.xml"
+                } else {
+                    SOURCE_FILE
+                },
+            ),
+            cx,
+        )?;
         self.keys("cmd-;", cx);
         let structure = spring::wait_for(cx, 25, "Project Structure", |cx| {
             Ok(cx.windows().into_iter().find(|handle| {
                 ProjectStructurePreview::read(*handle, cx).is_some_and(|view| !view.loading)
             }))
         })?;
+        if let Some(support) = support {
+            support.recover(self, structure, cx)?;
+        }
         let started = Instant::now();
         let mut captured = false;
         loop {

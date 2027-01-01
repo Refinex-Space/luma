@@ -3065,7 +3065,22 @@ Unresolved module	未解析的模块
 Circular dependency	循环依赖
 Maven model needs synchronization.	Maven 项目需要重新同步。
 Unresolved dependency	未解析的依赖
-Open a Java file or sync the build to load the project model.	打开 Java 文件或同步构建项目以加载工程模型。
+Check Java support and load the model on the Project page.	在“项目”页检查 Java 支持并加载模型。
+Install the Java extension to load this project.	安装 Java 扩展后即可加载此项目。
+Java extension installation failed. Check your connection and retry.	Java 扩展安装失败。请检查网络连接后重试。
+Installing Java support…	正在安装 Java 支持…
+Removing Java support…	正在移除 Java 支持…
+Java is installed, but JDT LS is not registered.	已安装 Java 扩展，JDT LS 尚未注册。
+Reloading the Java extension…	正在重新加载 Java 扩展…
+Java language services are disabled in settings.	设置中已禁用 Java 语言服务。
+JDT LS is excluded by the Java language server list.	Java 语言服务器列表已排除 JDT LS。
+JDT LS was stopped for this session.	本次会话已停止 JDT LS。
+Java support is unavailable. Restart Luma to load extensions.	Java 支持不可用。请重启 Luma 以加载扩展。
+Install Java extension	安装 Java 扩展
+Retry installation	重试安装
+Reload Java extension	重新加载 Java 扩展
+Java language settings…	Java 语言设置…
+Start JDT LS	启动 JDT LS
 Filter modules or libraries	筛选模块或依赖库
 Paths	路径
 No source directories	未找到源码目录

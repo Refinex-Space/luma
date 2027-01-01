@@ -1280,7 +1280,19 @@ level and JVM against the [build settings](#assign-java-tools).
 
 ## Extension Install
 
-Run {#action zed::Extensions} and search for `java` to install the extension.
+Open the top-level `pom.xml` and press {#kb workspace::OpenProjectStructure}.
+On **Project**, choose **Check JDK** if the launcher needs a full JDK 25.
+Choose **Install Java extension** to download Java support. If the extension
+is already installed and JDT LS hasn't registered, choose **Reload Java
+extension**. Once the service is available, choose **Load Java project**.
+You can start the import before opening a Java source file.
+
+If Java is disabled or `jdtls` is excluded, **Java language settings…** opens
+the corresponding setting. If you stopped services in this session, **Start
+JDT LS** resumes Java for the selected root. Other stopped services and
+other roots keep their previous state.
+
+You can also manage the extension from {#action zed::Extensions}.
 
 ## Quick start and configuration
 

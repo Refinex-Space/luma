@@ -1992,9 +1992,13 @@ impl PartialEq for ActionLink {
 
 fn all_language_names(cx: &App) -> Vec<SharedString> {
     let state = workspace::AppState::global(cx);
-    state
-        .languages
-        .language_names()
+    let mut names = state.languages.language_names();
+    // Project Structure can open Java settings before its extension has loaded.
+    if !names.iter().any(|name| name.as_ref() == "Java") {
+        let index = names.partition_point(|name| name.as_ref().to_lowercase().as_str() < "java");
+        names.insert(index, "Java".into());
+    }
+    names
         .into_iter()
         .filter(|name| name.as_ref() != "Zed Keybind Context")
         .map(Into::into)
@@ -8890,6 +8894,37 @@ pub mod test {
                 let rows = settings.visible_navbar_entries().count() + 1;
                 let hit_area = rems_from_px(28_f32).to_pixels(window.rem_size());
                 assert_eq!(height / rows as f32 - hit_area, px(2.));
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn java_support_navigation_opens_the_exact_field_before_install(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (settings, cx, _, _, tree) = init_project_skill_test(cx).await;
+        for (target, path, expected) in [
+            (
+                SettingsFileTarget::User,
+                "languages/Java/enable_language_server",
+                SettingsUiFile::User,
+            ),
+            (
+                SettingsFileTarget::Project(tree),
+                "languages/Java/language_servers",
+                SettingsUiFile::Project((tree, RelPath::empty().into())),
+            ),
+        ] {
+            settings.update_in(cx, |settings, window, cx| {
+                select_settings_file_target(target, settings, window, cx);
+                open_settings_path(path, settings, window, cx);
+            });
+            cx.run_until_parked();
+            settings.read_with(cx, |settings, cx| {
+                assert_eq!(settings.current_file, expected);
+                assert_eq!(settings.current_language().as_deref(), Some("Java"));
+                assert_eq!(settings.search_bar.read(cx).text(cx), format!("#{path}"));
+                assert_eq!(settings.filter_by_json_path(&format!("#{path}")).len(), 1);
             });
         }
     }
