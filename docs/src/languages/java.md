@@ -1160,6 +1160,14 @@ Check inferred directory roles against the build file. **Libraries** shows
 the imported Java classpath and source attachments. **Problems** lists
 import issues, unresolved dependencies, cycles, and SDK conflicts.
 
+On a large Maven project, **Project** shows when Luma is discovering modules,
+reading source roots, resolving classpaths, and checking the module list.
+The classpath counter shows completed modules and the total. An aggregator
+POM can appear in the project tree without contributing a Java module.
+Wait for **Java model ready** before checking a cross-module reference.
+If a refresh times out, you can still inspect the last successful model.
+Use **Reload Java project** to retry after checking the build files.
+
 For a trusted local Maven module, open a directory from the Project Panel
 and select **Mark directory as…** under **Sources** or **Paths**. Review the
 preview before choosing **Edit POM**. Source and output paths replace the

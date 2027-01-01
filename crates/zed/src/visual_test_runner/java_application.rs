@@ -6,6 +6,8 @@ mod hierarchy;
 mod journey;
 #[path = "java_application/junit.rs"]
 mod junit;
+#[path = "java_application/large_import.rs"]
+mod large_import;
 #[path = "java_application/services.rs"]
 mod services;
 
@@ -32,12 +34,16 @@ const NAME: &str = "Local application";
 
 pub(super) fn isolated(output: &Path) -> Result<()> {
     let folder = env::current_dir()?;
+    let reactor = folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("luma-t25-spring-"));
     ensure!(
         folder.parent() == Some(Path::new("/private/tmp"))
             && folder
                 .file_name()
                 .and_then(|value| value.to_str())
-                .is_some_and(|name| name.starts_with("luma-isolated-t14-"))
+                .is_some_and(|name| reactor || name.starts_with("luma-isolated-t14-"))
             && env::temp_dir() == folder.join("tmp")
             && paths::home_dir() == &folder.join("home")
             && output.parent().and_then(Path::parent) == Some(folder.join("captures").as_path())
@@ -47,17 +53,25 @@ pub(super) fn isolated(output: &Path) -> Result<()> {
                 .is_some_and(|path| path.canonicalize().is_ok_and(|real| real == path)),
         "Expected a private visual fixture and a fresh output directory"
     );
-    let root = folder.join("workspace");
-    for module in ["application", "library"] {
-        let file = root.join(module).join(SOURCE);
-        ensure!(
-            file.canonicalize()? == file
-                && fs::read(file)?
-                    == include_bytes!(
-                        "../../../project/src/debugger/java/fixtures/launch/LaunchProbe.java"
-                    ),
-            "Invalid dual-module Java fixture"
-        );
+    let root = if reactor {
+        folder.join("reactor")
+    } else {
+        folder.join("workspace")
+    };
+    if reactor {
+        large_import::validate(&root)?;
+    } else {
+        for module in ["application", "library"] {
+            let file = root.join(module).join(SOURCE);
+            ensure!(
+                file.canonicalize()? == file
+                    && fs::read(file)?
+                        == include_bytes!(
+                            "../../../project/src/debugger/java/fixtures/launch/LaunchProbe.java"
+                        ),
+                "Invalid dual-module Java fixture"
+            );
+        }
     }
     ensure!(!root.join(paths::local_settings_folder_name()).exists());
     ui::i18n::init(
@@ -521,6 +535,13 @@ pub(super) fn preview(
             "settings":spec["options"]["settings"]}}
     });
     let services = spec["services"].as_str();
+    let large_import = root.ends_with("reactor");
+    if large_import {
+        config["jdk"]["projects"][root.to_str().context("project")?]["modules"] = json!({});
+        cx.update(|cx| {
+            settings_ui::set_project_structure_preview_size(size(px(990.), px(710.)), cx)
+        });
+    }
     let hierarchy = spec["hierarchy"] == true;
     let editing = spec["editing"] == true;
     if let Some(mode) = services {
@@ -569,7 +590,7 @@ pub(super) fn preview(
         }
         Ok(())
     })?;
-    if hierarchy || editing {
+    if hierarchy || editing || large_import {
         cx.update(call_hierarchy::init);
         app.languages.add(completion::java()?);
     } else {
@@ -673,7 +694,11 @@ pub(super) fn preview(
         tree,
         output,
     };
-    scene.open("application", root, cx)?;
+    if large_import {
+        scene.import_reactor(root, cx)?;
+    } else {
+        scene.open("application", root, cx)?;
+    }
     let server = spring::wait_for(cx, 52, "local Java import", |cx| {
         let project = project.read(cx);
         let JavaSemanticState::Ready(version) = project.java_semantic_state(tree, None) else {
@@ -684,7 +709,9 @@ pub(super) fn preview(
             .read(cx)
             .language_server_for_id(version.server))
     })?;
-    let result = if editing {
+    let result = if large_import {
+        scene.navigate_reactor(root, cx)
+    } else if editing {
         scene.editing(root, cx)
     } else if hierarchy {
         scene.hierarchy(root, cx)

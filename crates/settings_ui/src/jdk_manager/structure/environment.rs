@@ -1,12 +1,30 @@
 use super::build_tools::Access;
 use super::*;
 use project::{
-    LspStoreEvent, java_project::JavaImportStatus, java_runtime::JdkOrigin,
-    lsp_store::JavaServerStatus, spring::SpringStatus,
+    LspStoreEvent,
+    java_project::{JavaImportProgress, JavaImportStatus},
+    java_runtime::JdkOrigin,
+    lsp_store::JavaServerStatus,
+    spring::SpringStatus,
 };
 use settings::{SettingsContent, SettingsFile};
 use std::collections::BTreeMap;
 use workspace::{Toast, notifications::NotificationId};
+
+fn import_message(progress: JavaImportProgress) -> String {
+    match progress {
+        JavaImportProgress::Discovering => ui::t("Discovering Java modules…").into(),
+        JavaImportProgress::SourceRoots { modules } => {
+            ui::t("Reading source roots for {count} Java modules…")
+                .replace("{count}", &modules.to_string())
+        }
+        JavaImportProgress::Classpaths { completed, total } => format!(
+            "{} · {completed}/{total}",
+            ui::t("Resolving Java classpaths")
+        ),
+        JavaImportProgress::Verifying => ui::t("Checking Java module changes…").into(),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -1114,6 +1132,15 @@ impl JdkManager {
                     (ui::t("Waiting for build synchronization."), Color::Warning)
                 }
                 Some(JavaImportStatus::Restricted) => (ui::t("Restricted Mode"), Color::Warning),
+                Some(JavaImportStatus::Failed(error))
+                    if error.ends_with("timed out")
+                        && state.is_some_and(|state| state.snapshot().is_some()) =>
+                {
+                    (
+                        ui::t("Java import timed out. Showing the last successful model."),
+                        Color::Warning,
+                    )
+                }
                 Some(JavaImportStatus::Failed(_))
                     if state.is_some_and(|state| state.snapshot().is_some()) =>
                 {
@@ -1132,6 +1159,10 @@ impl JdkManager {
                         Color::Warning,
                     )
                 }
+                Some(JavaImportStatus::Failed(error)) if error.ends_with("timed out") => (
+                    ui::t("Java import timed out. Reload the project to retry."),
+                    Color::Error,
+                ),
                 Some(JavaImportStatus::Failed(_)) => (
                     ui::t("Java import failed. Check the build tools and dependencies."),
                     Color::Error,
@@ -1142,6 +1173,17 @@ impl JdkManager {
                 ),
                 None => (ui::t("Java model not loaded"), Color::Muted),
             }
+        };
+        let label: SharedString = if !multiple
+            && !starting
+            && !failed
+            && let Some(state) = state
+            && state.status() == &JavaImportStatus::Loading
+            && let Some(progress) = state.import_progress()
+        {
+            import_message(progress).into()
+        } else {
+            label.into()
         };
         let check = failed || launcher_missing;
         let action = if check {
@@ -1159,7 +1201,7 @@ impl JdkManager {
             .child(
                 div()
                     .id("java-import-message")
-                    .aria_label(label)
+                    .aria_label(label.clone())
                     .role(if color == Color::Error {
                         Role::Alert
                     } else {
