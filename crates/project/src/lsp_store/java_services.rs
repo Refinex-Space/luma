@@ -4,15 +4,16 @@ use super::{
 };
 use crate::{
     Project, ProjectPath, Worktree, WorktreeId,
-    java_runtime::{JdkRole, java_service_role, jdk_settings, resolve_jdk},
+    java_runtime::{JDTLS, JdkRole, java_service_role, jdk_settings, resolve_jdk},
     trusted_worktrees::{TrustedWorktrees, TrustedWorktreesEvent, WorktreeTrustVersion},
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use collections::HashSet;
 use futures::{FutureExt as _, StreamExt as _, channel::mpsc};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task, WeakEntity};
-use language::Buffer;
+use language::{Buffer, language_settings::AllLanguageSettings};
 use lsp::{LanguageServerId, LanguageServerName, LanguageServerSelector};
+use settings::{Settings as _, SettingsLocation};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -36,7 +37,89 @@ pub struct JavaServerInfo {
     pub status: JavaServerStatus,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JavaSupport {
+    Missing,
+    Disabled,
+    Excluded,
+    Stopped,
+    Available,
+}
+
+pub(super) struct JavaStart {
+    trust: WorktreeTrustVersion,
+    pending: Option<std::sync::Weak<()>>,
+}
+
 impl LocalLspStore {
+    pub(super) fn can_start_in_worktree(
+        &self,
+        tree: WorktreeId,
+        name: &LanguageServerName,
+        cx: &App,
+    ) -> bool {
+        if self.can_start_language_server(name) {
+            return true;
+        }
+        if name != &JDTLS {
+            return false;
+        }
+        self.java.user_starts.get(&tree).is_some_and(|start| {
+            start
+                .pending
+                .as_ref()
+                .is_none_or(|request| request.strong_count() > 0)
+                && TrustedWorktrees::try_get_global(cx).and_then(|trusted| {
+                    trusted
+                        .read(cx)
+                        .worktree_trust_version(&self.worktree_store, tree, cx)
+                }) == Some(start.trust)
+        })
+    }
+
+    fn java_support(&self, tree: WorktreeId, cx: &App) -> JavaSupport {
+        let java = "Java".into();
+        let location = SettingsLocation {
+            worktree_id: tree,
+            path: util::rel_path::RelPath::empty(),
+        };
+        let settings =
+            AllLanguageSettings::get(Some(location), cx).language(Some(location), Some(&java), cx);
+        if !settings.enable_language_server {
+            return JavaSupport::Disabled;
+        }
+
+        // Apply the same allow/exclude list as ServerTree even before installation.
+        // Evaluating a settings page must not instantiate an optional adapter.
+        let adapter = self.languages.lsp_adapter(&java, &JDTLS);
+        let servers = [JDTLS];
+        let defaults = if adapter
+            .as_ref()
+            .is_some_and(|adapter| adapter.is_opt_in_for(&java))
+        {
+            &[][..]
+        } else {
+            &servers[..]
+        };
+        if !settings
+            .customized_language_servers(defaults)
+            .contains(&JDTLS)
+        {
+            return JavaSupport::Excluded;
+        }
+        if adapter.is_none()
+            && !self.java_servers(tree).iter().any(|server| {
+                server.role == JdkRole::Jdtls && server.status != JavaServerStatus::Failed
+            })
+        {
+            return JavaSupport::Missing;
+        }
+        if !self.can_start_in_worktree(tree, &JDTLS, cx) {
+            return JavaSupport::Stopped;
+        }
+        JavaSupport::Available
+    }
+
     fn owns_pending_launch(&self, key: &LanguageServerSeed, id: LanguageServerId) -> bool {
         self.language_server_ids
             .get(key)
@@ -289,7 +372,9 @@ impl Reload {
         ensure!(
             self.names
                 .iter()
-                .all(|name| local.can_start_language_server(name)),
+                .all(|name| local.can_start_in_worktree(self.tree, name, cx))
+                && (self.role != JdkRole::Jdtls
+                    || local.java_support(self.tree, cx) == JavaSupport::Available),
             "{}",
             unavailable()
         );
@@ -327,32 +412,49 @@ impl Reload {
         project: &WeakEntity<Project>,
         cx: &mut AsyncApp,
     ) -> Result<Option<Trigger>> {
-        let input = project.read_with(cx, |project, cx| {
+        let initial_scan = project.read_with(cx, |project, cx| {
             self.check(project, cx)?;
             if !self.documents(project.lsp_store().read(cx), cx).is_empty() {
-                return Ok(None);
+                return anyhow::Ok(None);
             }
             ensure!(self.role == JdkRole::Jdtls, "{}", no_java_source());
-            let snapshot = self.handle.upgrade().context(stale())?.read(cx).snapshot();
-            let access = crate::java_project::generated::Access::new(project, self.tree, cx)
-                .context(restricted())?;
-            let generated = project
-                .generated_java_directories()
-                .map(Path::to_path_buf)
-                .collect::<Vec<_>>();
-            anyhow::Ok(Some((snapshot, access, generated)))
+            let tree = self.handle.upgrade().context(stale())?;
+            anyhow::Ok(Some(
+                tree.read(cx)
+                    .as_local()
+                    .context(restricted())?
+                    .scan_complete(),
+            ))
         })??;
-        let Some((snapshot, access, generated)) = input else {
+        let Some(initial_scan) = initial_scan else {
             return Ok(None);
         };
-        let root = self.root.clone();
-        let entry = cx
-            .background_spawn(async move {
-                snapshot
-                    .files(false, 0)
-                    .find(|entry| {
-                        if entry.path.extension() != Some("java")
-                            || entry.is_private
+        initial_scan.await;
+        let mut visited = collections::HashSet::default();
+        let entry = loop {
+            let input = project.read_with(cx, |project, cx| {
+                self.check(project, cx)?;
+                if !self.documents(project.lsp_store().read(cx), cx).is_empty() {
+                    return Ok(None);
+                }
+                ensure!(self.role == JdkRole::Jdtls, "{}", no_java_source());
+                let snapshot = self.handle.upgrade().context(stale())?.read(cx).snapshot();
+                let access = crate::java_project::generated::Access::new(project, self.tree, cx)
+                    .context(restricted())?;
+                let generated = project
+                    .generated_java_directories()
+                    .map(Path::to_path_buf)
+                    .collect::<Vec<_>>();
+                anyhow::Ok(Some((snapshot, access, generated)))
+            })??;
+            let Some((snapshot, access, generated)) = input else {
+                return Ok(None);
+            };
+            let root = self.root.clone();
+            let (candidate, dirs) = cx
+                .background_spawn(async move {
+                    let visible = |entry: &Entry| {
+                        if entry.is_private
                             || entry.is_hidden
                             || entry.is_ignored
                             || entry.is_external
@@ -364,11 +466,76 @@ impl Reload {
                         let absolute = root.join(entry.path.as_std_path());
                         access.allows(&absolute)
                             && !generated.iter().any(|path| absolute.starts_with(path))
-                    })
-                    .cloned()
-            })
-            .await
-            .context(no_java_source())?;
+                    };
+                    if let Some(source) = snapshot
+                        .files(false, 0)
+                        .find(|entry| entry.path.extension() == Some("java") && visible(entry))
+                    {
+                        return (Some(source.clone()), Vec::new());
+                    }
+                    // Before the first import there is no JDT model to locate package roots.
+                    // Prefer source subtrees and reveal only a bounded batch in the worktree.
+                    let mut dirs = Vec::new();
+                    if snapshot.deferred_scan_dir_count() > 0 {
+                        for entry in snapshot
+                            .entries(false, 0)
+                            .filter(|e| e.kind.is_unloaded() && visible(e))
+                        {
+                            if entry.path.ancestors().any(|parent| {
+                                matches!(
+                                    parent.file_name(),
+                                    Some("target" | "build" | "out" | "node_modules" | "vendor")
+                                )
+                            }) {
+                                continue;
+                            }
+                            let source = entry
+                                .path
+                                .ancestors()
+                                .any(|parent| parent.file_name() == Some("src"));
+                            dirs.push((!source, entry.path.clone()));
+                        }
+                        dirs.sort_unstable();
+                    }
+                    (
+                        None,
+                        dirs.into_iter()
+                            .take(16)
+                            .map(|(_, path)| path)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .await;
+            if let Some(candidate) = candidate {
+                break candidate;
+            }
+            ensure!(
+                !dirs.is_empty()
+                    && visited.len() + dirs.len() <= 1024
+                    && dirs.iter().all(|path| visited.insert(path.clone())),
+                "{}",
+                no_java_source()
+            );
+            let mut refreshed = project.read_with(cx, |project, cx| {
+                self.check(project, cx)?;
+                let handle = self.handle.upgrade().context(stale())?;
+                let tree = handle.read(cx);
+                let access = crate::java_project::generated::Access::new(project, self.tree, cx)
+                    .context(restricted())?;
+                ensure!(
+                    dirs.iter()
+                        .all(|path| access.allows(&self.root.join(path.as_std_path()))),
+                    "{}",
+                    stale()
+                );
+                anyhow::Ok(
+                    tree.as_local()
+                        .context(restricted())?
+                        .refresh_entries_for_paths(dirs),
+                )
+            })??;
+            refreshed.next().await;
+        };
         let location = ProjectPath {
             worktree_id: self.tree,
             path: entry.path.clone(),
@@ -625,16 +792,85 @@ impl Reload {
 }
 
 impl Project {
-    pub fn java_servers(&self, tree: WorktreeId, cx: &App) -> Vec<JavaServerInfo> {
-        if !self.is_local()
-            || self.is_shared()
-            || !TrustedWorktrees::try_get_global(cx).is_some_and(|trust| {
+    fn can_use_java_services(&self, tree: WorktreeId, cx: &App) -> bool {
+        self.is_local()
+            && !self.is_shared()
+            && self.worktree_for_id(tree, cx).is_some_and(|handle| {
+                let folder = handle.read(cx);
+                folder.is_local() && folder.is_visible() && !folder.is_single_file()
+            })
+            && TrustedWorktrees::try_get_global(cx).is_some_and(|trust| {
                 trust
                     .read(cx)
                     .worktree_trust_version(&self.worktree_store(), tree, cx)
                     .is_some()
             })
-        {
+    }
+
+    pub fn java_support(&self, tree: WorktreeId, cx: &App) -> Option<JavaSupport> {
+        if !self.can_use_java_services(tree, cx) {
+            return None;
+        }
+        self.lsp_store()
+            .read(cx)
+            .as_local()
+            .map(|local| local.java_support(tree, cx))
+    }
+
+    pub fn resume_java_language_server(
+        &mut self,
+        tree: WorktreeId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if self.java_support(tree, cx) != Some(JavaSupport::Stopped) {
+            return Task::ready(Err(anyhow::anyhow!(stale())));
+        }
+        let Some(trust) = TrustedWorktrees::try_get_global(cx).and_then(|trusted| {
+            trusted
+                .read(cx)
+                .worktree_trust_version(&self.worktree_store(), tree, cx)
+        }) else {
+            return Task::ready(Err(anyhow::anyhow!(restricted())));
+        };
+        let store = self.lsp_store();
+        let request = Arc::new(());
+        store.update(cx, |store, cx| {
+            if let Some(local) = store.as_local_mut() {
+                // A name-only override also starts JDT when a different root opens
+                // its first file. The weak lease expires on failure or cancellation.
+                local.java.user_starts.insert(
+                    tree,
+                    JavaStart {
+                        trust,
+                        pending: Some(Arc::downgrade(&request)),
+                    },
+                );
+                cx.notify();
+            }
+        });
+        let start = self.restart_java_language_server(tree, JdkRole::Jdtls, cx);
+        cx.spawn(async move |_, cx| {
+            start.await?;
+            store.update(cx, |store, cx| {
+                let local = store.as_local_mut().context(restricted())?;
+                let current = local.java.user_starts.get_mut(&tree).context(stale())?;
+                ensure!(
+                    current
+                        .pending
+                        .as_ref()
+                        .is_some_and(|id| id.ptr_eq(&Arc::downgrade(&request))),
+                    "{}",
+                    stale()
+                );
+                current.pending = None;
+                cx.notify();
+                Ok(())
+            })
+        })
+    }
+
+    pub fn java_servers(&self, tree: WorktreeId, cx: &App) -> Vec<JavaServerInfo> {
+        if !self.can_use_java_services(tree, cx) {
             return Vec::new();
         }
         self.lsp_store()
@@ -661,7 +897,7 @@ mod tests {
     use super::*;
     use crate::trusted_worktrees::{self, PathTrust};
     use fs::FakeFs;
-    use gpui::TestAppContext;
+    use gpui::{BorrowAppContext as _, TestAppContext};
     use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
     use lsp::{FakeLanguageServer, notification::DidOpenTextDocument};
     use serde_json::json;
@@ -676,20 +912,35 @@ mod tests {
     }
 
     async fn fixture(cx: &mut TestAppContext) -> Fixture {
+        fixture_with_tree(
+            json!({"pom.xml":"", "src":{"Order.java":"", "Customer.java":""}}),
+            None,
+            cx,
+        )
+        .await
+    }
+    async fn fixture_with_tree(
+        files: serde_json::Value,
+        depth: Option<u32>,
+        cx: &mut TestAppContext,
+    ) -> Fixture {
         cx.update(|cx| {
             let settings = SettingsStore::test(cx);
             cx.set_global(settings);
+            if let Some(depth) = depth {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |s| {
+                        s.project.worktree.file_scan_depth = Some(depth)
+                    })
+                });
+            }
             release_channel::init(semver::Version::new(0, 0, 0), cx);
             trusted_worktrees::init(Default::default(), cx);
         });
         let fs = FakeFs::new(cx.executor());
         let workspaces = [path!("/one"), path!("/two")];
         for root in workspaces {
-            fs.insert_tree(
-                root,
-                json!({"pom.xml":"", "src":{"Order.java":"", "Customer.java":""}}),
-            )
-            .await;
+            fs.insert_tree(root, files.clone()).await;
         }
         let project = Project::test_with_worktree_trust(fs, workspaces.map(Path::new), cx).await;
         let (trees, store, servers) = project.read_with(cx, |project, cx| {
@@ -849,6 +1100,232 @@ mod tests {
             );
         });
         assert!(servers.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    async fn java_support_requires_the_actual_java_adapter_and_effective_settings(
+        cx: &mut TestAppContext,
+    ) {
+        let Fixture {
+            project,
+            tree,
+            neighbor,
+            ..
+        } = fixture(cx).await;
+        let support = |id, cx: &TestAppContext| {
+            project.read_with(cx, |project, cx| project.java_support(id, cx))
+        };
+        assert_eq!(support(tree, cx), Some(JavaSupport::Available));
+        let registry = project.read_with(cx, |project, _| project.languages().clone());
+        registry.remove_lsp_adapter(&"Java".into(), &JDTLS);
+        registry.register_fake_lsp_adapter(
+            "Other",
+            FakeLspAdapter {
+                name: "jdtls",
+                ..Default::default()
+            },
+        );
+        assert_eq!(support(tree, cx), Some(JavaSupport::Missing));
+        set_java_settings(
+            tree,
+            Some(r#"{"languages":{"Java":{"enable_language_server":false}}}"#),
+            cx,
+        );
+        assert_eq!(support(tree, cx), Some(JavaSupport::Disabled));
+        assert_eq!(support(neighbor, cx), Some(JavaSupport::Missing));
+        set_java_settings(
+            tree,
+            Some(r#"{"languages":{"Java":{"language_servers":["!jdtls","..."]}}}"#),
+            cx,
+        );
+        assert_eq!(support(tree, cx), Some(JavaSupport::Excluded));
+        registry.register_fake_lsp_adapter(
+            "Java",
+            FakeLspAdapter {
+                name: "jdtls",
+                ..Default::default()
+            },
+        );
+        assert_eq!(support(tree, cx), Some(JavaSupport::Excluded));
+        assert_eq!(support(neighbor, cx), Some(JavaSupport::Available));
+        set_java_settings(
+            tree,
+            Some(r#"{"languages":{"Java":{"language_servers":["jdtls"]}}}"#),
+            cx,
+        );
+        assert_eq!(support(tree, cx), Some(JavaSupport::Available));
+    }
+
+    #[gpui::test]
+    async fn java_support_explicit_resume_only_restarts_jdt_in_one_root(cx: &mut TestAppContext) {
+        let Fixture {
+            project,
+            tree,
+            neighbor,
+            mut servers,
+        } = fixture(cx).await;
+        let store = project.read_with(cx, |project, _| project.lsp_store());
+        store.update(cx, |store, cx| store.stop_all_language_servers(cx));
+        cx.run_until_parked();
+        let resume = |cx: &mut TestAppContext| {
+            project.update(cx, |project, cx| {
+                project.resume_java_language_server(tree, cx)
+            })
+        };
+        assert_eq!(
+            project.read_with(cx, |project, cx| project.java_support(tree, cx)),
+            Some(JavaSupport::Stopped)
+        );
+        set_java_settings(
+            tree,
+            Some(r#"{"languages":{"Java":{"enable_language_server":false}}}"#),
+            cx,
+        );
+        assert!(resume(cx).await.is_err());
+        set_java_settings(tree, None, cx);
+        project
+            .update(cx, |project, cx| {
+                project.restart_java_language_server(tree, JdkRole::Jdtls, cx)
+            })
+            .await
+            .expect_err("normal reload respects stop");
+        resume(cx).await.expect("explicit start");
+        let mut launched = servers.next().await.expect("JDT");
+        let opened = launched.receive_notification::<DidOpenTextDocument>().await;
+        assert!(
+            opened
+                .text_document
+                .uri
+                .to_file_path()
+                .expect("path")
+                .starts_with(path!("/one/src"))
+        );
+        assert!(resume(cx).await.is_err(), "stale resume");
+        let (_buffer, _handle) = open(&project, path!("/two/src/Order.java"), cx).await;
+        cx.run_until_parked();
+        assert_eq!(
+            project.read_with(cx, |project, cx| project.java_support(neighbor, cx)),
+            Some(JavaSupport::Stopped),
+            "a late document in a different root"
+        );
+        project.read_with(cx, |project, cx| {
+            assert_eq!(project.java_support(tree, cx), Some(JavaSupport::Available));
+            assert!(project.java_servers(neighbor, cx).is_empty());
+            let local = store.read(cx).as_local().expect("local");
+            assert!(!local.can_start_language_server(&LanguageServerName::new_static("other")));
+        });
+    }
+
+    #[gpui::test]
+    async fn java_support_failed_start_does_not_leave_an_override(cx: &mut TestAppContext) {
+        let Fixture { project, tree, .. } =
+            fixture_with_tree(json!({"pom.xml":""}), None, cx).await;
+        let store = project.read_with(cx, |project, _| project.lsp_store());
+        store.update(cx, |store, cx| store.stop_all_language_servers(cx));
+        let resume = |cx: &mut TestAppContext| {
+            project.update(cx, |project, cx| {
+                project.resume_java_language_server(tree, cx)
+            })
+        };
+        drop(resume(cx));
+        cx.run_until_parked();
+        let support = |cx: &TestAppContext| {
+            project.read_with(cx, |project, cx| project.java_support(tree, cx))
+        };
+        assert_eq!(support(cx), Some(JavaSupport::Stopped), "cancelled start");
+        assert!(resume(cx).await.is_err());
+        assert_eq!(
+            support(cx),
+            Some(JavaSupport::Stopped),
+            "missing Java sources"
+        );
+    }
+
+    #[gpui::test]
+    async fn java_support_starts_from_pom_with_deferred_packages(cx: &mut TestAppContext) {
+        let files = json!({
+            "pom.xml":"",
+            "module":{"pom.xml":"","src":{"main":{"java":{"acme":{"Order.java":""}}}}},
+            "target":{"classes":{"Generated.java":""}}
+        });
+        let Fixture {
+            project,
+            tree,
+            mut servers,
+            ..
+        } = fixture_with_tree(files, Some(2), cx).await;
+        project.read_with(cx, |project, cx| {
+            let worktree = project.worktree_for_id(tree, cx).expect("worktree");
+            let snapshot = worktree.read(cx).snapshot();
+            assert!(snapshot.deferred_scan_dir_count() > 0);
+            assert!(
+                snapshot
+                    .files(false, 0)
+                    .all(|file| file.path.extension() != Some("java"))
+            );
+        });
+        project
+            .update(cx, |project, cx| {
+                project.restart_java_language_server(tree, JdkRole::Jdtls, cx)
+            })
+            .await
+            .expect("load from POM");
+        let mut jdt = servers.next().await.expect("JDT");
+        let document = jdt.receive_notification::<DidOpenTextDocument>().await;
+        assert_eq!(
+            document.text_document.uri.to_file_path().expect("source"),
+            Path::new(path!("/one/module/src/main/java/acme/Order.java"))
+        );
+    }
+
+    fn set_java_settings(tree: WorktreeId, data: Option<&str>, cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_local_settings(
+                        tree,
+                        settings::LocalSettingsPath::InWorktree(
+                            util::rel_path::RelPath::empty().into(),
+                        ),
+                        settings::LocalSettingsKind::Settings,
+                        data,
+                        cx,
+                    )
+                    .expect("Java worktree settings");
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn java_support_rejects_disabled_services_before_opening_documents(
+        cx: &mut TestAppContext,
+    ) {
+        let Fixture {
+            project,
+            tree,
+            neighbor,
+            ..
+        } = fixture(cx).await;
+        let request = |id, cx: &mut TestAppContext| {
+            project.update(cx, |project, cx| {
+                Reload::new(project, id, JdkRole::Jdtls, cx)
+            })
+        };
+        for disabled in [
+            r#"{"languages":{"Java":{"enable_language_server":false}}}"#,
+            r#"{"languages":{"Java":{"language_servers":["!jdtls","..."]}}}"#,
+            r#"{"languages":{"Java":{"language_servers":["another"]}}}"#,
+        ] {
+            set_java_settings(tree, Some(disabled), cx);
+            assert!(request(tree, cx).is_err(), "disabled service accepted");
+            assert!(
+                request(neighbor, cx).is_ok(),
+                "neighbor must remain available"
+            );
+        }
+        set_java_settings(tree, None, cx);
+        assert!(request(tree, cx).is_ok());
     }
 
     #[gpui::test]
