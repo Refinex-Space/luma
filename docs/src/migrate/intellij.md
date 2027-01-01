@@ -54,22 +54,22 @@ Check `format_on_save` before editing an existing project to avoid reformatting 
 
 Luma uses JetBrains-style shortcuts for your platform. Press {#kb search::FindAction} to find a command, then choose **Change Keybinding…** or **Add Keybinding…**. To browse or reset individual shortcuts, run {#action zed::OpenKeymap} and open the [Keymap Editor](../key-bindings.md#keymap-editor).
 
-| Task                                  | Luma shortcut                              |
-| ------------------------------------- | ------------------------------------------ |
-| Show recent files                     | {#kb file_finder::RecentFiles}             |
-| Show recent locations                 | {#kb file_finder::RecentLocations}         |
-| [Paste from history](../key-bindings.md#paste-history) | {#kb editor::PasteFromHistory} |
-| Paste as plain text                   | {#kb editor::PastePlainText}               |
-| Show the current file's structure     | {#kb outline::Toggle}                      |
-| Go to definition                      | {#kb editor::GoToDefinition}               |
-| Find usages                           | {#kb editor::FindAllReferences}            |
-| Go to the next diagnostic             | {#kb editor::GoToDiagnostic}               |
-| Choose a task to run                  | {#kb debugger::ChooseRunConfiguration}     |
-| Run the selected task                 | {#kb debugger::RunSelectedConfiguration}   |
-| Choose a debug configuration          | {#kb debugger::ChooseDebugConfiguration}   |
-| Debug the selected configuration      | {#kb debugger::DebugSelectedConfiguration} |
-| Stop the active task or debug session | {#kb debugger::StopActiveExecution}        |
-| Toggle all docks                      | {#kb workspace::ToggleAllDocks}            |
+| Task                                                   | Luma shortcut                              |
+| ------------------------------------------------------ | ------------------------------------------ |
+| Show recent files                                      | {#kb file_finder::RecentFiles}             |
+| Show recent locations                                  | {#kb file_finder::RecentLocations}         |
+| [Paste from history](../key-bindings.md#paste-history) | {#kb editor::PasteFromHistory}             |
+| Paste as plain text                                    | {#kb editor::PastePlainText}               |
+| Show the current file's structure                      | {#kb outline::Toggle}                      |
+| Go to definition                                       | {#kb editor::GoToDefinition}               |
+| Find usages                                            | {#kb editor::FindAllReferences}            |
+| Go to the next diagnostic                              | {#kb editor::GoToDiagnostic}               |
+| Choose a task to run                                   | {#kb debugger::ChooseRunConfiguration}     |
+| Run the selected task                                  | {#kb debugger::RunSelectedConfiguration}   |
+| Choose a debug configuration                           | {#kb debugger::ChooseDebugConfiguration}   |
+| Debug the selected configuration                       | {#kb debugger::DebugSelectedConfiguration} |
+| Stop the active task or debug session                  | {#kb debugger::StopActiveExecution}        |
+| Toggle all docks                                       | {#kb workspace::ToggleAllDocks}            |
 
 To toggle only the right dock, run {#action workspace::ToggleRightDock}. To split an editor, run {#action pane::SplitRight}.
 
